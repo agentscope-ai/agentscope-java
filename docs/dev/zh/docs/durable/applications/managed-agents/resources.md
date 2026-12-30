@@ -41,6 +41,8 @@ tools/managed-native.sh cli workspace revisions
 
 `SKILL.md` 的 YAML 头需要 `name: review` 和 `description`。新增 MCP 服务默认每次调用前询问用户。托管环境中的命令和文件权限可在工作区的沙箱工具权限中单独设置。
 
+移动或删除私有 Agent 的文本文件或目录后，下一次发布会使用更新后的路径。已发布版本保留原文件。二进制附件只保存在接收上传的副本上。
+
 用发布结果中的版本号替换 `REVISION`。检查 Agent 的工具列表，在新会话中验证此次发布。回到原会话，已绑定的版本应保持不变。
 
 ```bash
@@ -49,6 +51,10 @@ tools/managed-native.sh cli agent show
 tools/managed-native.sh cli agent tools
 tools/managed-native.sh cli new "Review"
 ```
+
+通过 `GET /api/workspaces/{id}/file?path=AGENTS.md` 读取工作区草稿文件时，请保留与正文一同返回的 `revision`。编辑时在 PUT 正文中传入 `expectedRevision`。删除时将它放入 DELETE 查询参数。创建缺失文件时使用 `createOnly: true`。条件 PUT 成功后返回新版本。条件过期时返回 HTTP 409。使用条件编辑前请升级所有控制面副本，旧服务可能忽略条件。
+
+草稿以 PostgreSQL 中的提交为准。若 API 返回 `draft committed; local mirror update failed`，请先通过 API 回读已提交的正文和版本，再决定是否重试。
 
 如果其他人同时编辑了 Agent，发布工作区后可能出现绑定冲突。重新读取 Agent 版本，核对改动后用已发布的版本号执行 `workspace adopt`。如果只需一步发布并绑定，可用 `workspace apply`。
 

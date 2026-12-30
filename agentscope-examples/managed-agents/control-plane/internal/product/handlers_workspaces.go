@@ -16,6 +16,8 @@ package product
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -23,6 +25,8 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
+	"github.com/jackc/pgx/v5"
+	"gopkg.in/yaml.v3"
 )
 
 type workspaceRow struct {
@@ -111,8 +115,9 @@ func (s *Server) scanWorkspace(rows interface{ Scan(dest ...any) error }) (works
 	return w, err
 }
 
-const workspaceSelect = `SELECT owner_id, workspace_id, name, description, tools_json, mcp_servers_json,
-	skills_json, head_version, archived_at, created_at, updated_at FROM workspaces`
+const workspaceColumns = `owner_id, workspace_id, name, description, tools_json, mcp_servers_json,
+	skills_json, head_version, archived_at, created_at, updated_at`
+const workspaceSelect = "SELECT " + workspaceColumns + " FROM workspaces"
 
 func (s *Server) loadWorkspace(ctx context.Context, owner, id string) (workspaceRow, error) {
 	row := s.db.Pool.QueryRow(ctx, workspaceSelect+` WHERE owner_id=$1 AND workspace_id=$2`, owner, id)
@@ -280,11 +285,6 @@ func (s *Server) getWorkspace(c *gin.Context) {
 func (s *Server) patchWorkspace(c *gin.Context) {
 	owner := currentResourceOwner(c)
 	id := c.Param("id")
-	w, err := s.loadWorkspace(c.Request.Context(), owner, id)
-	if err != nil {
-		writeErr(c, http.StatusNotFound, "workspace not found")
-		return
-	}
 	var req struct {
 		Name        *string `json:"name"`
 		Description *string `json:"description"`
@@ -296,32 +296,27 @@ func (s *Server) patchWorkspace(c *gin.Context) {
 		writeErr(c, http.StatusBadRequest, "invalid body")
 		return
 	}
-	name := w.Name
-	if req.Name != nil && strings.TrimSpace(*req.Name) != "" {
+	jsonField := func(value any) any {
+		if value == nil {
+			return nil
+		}
+		return mustJSON(value)
+	}
+	var name string
+	if req.Name != nil {
 		name = strings.TrimSpace(*req.Name)
 	}
-	desc := deref(w.Description)
-	if req.Description != nil {
-		desc = *req.Description
+	out, err := s.scanWorkspace(s.db.Pool.QueryRow(c.Request.Context(),
+		`UPDATE workspaces SET name=COALESCE(NULLIF($1,''),name),
+		 description=CASE WHEN $2::text IS NULL THEN description ELSE NULLIF($2,'') END,
+		 tools_json=COALESCE($3,tools_json), mcp_servers_json=COALESCE($4,mcp_servers_json),
+		 skills_json=COALESCE($5,skills_json), head_version=head_version+1, updated_at=$6
+		 WHERE owner_id=$7 AND workspace_id=$8 RETURNING `+workspaceColumns,
+		name, req.Description, jsonField(req.Tools), jsonField(req.McpServers), jsonField(req.Skills), nowMillis(), owner, id))
+	if errors.Is(err, pgx.ErrNoRows) {
+		writeErr(c, http.StatusNotFound, "workspace not found")
+		return
 	}
-	tools := deref(w.ToolsJSON)
-	if req.Tools != nil {
-		tools = mustJSON(req.Tools)
-	}
-	mcp := deref(w.McpServersJSON)
-	if req.McpServers != nil {
-		mcp = mustJSON(req.McpServers)
-	}
-	skills := deref(w.SkillsJSON)
-	if req.Skills != nil {
-		skills = mustJSON(req.Skills)
-	}
-	now := nowMillis()
-	_, err = s.db.Pool.Exec(c.Request.Context(),
-		`UPDATE workspaces SET name=$1, description=$2, tools_json=$3, mcp_servers_json=$4,
-		 skills_json=$5, head_version=head_version+1, updated_at=$6
-		 WHERE owner_id=$7 AND workspace_id=$8`,
-		name, nullStr(desc), tools, mcp, skills, now, owner, id)
 	if err != nil {
 		writeErr(c, http.StatusInternalServerError, err.Error())
 		return
@@ -329,7 +324,6 @@ func (s *Server) patchWorkspace(c *gin.Context) {
 	if req.Tools != nil || req.McpServers != nil || req.Skills != nil {
 		s.rematerializeLinkedAgents(c.Request.Context(), owner, id)
 	}
-	out, _ := s.loadWorkspace(c.Request.Context(), owner, id)
 	c.JSON(http.StatusOK, out.toJSON())
 }
 
@@ -351,8 +345,8 @@ func (s *Server) deleteWorkspace(c *gin.Context) {
 		return
 	}
 	_, _ = s.db.Pool.Exec(c.Request.Context(),
-		`DELETE FROM workspace_files WHERE owner_id=$1 AND scope_type=$2 AND scope_id=$3`,
-		owner, scopeTypeWorkspace, id)
+		`DELETE FROM workspace_files WHERE owner_id=$1 AND scope_type IN ($2,$4) AND scope_id=$3`,
+		owner, scopeTypeWorkspace, id, deletedDraftScope(scopeTypeWorkspace))
 	_ = os.RemoveAll(s.workspaceDiskRoot(owner, id))
 	c.Status(http.StatusNoContent)
 }
@@ -386,14 +380,18 @@ func (s *Server) wsReadFile(c *gin.Context) {
 	path := c.Query("path")
 	content, ok, err := s.getWorkspaceFile(c.Request.Context(), owner, scopeTypeWorkspace, id, path)
 	if err != nil {
-		writeErr(c, http.StatusBadRequest, err.Error())
+		status := http.StatusInternalServerError
+		if errors.Is(err, errPathTraversal) {
+			status = http.StatusBadRequest
+		}
+		writeErr(c, status, err.Error())
 		return
 	}
 	if !ok {
 		writeErr(c, http.StatusNotFound, "file not found")
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"path": path, "content": content})
+	c.JSON(http.StatusOK, gin.H{"path": path, "content": content, "revision": contentDigest(content)})
 }
 
 func (s *Server) wsWriteFile(c *gin.Context) {
@@ -404,21 +402,45 @@ func (s *Server) wsWriteFile(c *gin.Context) {
 		return
 	}
 	var req struct {
-		Path    string `json:"path"`
-		Content string `json:"content"`
+		Path             string          `json:"path"`
+		Content          string          `json:"content"`
+		CreateOnly       bool            `json:"createOnly"`
+		ExpectedRevision json.RawMessage `json:"expectedRevision"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil || req.Path == "" {
 		writeErr(c, http.StatusBadRequest, "path required")
 		return
 	}
+	var revision string
+	if req.ExpectedRevision != nil && (req.CreateOnly || json.Unmarshal(req.ExpectedRevision, &revision) != nil || revision == "") {
+		writeErr(c, http.StatusBadRequest, "use createOnly or a nonempty expectedRevision")
+		return
+	}
 	disk := s.workspaceDiskRoot(owner, id)
-	if err := s.putWorkspaceFile(c.Request.Context(), owner, scopeTypeWorkspace, id, req.Path, req.Content, disk); err != nil {
+	err := s.writeDraftFile(c.Request.Context(), owner, scopeTypeWorkspace, id, req.Path, req.Content, disk, revision, req.CreateOnly)
+	switch {
+	case errors.Is(err, errWorkspaceFileConflict):
+		writeErr(c, http.StatusConflict, err.Error())
+		return
+	case errors.Is(err, errSubagentExists), errors.Is(err, errSubagentChanged):
+		writeErr(c, http.StatusConflict, "Workspace file changed. Reload the file before saving.")
+		return
+	case errors.Is(err, errPathTraversal), errors.Is(err, errSubagentPath):
+		writeErr(c, http.StatusBadRequest, err.Error())
+		return
+	case errors.Is(err, pgx.ErrNoRows):
+		writeErr(c, http.StatusNotFound, "workspace not found")
+		return
+	case err != nil:
 		writeErr(c, http.StatusInternalServerError, err.Error())
 		return
 	}
-	_ = s.bumpWorkspaceVersion(c.Request.Context(), owner, id)
 	s.rematerializeLinkedAgents(c.Request.Context(), owner, id)
-	c.JSON(http.StatusOK, gin.H{"path": req.Path})
+	response := gin.H{"path": req.Path}
+	if req.CreateOnly || revision != "" {
+		response["revision"] = contentDigest(req.Content)
+	}
+	c.JSON(http.StatusOK, response)
 }
 
 func (s *Server) wsDeleteFile(c *gin.Context) {
@@ -426,13 +448,9 @@ func (s *Server) wsDeleteFile(c *gin.Context) {
 	id := c.Param("id")
 	path := c.Query("path")
 	disk := s.workspaceDiskRoot(owner, id)
-	if err := s.deleteWorkspaceFile(c.Request.Context(), owner, scopeTypeWorkspace, id, path, disk); err != nil {
-		writeErr(c, http.StatusBadRequest, err.Error())
-		return
+	if s.removeDraftFile(c, owner, scopeTypeWorkspace, id, path, disk) {
+		s.rematerializeLinkedAgents(c.Request.Context(), owner, id)
 	}
-	_ = s.bumpWorkspaceVersion(c.Request.Context(), owner, id)
-	s.rematerializeLinkedAgents(c.Request.Context(), owner, id)
-	c.Status(http.StatusNoContent)
 }
 
 func (s *Server) wsGetTools(c *gin.Context) {
@@ -442,41 +460,82 @@ func (s *Server) wsGetTools(c *gin.Context) {
 		writeErr(c, http.StatusNotFound, "workspace not found")
 		return
 	}
+	// A conditional PUT requires both arrays, including on older drafts with null declarations.
 	c.JSON(http.StatusOK, gin.H{
-		"tools":      parseJSONRaw(deref(w.ToolsJSON)),
-		"mcpServers": parseJSONRaw(deref(w.McpServersJSON)),
+		"version":    w.HeadVersion,
+		"tools":      parseJSONArray(deref(w.ToolsJSON)),
+		"mcpServers": parseJSONArray(deref(w.McpServersJSON)),
 	})
 }
 
 func (s *Server) wsPutTools(c *gin.Context) {
 	owner := currentResourceOwner(c)
 	id := c.Param("id")
-	if _, err := s.loadWorkspace(c.Request.Context(), owner, id); err != nil {
-		writeErr(c, http.StatusNotFound, "workspace not found")
-		return
-	}
 	var req struct {
-		Tools      any `json:"tools"`
-		McpServers any `json:"mcpServers"`
+		Tools           json.RawMessage `json:"tools"`
+		McpServers      json.RawMessage `json:"mcpServers"`
+		ExpectedVersion json.RawMessage `json:"expectedVersion"`
+		Version         json.RawMessage `json:"version"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
-		writeErr(c, http.StatusBadRequest, "invalid body")
+		writeErr(c, 400, "invalid body")
 		return
 	}
-	if err := validateManagedTools(req.Tools, req.McpServers); err != nil {
-		writeErr(c, http.StatusBadRequest, err.Error())
+	// A client may send the complete GET response back as its replacement draft.
+	var expected int
+	for _, raw := range []json.RawMessage{req.ExpectedVersion, req.Version} {
+		if raw == nil {
+			continue
+		}
+		var n int
+		if json.Unmarshal(raw, &n) != nil || n < 1 || expected != 0 && n != expected {
+			writeErr(c, 400, "Expected a single positive workspace draft version.")
+			return
+		}
+		expected = n
+	}
+	if expected != 0 && (len(req.Tools) == 0 || req.Tools[0] != '[' || len(req.McpServers) == 0 || req.McpServers[0] != '[') {
+		writeErr(c, 400, "Conditional save requires both tools and mcpServers arrays.")
 		return
 	}
-	_, err := s.db.Pool.Exec(c.Request.Context(),
-		`UPDATE workspaces SET tools_json=$1, mcp_servers_json=$2, head_version=head_version+1, updated_at=$3
-		 WHERE owner_id=$4 AND workspace_id=$5`,
-		mustJSON(req.Tools), mustJSON(req.McpServers), nowMillis(), owner, id)
+	ctx := c.Request.Context()
+	var version int
+	err := pgx.BeginFunc(ctx, s.db.Pool, func(tx pgx.Tx) error {
+		var tools, servers string
+		if err := tx.QueryRow(ctx, `SELECT head_version,COALESCE(NULLIF(tools_json,''),'null'),COALESCE(NULLIF(mcp_servers_json,''),'null')
+            FROM workspaces WHERE owner_id=$1 AND workspace_id=$2 FOR UPDATE`, owner, id).Scan(&version, &tools, &servers); err != nil {
+			return err
+		}
+		if expected != 0 && version != expected {
+			return &ManagedServiceError{StatusCode: 409, Message: "Workspace draft changed. Reload the tools and reapply your change."}
+		}
+		// Legacy callers can send one list. Validate it against the other stored list.
+		if req.Tools == nil {
+			req.Tools = json.RawMessage(tools)
+		}
+		if req.McpServers == nil {
+			req.McpServers = json.RawMessage(servers)
+		}
+		if err := validateManagedTools(req.Tools, req.McpServers); err != nil {
+			return &ManagedServiceError{StatusCode: 400, Message: err.Error()}
+		}
+		return tx.QueryRow(ctx, `UPDATE workspaces SET tools_json=$1,mcp_servers_json=$2,head_version=head_version+1,updated_at=$3
+			WHERE owner_id=$4 AND workspace_id=$5 RETURNING head_version`, string(req.Tools), string(req.McpServers), nowMillis(), owner, id).Scan(&version)
+	})
 	if err != nil {
-		writeErr(c, http.StatusInternalServerError, err.Error())
+		var rejected *ManagedServiceError
+		switch {
+		case errors.Is(err, pgx.ErrNoRows):
+			writeErr(c, 404, "workspace not found")
+		case errors.As(err, &rejected):
+			writeErr(c, rejected.StatusCode, rejected.Message)
+		default:
+			writeErr(c, 500, err.Error())
+		}
 		return
 	}
-	s.rematerializeLinkedAgents(c.Request.Context(), owner, id)
-	c.JSON(http.StatusOK, gin.H{"tools": req.Tools, "mcpServers": req.McpServers})
+	s.rematerializeLinkedAgents(ctx, owner, id)
+	c.JSON(http.StatusOK, gin.H{"tools": req.Tools, "mcpServers": req.McpServers, "version": version})
 }
 
 func (s *Server) wsGetSkill(c *gin.Context) {
@@ -654,102 +713,116 @@ func (s *Server) wsDeleteSkill(c *gin.Context) {
 }
 
 type subagentUpsertReq struct {
-	Description   string   `json:"description"`
-	Model         string   `json:"model"`
-	MaxIters      *int     `json:"maxIters"`
-	Tools         []string `json:"tools"`
-	WorkspaceMode string   `json:"workspaceMode"`
-	WorkspacePath string   `json:"workspacePath"`
-	InlineBody    string   `json:"inlineBody"`
-	SourceAgentID string   `json:"sourceAgentId"`
+	CreateOnly       bool     `json:"createOnly"`
+	ExpectedRevision string   `json:"expectedRevision"`
+	Description      string   `json:"description"`
+	Model            string   `json:"model"`
+	MaxIters         *int     `json:"maxIters"`
+	Tools            []string `json:"tools"`
+	WorkspaceMode    string   `json:"workspaceMode"`
+	WorkspacePath    *string  `json:"workspacePath"`
+	InlineBody       *string  `json:"inlineBody"`
+	Markdown         *string  `json:"markdown"`
+	SourceAgentID    string   `json:"sourceAgentId"`
+}
+
+type subagentWorkspace struct {
+	Mode string `yaml:"mode"`
+	Path string `yaml:"path,omitempty"`
+}
+
+type subagentFrontmatter struct {
+	Description string            `yaml:"description"`
+	Workspace   subagentWorkspace `yaml:"workspace"`
+	Model       string            `yaml:"model,omitempty"`
+	MaxIters    *int              `yaml:"maxIters,omitempty"`
+	Tools       *[]string         `yaml:"tools,omitempty,flow"`
 }
 
 func buildSubagentMarkdown(req subagentUpsertReq) string {
-	mode := req.WorkspaceMode
-	if mode == "" {
-		mode = "isolated"
+	front := subagentFrontmatter{Description: req.Description, Model: req.Model, MaxIters: req.MaxIters}
+	front.Workspace.Mode, front.Workspace.Path = req.WorkspaceMode, deref(req.WorkspacePath)
+	if front.Workspace.Mode == "" {
+		front.Workspace.Mode = "isolated"
 	}
-	var b strings.Builder
-	b.WriteString("---\n")
-	b.WriteString("description: " + yamlQuote(req.Description) + "\n")
-	b.WriteString("workspace:\n")
-	b.WriteString("  mode: " + mode + "\n")
-	if req.WorkspacePath != "" {
-		b.WriteString("  path: " + yamlQuote(req.WorkspacePath) + "\n")
+	if req.Tools != nil {
+		front.Tools = &req.Tools
 	}
-	if req.Model != "" {
-		b.WriteString("model: " + yamlQuote(req.Model) + "\n")
+	header, _ := yaml.Marshal(front)
+	body := req.Description
+	if req.InlineBody != nil {
+		body = *req.InlineBody
 	}
-	if req.MaxIters != nil {
-		b.WriteString(fmt.Sprintf("maxIters: %d\n", *req.MaxIters))
-	}
-	if len(req.Tools) > 0 {
-		b.WriteString("tools: [")
-		for i, t := range req.Tools {
-			if i > 0 {
-				b.WriteString(", ")
-			}
-			b.WriteString(t)
-		}
-		b.WriteString("]\n")
-	}
-	b.WriteString("---\n\n")
-	body := req.InlineBody
-	if body == "" {
-		body = req.Description
-	}
-	b.WriteString(body)
-	if !strings.HasSuffix(body, "\n") {
-		b.WriteString("\n")
-	}
-	return b.String()
+	return "---\n" + string(header) + "---\n\n" + strings.TrimSuffix(body, "\n") + "\n"
 }
 
-func yamlQuote(s string) string {
-	if s == "" {
-		return `""`
+func (req subagentUpsertReq) draftMarkdown(current *string, managedWorkspace bool) (string, error) {
+	previous := markdownWorkspace(deref(current))
+	var md, path string
+	if req.Markdown != nil {
+		md = *req.Markdown
+		path = markdownWorkspace(md).Path
+	} else {
+		if req.ExpectedRevision != "" && req.WorkspacePath == nil && (req.WorkspaceMode == "" || req.WorkspaceMode == previous.Mode) {
+			req.WorkspacePath = &previous.Path
+		}
+		path = deref(req.WorkspacePath)
+		md = buildSubagentMarkdown(req)
 	}
-	if strings.ContainsAny(s, ":#\n\"'") || strings.HasPrefix(s, " ") {
-		return `"` + strings.ReplaceAll(s, `"`, `\"`) + `"`
+	if managedWorkspace && path != "" && path != previous.Path {
+		return "", errSubagentPath
 	}
-	return s
+	return md, nil
+}
+
+// Read only the workspace setting. Raw YAML can include provider-specific fields.
+func markdownWorkspace(md string) subagentWorkspace {
+	var front struct{ Workspace subagentWorkspace }
+	header, ok := strings.CutPrefix(strings.ReplaceAll(md, "\r\n", "\n"), "---\n")
+	if ok {
+		if header, _, closed := strings.Cut(header, "\n---"); closed {
+			_ = yaml.Unmarshal([]byte(header), &front)
+		}
+	}
+	if front.Workspace.Mode == "" {
+		front.Workspace.Mode = "isolated"
+	}
+	return front.Workspace
 }
 
 func parseSubagentMarkdown(content string) gin.H {
-	out := gin.H{
-		"description":   "",
-		"workspaceMode": "isolated",
-		"hasInlineBody": true,
-	}
-	if !strings.HasPrefix(content, "---") {
-		out["description"] = strings.TrimSpace(content)
-		if d, ok := out["description"].(string); ok && len(d) > 200 {
-			out["description"] = d[:200]
+	out := gin.H{"markdown": content, "revision": contentDigest(content), "description": "", "workspaceMode": "isolated"}
+	content = strings.ReplaceAll(content, "\r\n", "\n")
+	body := strings.TrimSpace(content)
+	if header, ok := strings.CutPrefix(content, "---\n"); ok {
+		header, rest, closed := strings.Cut(header, "\n---")
+		var front subagentFrontmatter
+		decoder := yaml.NewDecoder(strings.NewReader(header))
+		decoder.KnownFields(true)
+		if !closed || (rest != "" && !strings.HasPrefix(rest, "\n")) || decoder.Decode(&front) != nil {
+			out["parseError"] = "This form cannot represent the subagent frontmatter. Edit the YAML file directly."
+			return out
 		}
-		return out
-	}
-	rest := strings.TrimPrefix(content, "---")
-	idx := strings.Index(rest, "\n---")
-	if idx < 0 {
-		return out
-	}
-	front := rest[:idx]
-	body := strings.TrimSpace(rest[idx+4:])
-	for _, line := range strings.Split(front, "\n") {
-		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "description:") {
-			out["description"] = strings.TrimSpace(strings.TrimPrefix(line, "description:"))
-			out["description"] = strings.Trim(out["description"].(string), `"'`)
+		out["description"] = front.Description
+		if front.Model != "" {
+			out["model"] = front.Model
 		}
-		if strings.HasPrefix(line, "model:") {
-			out["model"] = strings.Trim(strings.TrimSpace(strings.TrimPrefix(line, "model:")), `"'`)
+		if front.MaxIters != nil {
+			out["maxIters"] = *front.MaxIters
 		}
-		if strings.HasPrefix(line, "maxIters:") {
-			out["maxIters"] = strings.TrimSpace(strings.TrimPrefix(line, "maxIters:"))
+		if front.Workspace.Mode != "" {
+			out["workspaceMode"] = front.Workspace.Mode
 		}
-		if strings.HasPrefix(line, "mode:") {
-			out["workspaceMode"] = strings.TrimSpace(strings.TrimPrefix(line, "mode:"))
+		if front.Workspace.Path != "" {
+			out["workspacePath"] = front.Workspace.Path
 		}
+		if front.Tools != nil {
+			out["tools"] = *front.Tools
+		}
+		body = strings.TrimSpace(rest)
+	} else {
+		desc := []rune(body)
+		out["description"] = string(desc[:min(200, len(desc))])
 	}
 	out["hasInlineBody"] = body != ""
 	out["inlineBody"] = body
@@ -759,22 +832,11 @@ func parseSubagentMarkdown(content string) gin.H {
 func (s *Server) wsListSubagents(c *gin.Context) {
 	owner := currentResourceOwner(c)
 	id := c.Param("id")
-	files, err := s.listWorkspaceFileContents(c.Request.Context(), owner, scopeTypeWorkspace, id, "subagents")
-	if err != nil {
-		writeErr(c, http.StatusInternalServerError, err.Error())
+	if _, err := s.loadWorkspace(c.Request.Context(), owner, id); err != nil {
+		writeErr(c, 404, "workspace not found")
 		return
 	}
-	list := []gin.H{}
-	for path, content := range files {
-		if !strings.HasPrefix(path, "subagents/") || !strings.HasSuffix(path, ".md") {
-			continue
-		}
-		name := strings.TrimSuffix(strings.TrimPrefix(path, "subagents/"), ".md")
-		info := parseSubagentMarkdown(content)
-		info["name"] = name
-		list = append(list, info)
-	}
-	c.JSON(http.StatusOK, list)
+	s.listSubagentDrafts(c, owner, scopeTypeWorkspace, id, s.workspaceDiskRoot(owner, id))
 }
 
 func (s *Server) wsUpsertSubagent(c *gin.Context) {
@@ -790,28 +852,11 @@ func (s *Server) wsUpsertSubagent(c *gin.Context) {
 		writeErr(c, http.StatusBadRequest, "invalid body")
 		return
 	}
-	if req.Description == "" {
+	if req.Markdown == nil && req.Description == "" {
 		writeErr(c, http.StatusBadRequest, "description required")
 		return
 	}
-	md := buildSubagentMarkdown(req)
-	disk := s.workspaceDiskRoot(owner, id)
-	if err := s.putWorkspaceFile(c.Request.Context(), owner, scopeTypeWorkspace, id,
-		"subagents/"+name+".md", md, disk); err != nil {
-		writeErr(c, http.StatusInternalServerError, err.Error())
-		return
-	}
-	_ = s.bumpWorkspaceVersion(c.Request.Context(), owner, id)
-	s.rematerializeLinkedAgents(c.Request.Context(), owner, id)
-	mode := req.WorkspaceMode
-	if mode == "" {
-		mode = "isolated"
-	}
-	c.JSON(http.StatusOK, gin.H{
-		"name": name, "description": req.Description, "model": nullStr(req.Model),
-		"maxIters": req.MaxIters, "tools": req.Tools, "workspaceMode": mode,
-		"workspacePath": nullStr(req.WorkspacePath), "hasInlineBody": true,
-	})
+	s.saveSubagentFile(c, req, owner, scopeTypeWorkspace, id, name, s.workspaceDiskRoot(owner, id))
 }
 
 func (s *Server) wsDeleteSubagent(c *gin.Context) {
@@ -819,12 +864,5 @@ func (s *Server) wsDeleteSubagent(c *gin.Context) {
 	id := c.Param("id")
 	name := c.Param("name")
 	disk := s.workspaceDiskRoot(owner, id)
-	if err := s.deleteWorkspaceFile(c.Request.Context(), owner, scopeTypeWorkspace, id,
-		"subagents/"+name+".md", disk); err != nil {
-		writeErr(c, http.StatusBadRequest, err.Error())
-		return
-	}
-	_ = s.bumpWorkspaceVersion(c.Request.Context(), owner, id)
-	s.rematerializeLinkedAgents(c.Request.Context(), owner, id)
-	c.Status(http.StatusNoContent)
+	s.removeSubagent(c, owner, scopeTypeWorkspace, id, name, disk)
 }

@@ -146,6 +146,9 @@ func (s *Server) productNamespaceMiddleware() gin.HandlerFunc {
 					return
 				}
 				allowed = productResourceAllowed(n, items, user, kind+":"+id, resourceAction)
+				product.SetLinkedWorkspaceAccess(c, func(workspaceID string) bool {
+					return n.Decide(user, "workspace:"+workspaceID, resourceAction).Allowed
+				})
 			}
 		}
 		if kind != "" && id == "" && c.Request.Method == "GET" {
