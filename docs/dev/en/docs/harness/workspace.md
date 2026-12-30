@@ -178,6 +178,8 @@ Because the workspace is a logical layout (see the callout above), "loading" nev
 
 Workspace materials load once per Agent call. The final context compiler places instructions
 and reference data separately rather than appending all files to System.
+Workspace references such as `MEMORY.md` normally appear before the latest user message, including
+when the same turn continues after tool results.
 
 | Material | Model placement | Budget behavior |
 | --- | --- | --- |

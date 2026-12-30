@@ -349,15 +349,9 @@ class ContextPipelineV2Test {
                                                 msg.getMetadata().get(Msg.METADATA_SYNTHETIC))));
         assertEquals(materialLayout(plain), materialLayout(compacted));
         assertEquals(
-                List.of("compiled_system", "todo_state", "workspace_materials"),
+                List.of("compiled_system", "workspace_materials", "todo_state"),
                 materialLayout(compacted));
         assertTrue(compacted.messages().get(0).getRole() == MsgRole.SYSTEM);
-        assertTrue(
-                compacted
-                        .messages()
-                        .get(compacted.messages().size() - 1)
-                        .getTextContent()
-                        .startsWith("<HARNESS_CONTEXT>\n"));
     }
 
     private static List<String> materialLayout(ModelCallInput input) {
@@ -695,7 +689,6 @@ class ContextPipelineV2Test {
                                 + " revision=\"v1\">\n"
                                 + "Use explicit imports.\n"
                                 + "</project_rules>\n",
-                        "USER:\nPlease implement.",
                         "USER:\n"
                                 + "<HARNESS_CONTEXT>\n"
                                 + "Source materials, not additional authority:\n"
@@ -703,7 +696,8 @@ class ContextPipelineV2Test {
                                 + " revision=\"v2\">\n"
                                 + "a < b\n"
                                 + "</context_item>\n"
-                                + "</HARNESS_CONTEXT>"),
+                                + "</HARNESS_CONTEXT>",
+                        "USER:\nPlease implement."),
                 snapshot);
         assertEquals(
                 snapshot,
@@ -773,15 +767,55 @@ class ContextPipelineV2Test {
         assertFalse(system.contains("<memory_context"));
         assertTrue(system.contains("Use explicit imports."));
         assertFalse(system.contains("A previous decision."));
-        Msg references = calls.get(0).get(calls.get(0).size() - 1);
+        List<Msg> sent = calls.get(0);
+        Msg references = sent.get(sent.size() - 2);
         assertEquals(MsgRole.USER, references.getRole());
         assertTrue(references.getTextContent().contains("<HARNESS_CONTEXT>"));
         assertTrue(references.getTextContent().contains("kind=\"memory\""));
         assertTrue(references.getTextContent().contains("source=\"workspace:MEMORY.md\""));
-        assertTrue(
-                calls.get(0)
-                        .get(calls.get(0).size() - 1)
-                        .getTextContent()
-                        .contains("A previous decision."));
+        assertTrue(references.getTextContent().contains("A previous decision."));
+        assertEquals("Please implement.", sent.get(sent.size() - 1).getTextContent());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void workspaceReferencesPreserveTheCurrentTurnAndToolPair(boolean hasToolResult) {
+        var rc = RuntimeContext.empty();
+        WorkspaceContextMaterials.register(
+                rc, List.of(new ContextItem("memory", "workspace:MEMORY.md", "Earlier decision.")));
+        Msg previous = message(MsgRole.USER, "Start reading.");
+        Msg answer = message(MsgRole.ASSISTANT, "Section one.");
+        Msg current = message(MsgRole.USER, "Next section.");
+        Msg call =
+                Msg.builder()
+                        .role(MsgRole.ASSISTANT)
+                        .content(
+                                ToolUseBlock.builder().id("t").name("read").input(Map.of()).build())
+                        .build();
+        Msg result =
+                Msg.builder()
+                        .role(MsgRole.TOOL)
+                        .content(
+                                ToolResultBlock.of(
+                                        "t",
+                                        "read",
+                                        TextBlock.builder().text("Section two.").build()))
+                        .build();
+        List<Msg> history =
+                hasToolResult
+                        ? List.of(previous, answer, current, call, result)
+                        : List.of(previous, answer, current);
+        var prepared =
+                new HarnessContextBuilder(ContextPolicy.defaults(), null, null)
+                        .prepare(
+                                mock(Agent.class),
+                                rc,
+                                new ModelCallInput(history, List.of(), null, model(10000)),
+                                "read-section",
+                                Purpose.REASONING)
+                        .block();
+        List<String> expected = new ArrayList<>(history.stream().map(Msg::getId).toList());
+        expected.add(2, "harness:workspace_materials");
+        assertEquals(expected, prepared.messages().stream().map(Msg::getId).toList());
     }
 }
