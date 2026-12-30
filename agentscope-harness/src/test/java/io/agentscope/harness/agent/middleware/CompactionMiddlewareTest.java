@@ -18,6 +18,9 @@ package io.agentscope.harness.agent.middleware;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
@@ -28,15 +31,24 @@ import io.agentscope.core.agent.Agent;
 import io.agentscope.core.agent.AgentBase;
 import io.agentscope.core.agent.AgentRun;
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.agent.ThreadKey;
 import io.agentscope.core.event.AgentEvent;
+import io.agentscope.core.event.AgentResultEvent;
+import io.agentscope.core.event.CustomEvent;
+import io.agentscope.core.event.ModelCallStartEvent;
 import io.agentscope.core.interruption.InterruptContext;
 import io.agentscope.core.journal.InMemoryThreadJournalStore;
+import io.agentscope.core.journal.InvocationRecorder;
+import io.agentscope.core.journal.ThreadHistory;
+import io.agentscope.core.message.Base64Source;
 import io.agentscope.core.message.ContentBlock;
+import io.agentscope.core.message.DataBlock;
 import io.agentscope.core.message.GenerateReason;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolResultBlock;
+import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.middleware.ModelCallInput;
 import io.agentscope.core.middleware.ReasoningInput;
 import io.agentscope.core.model.ChatModelBase;
@@ -49,10 +61,16 @@ import io.agentscope.core.tool.Tool;
 import io.agentscope.core.tool.ToolParam;
 import io.agentscope.core.tool.Toolkit;
 import io.agentscope.core.util.JsonUtils;
+import io.agentscope.harness.agent.HarnessAgent;
+import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
+import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
+import io.agentscope.harness.agent.filesystem.model.FileUploadResponse;
 import io.agentscope.harness.agent.memory.compaction.CompactionConfig;
 import io.agentscope.harness.agent.memory.compaction.ConversationCompactor;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -61,7 +79,9 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
@@ -70,6 +90,17 @@ import reactor.test.StepVerifier;
 
 /** Verifies that compaction fallback does not swallow interrupts or rerun downstream reasoning. */
 class CompactionMiddlewareTest {
+    @Test
+    void decimalRatiosFloorOnlyFractionalTokens() {
+        var config = CompactionConfig.builder().triggerRatio(0.58).keepTokensRatio(0.29).build();
+        var resolved = config.resolveForRequestBudget(100, 100, 0);
+        assertEquals(58, resolved.getTriggerTokens());
+        assertEquals(29, resolved.getKeepTokens());
+        assertEquals(56, config.resolveForRequestBudget(100, 101, 2).getTriggerTokens());
+    }
+
+    @TempDir Path workspace;
+
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void overflowDoesNotRestoreNotificationAlreadyRemovedByFinalPreparation(boolean copiedInput) {
@@ -220,6 +251,95 @@ class CompactionMiddlewareTest {
         assertEquals("answer", run.stream().blockLast(Duration.ofSeconds(10)).getTextContent());
         assertEquals(2, calls.get());
         assertEquals(AgentRun.Status.COMPLETED, run.status());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void overflowOffloadsImagesAndTruncatesOnlyWhenOriginalContentIsReadable(boolean stale) {
+        var store = new InMemoryThreadJournalStore();
+        var image = DataBlock.builder().source(new Base64Source("image/png", "AQ==")).build();
+        var old = userMessage("initial");
+        var revised =
+                old.withContent(List.of(TextBlock.builder().text("revised" + PAD).build(), image));
+        var latest = userMessage("latest").withContent(List.of(image));
+        var history = List.of(revised, latest);
+        var state = AgentState.builder().context(history).build();
+        var rc =
+                RuntimeContext.builder()
+                        .userId("user")
+                        .sessionId("session")
+                        .agentState(state)
+                        .build();
+        var key = new ThreadKey("user", "compaction-test-agent", "session", "main");
+        var journal = store.open(key, rc);
+        var recorder = new InvocationRecorder(journal, "turn");
+        try {
+            rc.put(InvocationRecorder.CONTEXT_KEY, recorder);
+            if (stale) {
+                recorder.checkpoint(
+                                AgentState.builder().context(List.of(old, latest)).build(), "first")
+                        .block();
+            }
+            recorder.checkpoint(state, "current").block();
+            var model = mock(Model.class);
+            when(model.getModelName()).thenReturn("summary");
+            when(model.stream(any(), any(), any()))
+                    .thenReturn(Flux.just(ChatResponse.builder().finishReason("length").build()));
+            var agent = agent();
+            when(agent.getModel(rc)).thenReturn(model);
+            when(agent.threadKey(rc)).thenReturn(key);
+            var cfg = CompactionConfig.builder().maxImages(1).flushBeforeCompact(false).build();
+            var filesystem = mock(AbstractFilesystem.class);
+            when(filesystem.uploadFiles(any(), any()))
+                    .thenReturn(List.of(FileUploadResponse.success("saved")));
+            var recovery =
+                    new CompactionMiddleware(
+                            null, model, cfg, null, false, null, filesystem, store, null);
+            var attempts = new AtomicInteger();
+            StepVerifier.create(
+                            recovery.overflowRecovery()
+                                    .onReasoning(
+                                            agent,
+                                            rc,
+                                            new ReasoningInput(history, List.of(), null),
+                                            input -> {
+                                                if (attempts.getAndIncrement() == 0)
+                                                    return Flux.error(
+                                                            new IllegalStateException(
+                                                                    "context_length_exceeded"));
+                                                assertEquals(2, input.messages().size());
+                                                assertSame(latest, input.messages().get(1));
+                                                var first = input.messages().get(0);
+                                                if (stale) {
+                                                    assertEquals(
+                                                            old,
+                                                            ThreadHistory.transcript(journal)
+                                                                    .messages()
+                                                                    .get(0));
+                                                    assertTrue(
+                                                            first.getTextContent()
+                                                                    .contains("revised"));
+                                                    assertFalse(
+                                                            first.hasContentBlocks(
+                                                                    DataBlock.class));
+                                                } else {
+                                                    assertEquals(
+                                                            revised,
+                                                            ThreadHistory.transcript(journal)
+                                                                    .messages()
+                                                                    .get(0));
+                                                    assertTrue(
+                                                            first.getTextContent()
+                                                                    .contains("thread_history("));
+                                                }
+                                                return Flux.empty();
+                                            }))
+                    .verifyComplete();
+            assertEquals(2, attempts.get());
+            org.mockito.Mockito.verify(filesystem).uploadFiles(any(), any());
+        } finally {
+            recorder.close();
+        }
     }
 
     @Test
@@ -835,6 +955,542 @@ class CompactionMiddlewareTest {
         assertFalse(names.contains("ordinary_output"));
     }
 
+    @Test
+    void defaultsUseProportionalWatermarkAndTailWithoutEagerPruning() {
+        CompactionConfig defaults = CompactionConfig.builder().build();
+        assertNull(defaults.getPruneConfig());
+        assertEquals(0, defaults.getTriggerMessages());
+        assertEquals(0, defaults.getTriggerTokens());
+        assertEquals(0.80, defaults.getTriggerRatio());
+        assertEquals(0.10, defaults.getKeepTokensRatio());
+        assertEquals(100, defaults.resolveForConversationBudget(1_000).getKeepTokens());
+        assertEquals(100_000, defaults.resolveForConversationBudget(1_000_000).getKeepTokens());
+        assertEquals(
+                128_000,
+                defaults.resolveForConversationBudget(defaults.standaloneBudget(0))
+                        .getTriggerTokens());
+        assertEquals(
+                8_000,
+                CompactionConfig.builder()
+                        .keepTokensMax(8_000)
+                        .build()
+                        .resolveForConversationBudget(1_000_000)
+                        .getKeepTokens());
+    }
+
+    @Test
+    void triggerRatioRejectsNonPositiveOverOneAndNonFiniteValues() {
+        for (double invalid :
+                new double[] {
+                    0.0, -0.1, 1.01, Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY
+                }) {
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () -> CompactionConfig.builder().triggerRatio(invalid),
+                    () -> "Expected rejection for triggerRatio=" + invalid);
+        }
+        assertEquals(0.80, CompactionConfig.builder().triggerRatio(0.80).build().getTriggerRatio());
+        assertEquals(1.0, CompactionConfig.builder().triggerRatio(1.0).build().getTriggerRatio());
+    }
+
+    @Test
+    void effectiveConfigCopiesPreserveTriggerRatio() {
+        CompactionConfig base =
+                CompactionConfig.builder()
+                        .triggerRatio(0.80)
+                        .prune(CompactionConfig.PruneConfig.defaults())
+                        .build();
+        assertEquals(0.80, base.withEffective(800, 200).getTriggerRatio());
+        assertEquals(0.80, base.withPruneExclusions(Set.of("read_file")).getTriggerRatio());
+    }
+
+    @Test
+    void prepareCandidateAndStandaloneReasoningScaleBudgetByTriggerRatio() {
+        CompactionConfig ratio85 =
+                CompactionConfig.builder()
+                        .triggerRatio(0.85)
+                        .keepMessages(1)
+                        .keepTokens(0)
+                        .flushBeforeCompact(false)
+                        .build();
+        CompactionConfig ratio80 =
+                CompactionConfig.builder()
+                        .triggerRatio(0.80)
+                        .keepMessages(1)
+                        .keepTokens(0)
+                        .flushBeforeCompact(false)
+                        .build();
+
+        List<Msg> below85 = List.of(userMessage("a".repeat(800)), userMessage("b".repeat(40)));
+        List<Msg> at85 = List.of(userMessage("a".repeat(800)), userMessage("b".repeat(50)));
+
+        CompactionMiddleware mw85 =
+                new CompactionMiddleware(null, new SuccessfulSummaryModel(), ratio85);
+        CompactionMiddleware.Candidate cBelow =
+                mw85.prepareCandidate(
+                                agent(),
+                                RuntimeContext.empty(),
+                                new ModelCallInput(below85, List.of(), null, mock(Model.class)),
+                                1_000,
+                                below85,
+                                CompactionMiddlewareTest::textVolume,
+                                m -> textVolume(List.of(m)))
+                        .block();
+        assertNotNull(cBelow);
+        assertEquals(below85, cBelow.history());
+
+        CompactionMiddleware.Candidate cAt =
+                mw85.prepareCandidate(
+                                agent(),
+                                RuntimeContext.empty(),
+                                new ModelCallInput(at85, List.of(), null, mock(Model.class)),
+                                1_000,
+                                at85,
+                                CompactionMiddlewareTest::textVolume,
+                                m -> textVolume(List.of(m)))
+                        .block();
+        assertNotNull(cAt);
+        assertEquals(ConversationCompactor.SUMMARY_MSG_NAME, cAt.history().get(0).getName());
+
+        // Standalone onReasoning path: window=25_000, reserved=20_000 => budget=5_000 => 80%=4_000
+        Model standaloneModel = mock(Model.class);
+        when(standaloneModel.getModelName()).thenReturn("standalone");
+        when(standaloneModel.getContextWindowSize()).thenReturn(25_000);
+        when(standaloneModel.stream(any(), any(), any()))
+                .thenReturn(
+                        Flux.just(
+                                ChatResponse.builder()
+                                        .content(
+                                                List.of(
+                                                        TextBlock.builder()
+                                                                .text("summary")
+                                                                .build()))
+                                        .build()));
+        ReActAgent reactAgent = agent();
+        when(reactAgent.getModel(any())).thenReturn(standaloneModel);
+        // ContextTokenEstimator.approximate() counts ~2.5 chars/token, so 11_000 chars ~= 4_400
+        // tokens (>4_000 at 0.80, <5_000 at 1.0)
+        List<Msg> standaloneMsgs =
+                List.of(userMessage("x".repeat(11_000)), userMessage("continue"));
+        AgentState stateAt80 = AgentState.builder().context(standaloneMsgs).build();
+        RuntimeContext rcAt80 = RuntimeContext.builder().agentState(stateAt80).build();
+        CompactionMiddleware mwStandalone =
+                new CompactionMiddleware(
+                        null,
+                        null,
+                        CompactionConfig.builder()
+                                .triggerRatio(0.80)
+                                .reserved(20_000)
+                                .keepMessages(1)
+                                .keepTokens(0)
+                                .flushBeforeCompact(false)
+                                .build());
+        List<Msg> seen = new ArrayList<>();
+        mwStandalone
+                .onReasoning(
+                        reactAgent,
+                        rcAt80,
+                        new ReasoningInput(standaloneMsgs, List.of(), null),
+                        next -> {
+                            seen.addAll(next.messages());
+                            return Flux.empty();
+                        })
+                .blockLast();
+        assertEquals(ConversationCompactor.SUMMARY_MSG_NAME, seen.get(0).getName());
+
+        AgentState stateAt100 = AgentState.builder().context(standaloneMsgs).build();
+        RuntimeContext rcAt100 = RuntimeContext.builder().agentState(stateAt100).build();
+        List<Msg> seenAt100 = new ArrayList<>();
+        new CompactionMiddleware(
+                        null,
+                        null,
+                        CompactionConfig.builder()
+                                .triggerRatio(1.0)
+                                .reserved(20_000)
+                                .keepMessages(1)
+                                .keepTokens(0)
+                                .flushBeforeCompact(false)
+                                .build())
+                .onReasoning(
+                        reactAgent,
+                        rcAt100,
+                        new ReasoningInput(standaloneMsgs, List.of(), null),
+                        next -> {
+                            seenAt100.addAll(next.messages());
+                            return Flux.empty();
+                        })
+                .blockLast();
+        assertEquals(standaloneMsgs, seenAt100);
+        assertEquals(
+                ConversationCompactor.SUMMARY_MSG_NAME,
+                new CompactionMiddleware(null, new SuccessfulSummaryModel(), ratio80)
+                        .prepareCandidate(
+                                agent(),
+                                RuntimeContext.empty(),
+                                new ModelCallInput(below85, List.of(), null, mock(Model.class)),
+                                1_000,
+                                below85,
+                                CompactionMiddlewareTest::textVolume,
+                                m -> textVolume(List.of(m)))
+                        .block()
+                        .history()
+                        .get(0)
+                        .getName());
+    }
+
+    @Test
+    void explicitTriggerTokensOverridesTriggerRatio() {
+        CompactionConfig explicitHigher =
+                CompactionConfig.builder()
+                        .triggerTokens(950)
+                        .triggerRatio(0.50)
+                        .keepMessages(1)
+                        .keepTokens(0)
+                        .flushBeforeCompact(false)
+                        .build();
+        CompactionMiddleware middleware =
+                new CompactionMiddleware(null, new SuccessfulSummaryModel(), explicitHigher);
+        List<Msg> history = List.of(userMessage("a".repeat(800)), userMessage("b".repeat(100)));
+
+        CompactionMiddleware.Candidate candidate =
+                middleware
+                        .prepareCandidate(
+                                agent(),
+                                RuntimeContext.empty(),
+                                new ModelCallInput(history, List.of(), null, mock(Model.class)),
+                                1_000,
+                                history,
+                                CompactionMiddlewareTest::textVolume,
+                                m -> textVolume(List.of(m)))
+                        .block();
+
+        assertNotNull(candidate);
+        assertEquals(history, candidate.history());
+    }
+
+    @Test
+    void defaultConfigKeepsLargeToolHistoryAppendOnlyBelowWatermark() {
+        List<Msg> history = new ArrayList<>();
+        for (int i = 0; i < 30; i++) {
+            String id = "call-" + i;
+            history.add(
+                    Msg.builder()
+                            .role(MsgRole.ASSISTANT)
+                            .content(
+                                    ToolUseBlock.builder()
+                                            .id(id)
+                                            .name("execute")
+                                            .input(Map.of())
+                                            .build())
+                            .build());
+            history.add(toolResultMessage(id, "execute", "x".repeat(2_500)));
+        }
+        history.add(userMessage("continue"));
+
+        CompactionMiddleware middleware =
+                new CompactionMiddleware(
+                        null, new SuccessfulSummaryModel(), CompactionConfig.builder().build());
+        ModelCallInput input = new ModelCallInput(history, List.of(), null, mock(Model.class));
+
+        CompactionMiddleware.Candidate candidate =
+                middleware
+                        .prepareCandidate(
+                                agent(),
+                                RuntimeContext.empty(),
+                                input,
+                                1_000_000,
+                                history,
+                                CompactionMiddlewareTest::textVolume,
+                                m -> textVolume(List.of(m)))
+                        .block();
+
+        assertNotNull(candidate);
+        assertSame(input, candidate.input());
+        assertEquals(history, candidate.history());
+    }
+
+    @Test
+    void overflowRecoveryForcesCompactionWithDefaultConfig() {
+        AtomicInteger calls = new AtomicInteger();
+        ChatModelBase model =
+                new ChatModelBase() {
+                    @Override
+                    public String getModelName() {
+                        return "overflow-default-config";
+                    }
+
+                    @Override
+                    protected Flux<ChatResponse> doStream(
+                            List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                        if (calls.getAndIncrement() == 0) {
+                            return Flux.error(new IllegalStateException("context_length_exceeded"));
+                        }
+                        return Flux.just(
+                                ChatResponse.builder()
+                                        .content(
+                                                List.of(
+                                                        TextBlock.builder()
+                                                                .text("recovered")
+                                                                .build()))
+                                        .build());
+                    }
+                };
+        CompactionMiddleware middleware =
+                new CompactionMiddleware(
+                        null, new SuccessfulSummaryModel(), CompactionConfig.builder().build());
+        ReActAgent reactAgent =
+                ReActAgent.builder()
+                        .name("overflow-default-test")
+                        .model(model)
+                        .threadJournalStore(new InMemoryThreadJournalStore())
+                        .middleware(middleware.overflowRecovery())
+                        .build();
+        RuntimeContext ctx = context("user", "overflow-default-session");
+        var run =
+                reactAgent.prepareCall(
+                        List.of(userMessage("old context" + PAD), userMessage("latest request")),
+                        ctx);
+
+        assertEquals("recovered", run.stream().blockLast(Duration.ofSeconds(10)).getTextContent());
+        assertEquals(2, calls.get());
+        assertEquals(AgentRun.Status.COMPLETED, run.status());
+    }
+
+    @Test
+    void zeroTokenTailClampUsesSingleMessageFallbackAndHonorsExplicitMessageMode() {
+        CompactionConfig maxZero = CompactionConfig.builder().keepTokensMax(0).build();
+        CompactionConfig resolvedMaxZero = maxZero.resolveForConversationBudget(1_000_000);
+        assertEquals(0, resolvedMaxZero.getKeepTokens());
+        assertEquals(1, resolvedMaxZero.getKeepMessages());
+
+        CompactionConfig tight =
+                CompactionConfig.builder().build().resolveForRequestBudget(1, 1_000, 900);
+        assertEquals(0, tight.getKeepTokens());
+        assertEquals(1, tight.getKeepMessages());
+
+        CompactionConfig explicitMessageMode =
+                CompactionConfig.builder()
+                        .keepTokens(0)
+                        .keepMessages(5)
+                        .build()
+                        .resolveForRequestBudget(1_000, 1_000, 0);
+        assertEquals(0, explicitMessageMode.getKeepTokens());
+        assertEquals(5, explicitMessageMode.getKeepMessages());
+
+        CompactionConfig lowerTrigger =
+                CompactionConfig.builder()
+                        .triggerTokens(100_000)
+                        .build()
+                        .resolveForRequestBudget(900_000, 1_000_000, 10_000);
+        assertEquals(100_000, lowerTrigger.getTriggerTokens());
+        assertEquals(50_000, lowerTrigger.getKeepTokens());
+    }
+
+    @Test
+    void truncationFallbackHandlesNullJournalAgentIdAndBlankSessionAndDefaultSession() {
+        InMemoryThreadJournalStore store = new InMemoryThreadJournalStore();
+        Model truncatedSummary =
+                new ChatModelBase() {
+                    @Override
+                    public String getModelName() {
+                        return "truncated-summary";
+                    }
+
+                    @Override
+                    protected Flux<ChatResponse> doStream(
+                            List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                        return Flux.just(ChatResponse.builder().finishReason("length").build());
+                    }
+                };
+        CompactionConfig cfg =
+                CompactionConfig.builder()
+                        .triggerTokens(10)
+                        .keepTokens(0)
+                        .keepMessages(1)
+                        .flushBeforeCompact(false)
+                        .build();
+
+        // 1. A null journalAgentId falls back to agent.getName().
+        Msg oldMsg = userMessage("old-" + PAD);
+        Msg latestMsg = userMessage("latest");
+        List<Msg> history = List.of(oldMsg, latestMsg);
+        AgentState mockState = AgentState.builder().context(history).build();
+        RuntimeContext rc =
+                RuntimeContext.builder()
+                        .userId("user")
+                        .sessionId("session")
+                        .agentState(mockState)
+                        .build();
+        var mockJournal =
+                store.open(new ThreadKey("user", "compaction-test-agent", "session", "main"), rc);
+        var mockRecorder = new InvocationRecorder(mockJournal, "turn-1");
+        try {
+            rc.put(InvocationRecorder.CONTEXT_KEY, mockRecorder);
+            mockRecorder.captureState(mockState, "test");
+            mockRecorder.flush().block();
+            CompactionMiddleware middleware =
+                    new CompactionMiddleware(
+                            null, truncatedSummary, cfg, null, false, null, null, store, null);
+            CompactionMiddleware.Candidate candidate =
+                    middleware
+                            .prepareCandidate(
+                                    agent(),
+                                    rc,
+                                    new ModelCallInput(history, List.of(), null, mock(Model.class)),
+                                    1_000,
+                                    history,
+                                    CompactionMiddlewareTest::textVolume,
+                                    m -> textVolume(List.of(m)))
+                            .block();
+            assertNotNull(candidate);
+            assertEquals(2, candidate.history().size());
+            assertTrue(
+                    candidate
+                            .history()
+                            .get(0)
+                            .getTextContent()
+                            .contains("agentId=\"compaction-test-agent\", sessionId=\"session\""));
+            assertSame(latestMsg, candidate.history().get(1));
+
+            // 2. Blank sessionId skips fallback cleanly without throwing.
+            RuntimeContext blankRc =
+                    RuntimeContext.builder()
+                            .userId("user")
+                            .sessionId("   ")
+                            .agentState(mockState)
+                            .build();
+            blankRc.put(InvocationRecorder.CONTEXT_KEY, mockRecorder);
+            CompactionMiddleware.Candidate blankCandidate =
+                    middleware
+                            .prepareCandidate(
+                                    agent(),
+                                    blankRc,
+                                    new ModelCallInput(history, List.of(), null, mock(Model.class)),
+                                    1_000,
+                                    history,
+                                    CompactionMiddlewareTest::textVolume,
+                                    m -> textVolume(List.of(m)))
+                            .block();
+            assertNotNull(blankCandidate);
+            assertEquals(history, blankCandidate.history());
+        } finally {
+            mockRecorder.close();
+        }
+
+        // 3. ReActAgent with defaultSessionId and null sessionId in RuntimeContext uses threadKey.
+        ReActAgent reactAgent =
+                ReActAgent.builder()
+                        .name("react-default")
+                        .defaultSessionId("custom-default-session")
+                        .model(truncatedSummary)
+                        .threadJournalStore(store)
+                        .build();
+        AgentState reactState = AgentState.builder().context(history).build();
+        RuntimeContext emptySessionRc =
+                RuntimeContext.builder().userId("user").agentState(reactState).build();
+        var reactJournal = store.open(reactAgent.threadKey(emptySessionRc), emptySessionRc);
+        var reactRecorder = new InvocationRecorder(reactJournal, "turn-2");
+        try {
+            emptySessionRc.put(InvocationRecorder.CONTEXT_KEY, reactRecorder);
+            reactRecorder.captureState(reactState, "test");
+            reactRecorder.flush().block();
+            CompactionMiddleware middleware =
+                    new CompactionMiddleware(
+                            null, truncatedSummary, cfg, null, false, null, null, store, null);
+            CompactionMiddleware.Candidate candidate =
+                    middleware
+                            .prepareCandidate(
+                                    reactAgent,
+                                    emptySessionRc,
+                                    new ModelCallInput(history, List.of(), null, truncatedSummary),
+                                    1_000,
+                                    history,
+                                    CompactionMiddlewareTest::textVolume,
+                                    m -> textVolume(List.of(m)))
+                            .block();
+            assertNotNull(candidate);
+            assertEquals(2, candidate.history().size());
+            assertTrue(
+                    candidate
+                            .history()
+                            .get(0)
+                            .getTextContent()
+                            .contains(
+                                    "agentId=\"react-default\","
+                                            + " sessionId=\"custom-default-session\""));
+            assertSame(latestMsg, candidate.history().get(1));
+        } finally {
+            reactRecorder.close();
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false, false", "false, true", "true, false", "true, true"})
+    void truncationCheckpointsFallbackStateOnlyWhenItMatchesCurrentHistory(
+            boolean reactAgent, boolean matchingState) {
+        var store = new InMemoryThreadJournalStore();
+        var rc = context("user", "session");
+        var key = new ThreadKey("user", "compaction-test-agent", "session", "main");
+        var journal = store.open(key, rc);
+        var old = userMessage("old-" + PAD);
+        var latest = userMessage("latest");
+        var history = List.of(old, latest);
+        var agent = reactAgent ? mock(ReActAgent.class) : mock(Agent.class);
+        when(agent.getName()).thenReturn(key.agentId());
+        var fallbackState =
+                AgentState.builder()
+                        .context(matchingState ? history : List.of(old, userMessage("other")))
+                        .build();
+        if (agent instanceof ReActAgent react) {
+            when(react.threadKey(rc)).thenReturn(key);
+            when(react.getAgentState(rc)).thenReturn(fallbackState);
+        } else {
+            when(agent.getAgentState()).thenReturn(fallbackState);
+        }
+        var summary = mock(Model.class);
+        when(summary.stream(any(), any(), any()))
+                .thenReturn(Flux.just(ChatResponse.builder().finishReason("length").build()));
+        var config =
+                CompactionConfig.builder()
+                        .triggerTokens(10)
+                        .keepTokens(0)
+                        .keepMessages(1)
+                        .flushBeforeCompact(false)
+                        .build();
+        var middleware =
+                new CompactionMiddleware(
+                        null, summary, config, null, false, null, null, store, null);
+        var recorder = new InvocationRecorder(journal, "turn");
+        try {
+            rc.put(InvocationRecorder.CONTEXT_KEY, recorder);
+            var candidate =
+                    middleware
+                            .prepareCandidate(
+                                    agent,
+                                    rc,
+                                    new ModelCallInput(history, List.of(), null, summary),
+                                    1_000,
+                                    history,
+                                    CompactionMiddlewareTest::textVolume,
+                                    msg -> textVolume(List.of(msg)))
+                            .block();
+            assertNotNull(candidate);
+            var archived = ThreadHistory.transcript(journal).messages();
+            if (matchingState) {
+                assertTrue(candidate.history().get(0).getTextContent().contains("thread_history"));
+                assertSame(latest, candidate.history().get(1));
+                assertEquals(
+                        history.stream().map(Msg::getId).toList(),
+                        archived.stream().map(Msg::getId).toList());
+            } else {
+                assertEquals(history, candidate.history());
+                assertTrue(archived.isEmpty());
+            }
+        } finally {
+            recorder.close();
+        }
+    }
+
     static final class PruneDeclarationTools {
         @Tool(name = "protected_output", description = "Protected output", prunable = false)
         public String protectedOutput() {
@@ -1040,5 +1696,379 @@ class CompactionMiddlewareTest {
         public synchronized Throwable getCause() {
             return this;
         }
+    }
+
+    /**
+     * End to end through {@link HarnessAgent#streamEvents}: a proactive compaction raised inside
+     * final request preparation reaches the subscriber as started / finished custom events, in
+     * that order and before the reasoning reply, without the application wiring any observer.
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void proactiveCompactionReachesStreamEventsSubscriber(boolean withJournal) {
+        List<AgentEvent> events = Collections.synchronizedList(new ArrayList<>());
+        ChatModelBase model = summaryThenReplyModel(events);
+        HarnessAgent.Builder builder =
+                HarnessAgent.builder()
+                        .name("compaction-events")
+                        .model(model)
+                        .workspace(workspace)
+                        .abstractFilesystem(new LocalFilesystem(workspace))
+                        .compaction(
+                                CompactionConfig.builder()
+                                        .triggerMessages(2)
+                                        .keepMessages(1)
+                                        .flushBeforeCompact(false)
+                                        .build());
+        if (withJournal) builder.threadJournalStore(new InMemoryThreadJournalStore());
+        try (HarnessAgent agent = builder.build()) {
+            var ctx = context("user", withJournal ? "journaled" : "plain");
+            for (String text : List.of("first " + PAD, "second", "third")) {
+                agent.streamEvents(userMessage(text), ctx)
+                        .doOnNext(events::add)
+                        .blockLast(Duration.ofSeconds(10));
+            }
+            if (withJournal) {
+                var facts = agent.threadJournal(ctx).readAfter(0, 1000);
+                assertTrue(
+                        facts.stream()
+                                .noneMatch(
+                                        e ->
+                                                e.type()
+                                                                .equals(
+                                                                        "extension/context_compaction_started")
+                                                        || e.type()
+                                                                .equals(
+                                                                        "extension/context_compaction_finished")),
+                        "reporting is stream-only: the journal carries no mirrored event records");
+                assertTrue(facts.stream().anyMatch(e -> e.type().equals("compaction/start")));
+                assertTrue(facts.stream().anyMatch(e -> e.type().equals("compaction/end")));
+            }
+        }
+
+        List<String> lifecycle =
+                events.stream()
+                        .filter(
+                                e ->
+                                        e instanceof CustomEvent custom
+                                                && custom.getName()
+                                                        .startsWith("context_compaction_"))
+                        .map(e -> ((CustomEvent) e).getName())
+                        .toList();
+        // Three turns at triggerMessages(2): the second and third each compact once. Every
+        // started must be immediately followed by its finished.
+        assertFalse(lifecycle.isEmpty());
+        for (int i = 0; i < lifecycle.size(); i += 2) {
+            assertEquals(
+                    List.of(
+                            ConversationCompactor.COMPACTION_STARTED_EVENT,
+                            ConversationCompactor.COMPACTION_FINISHED_EVENT),
+                    lifecycle.subList(i, Math.min(i + 2, lifecycle.size())));
+        }
+        CustomEvent finished =
+                (CustomEvent)
+                        events.stream()
+                                .filter(
+                                        e ->
+                                                e instanceof CustomEvent custom
+                                                        && ConversationCompactor
+                                                                .COMPACTION_FINISHED_EVENT
+                                                                .equals(custom.getName()))
+                                .findFirst()
+                                .orElseThrow();
+        assertEquals("completed", finished.getValue().get("status"));
+        assertTrue(
+                ((Number) finished.getValue().get("afterMsgCount")).intValue() > 0
+                        && ((Number) finished.getValue().get("afterTokenCount")).longValue() > 0,
+                "a completed compaction reports the metrics of the messages it produced");
+        // Each compaction runs inside request preparation: its finished event precedes the
+        // model call of the reasoning step it prepared.
+        for (int i = 0; i < events.size(); i++) {
+            if (events.get(i) instanceof CustomEvent custom
+                    && ConversationCompactor.COMPACTION_FINISHED_EVENT.equals(custom.getName())) {
+                assertTrue(
+                        events.subList(i + 1, events.size()).stream()
+                                .anyMatch(ModelCallStartEvent.class::isInstance),
+                        "a model call must follow the finished event");
+            }
+        }
+    }
+
+    /**
+     * Emergency compaction after a provider overflow reports the same lifecycle as a proactive
+     * one, so a UI can explain the retry instead of showing an unexplained second model call.
+     */
+    @Test
+    void overflowRecoveryCompactionReachesStreamEventsSubscriber() {
+        List<AgentEvent> events = Collections.synchronizedList(new ArrayList<>());
+        AtomicInteger overflowed = new AtomicInteger();
+        ChatModelBase model =
+                new ChatModelBase() {
+                    public String getModelName() {
+                        return "overflow-once-events";
+                    }
+
+                    protected Flux<ChatResponse> doStream(
+                            List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                        boolean summary = isSummaryRequest(messages);
+                        // The first reasoning call overflows; flush and summary calls never do.
+                        if (!summary && overflowed.compareAndSet(0, 1)) {
+                            return Flux.error(new IllegalStateException("context_length_exceeded"));
+                        }
+                        return Flux.just(
+                                ChatResponse.builder()
+                                        .content(
+                                                List.of(
+                                                        TextBlock.builder()
+                                                                .text(
+                                                                        summary
+                                                                                ? "SUMMARY"
+                                                                                : "answer")
+                                                                .build()))
+                                        .build());
+                    }
+                };
+        var recovery =
+                new CompactionMiddleware(
+                                null,
+                                null,
+                                CompactionConfig.builder()
+                                        .triggerMessages(Integer.MAX_VALUE)
+                                        .triggerTokens(Integer.MAX_VALUE)
+                                        .build())
+                        .overflowRecovery();
+        ReActAgent agent =
+                ReActAgent.builder()
+                        .name("overflow-compaction-events")
+                        .model(model)
+                        .middleware(recovery)
+                        .build();
+        var ctx = context("user", "overflow-events");
+        // Sent as input so the agent owns the state; the recovery compacts the padded prefix
+        // and keeps the latest user message as the tail.
+        List<Msg> history = List.of(userMessage("old " + PAD), userMessage("latest"));
+
+        agent.streamEvents(history, ctx).doOnNext(events::add).blockLast(Duration.ofSeconds(10));
+        assertEquals(1, overflowed.get());
+        assertEquals(
+                "answer",
+                events.stream()
+                        .filter(AgentResultEvent.class::isInstance)
+                        .map(e -> ((AgentResultEvent) e).getResult().getTextContent())
+                        .findFirst()
+                        .orElseThrow());
+
+        List<String> lifecycle =
+                events.stream()
+                        .filter(
+                                e ->
+                                        e instanceof CustomEvent custom
+                                                && custom.getName()
+                                                        .startsWith("context_compaction_"))
+                        .map(e -> ((CustomEvent) e).getName())
+                        .toList();
+        assertEquals(
+                List.of(
+                        ConversationCompactor.COMPACTION_STARTED_EVENT,
+                        ConversationCompactor.COMPACTION_FINISHED_EVENT),
+                lifecycle);
+        assertEquals(
+                "completed",
+                events.stream()
+                        .filter(
+                                e ->
+                                        e instanceof CustomEvent custom
+                                                && ConversationCompactor.COMPACTION_FINISHED_EVENT
+                                                        .equals(custom.getName()))
+                        .map(e -> ((CustomEvent) e).getValue().get("status"))
+                        .findFirst()
+                        .orElseThrow());
+    }
+
+    /** Minimal structured-output target for the structured call-path compaction tests. */
+    public static class WeatherReport {
+        public String location;
+    }
+
+    private static boolean hasCompactionLifecycle(List<AgentEvent> events) {
+        return events.stream()
+                .anyMatch(
+                        e ->
+                                e instanceof CustomEvent custom
+                                        && ConversationCompactor.COMPACTION_STARTED_EVENT.equals(
+                                                custom.getName()));
+    }
+
+    /**
+     * A fallback structured-output call (synthetic generate_response tool) still reports
+     * compaction progress: the structured entry points bind the same call publisher.
+     */
+    @Test
+    void fallbackStructuredOutputCallReachesStreamEventsSubscriber() {
+        List<AgentEvent> events = Collections.synchronizedList(new ArrayList<>());
+        ChatModelBase model =
+                new ChatModelBase() {
+                    public String getModelName() {
+                        return "structured-compaction";
+                    }
+
+                    protected Flux<ChatResponse> doStream(
+                            List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                        if (isSummaryRequest(messages)) {
+                            return Flux.just(
+                                    ChatResponse.builder()
+                                            .content(
+                                                    List.of(
+                                                            TextBlock.builder()
+                                                                    .text("SUMMARY")
+                                                                    .build()))
+                                            .build());
+                        }
+                        Msg last = messages.get(messages.size() - 1);
+                        if (last.getRole() == MsgRole.TOOL) {
+                            return Flux.just(
+                                    ChatResponse.builder()
+                                            .content(
+                                                    List.of(
+                                                            TextBlock.builder()
+                                                                    .text("Done")
+                                                                    .build()))
+                                            .build());
+                        }
+                        Map<String, Object> input = Map.of("response", Map.of("location", "Paris"));
+                        ToolUseBlock use =
+                                ToolUseBlock.builder()
+                                        .id("call-1")
+                                        .name("generate_response")
+                                        .input(input)
+                                        .content(JsonUtils.getJsonCodec().toJson(input))
+                                        .build();
+                        return Flux.just(
+                                new ChatResponse("c1", List.of(use), null, Map.of(), "tool_use"));
+                    }
+                };
+        try (HarnessAgent agent =
+                HarnessAgent.builder()
+                        .name("structured-compaction-agent")
+                        .model(model)
+                        .workspace(workspace)
+                        .abstractFilesystem(new LocalFilesystem(workspace))
+                        .threadJournalStore(new InMemoryThreadJournalStore())
+                        .compaction(
+                                CompactionConfig.builder()
+                                        .triggerMessages(2)
+                                        .keepMessages(1)
+                                        .flushBeforeCompact(false)
+                                        .build())
+                        .build()) {
+            var ctx = context("user", "structured-fallback");
+            for (String text : List.of("first " + PAD, "second", "third")) {
+                agent.streamEvents(List.of(userMessage(text)), WeatherReport.class, ctx)
+                        .doOnNext(events::add)
+                        .blockLast(Duration.ofSeconds(10));
+            }
+        }
+        assertTrue(hasCompactionLifecycle(events), "structured fallback call reports compaction");
+    }
+
+    /**
+     * A native structured-output call (response_format) still reports compaction progress: the
+     * structured entry points bind the same call publisher.
+     */
+    @Test
+    void nativeStructuredOutputCallReachesStreamEventsSubscriber() {
+        List<AgentEvent> events = Collections.synchronizedList(new ArrayList<>());
+        ChatModelBase model =
+                new ChatModelBase() {
+                    public String getModelName() {
+                        return "native-structured-compaction";
+                    }
+
+                    @Override
+                    public boolean supportsNativeStructuredOutput() {
+                        return true;
+                    }
+
+                    protected Flux<ChatResponse> doStream(
+                            List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                        return Flux.just(
+                                ChatResponse.builder()
+                                        .content(
+                                                List.of(
+                                                        TextBlock.builder()
+                                                                .text(
+                                                                        isSummaryRequest(messages)
+                                                                                ? "SUMMARY"
+                                                                                : "{\"location\":\"Paris\"}")
+                                                                .build()))
+                                        .build());
+                    }
+                };
+        try (HarnessAgent agent =
+                HarnessAgent.builder()
+                        .name("native-structured-compaction-agent")
+                        .model(model)
+                        .workspace(workspace)
+                        .abstractFilesystem(new LocalFilesystem(workspace))
+                        .threadJournalStore(new InMemoryThreadJournalStore())
+                        .compaction(
+                                CompactionConfig.builder()
+                                        .triggerMessages(2)
+                                        .keepMessages(1)
+                                        .flushBeforeCompact(false)
+                                        .build())
+                        .build()) {
+            var ctx = context("user", "structured-native");
+            for (String text : List.of("first " + PAD, "second", "third")) {
+                agent.streamEvents(List.of(userMessage(text)), WeatherReport.class, ctx)
+                        .doOnNext(events::add)
+                        .blockLast(Duration.ofSeconds(10));
+            }
+        }
+        assertTrue(hasCompactionLifecycle(events), "structured native call reports compaction");
+    }
+
+    /** Serves a summary when the request is the compaction prompt, a short reply otherwise. */
+    private ChatModelBase summaryThenReplyModel(List<AgentEvent> events) {
+        return new ChatModelBase() {
+            public String getModelName() {
+                return "summary-then-reply";
+            }
+
+            protected Flux<ChatResponse> doStream(
+                    List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                boolean summary = isSummaryRequest(messages);
+                if (summary) {
+                    // The subscriber must already know the compaction started.
+                    assertTrue(
+                            events.stream()
+                                    .anyMatch(
+                                            e ->
+                                                    e instanceof CustomEvent custom
+                                                            && ConversationCompactor
+                                                                    .COMPACTION_STARTED_EVENT
+                                                                    .equals(custom.getName())),
+                            "started event must precede the summary model call");
+                }
+                return Flux.just(
+                        ChatResponse.builder()
+                                .content(
+                                        List.of(
+                                                TextBlock.builder()
+                                                        .text(summary ? "SUMMARY" : "reply")
+                                                        .build()))
+                                .build());
+            }
+        };
+    }
+
+    /** The standard summary prompt is the only request that carries its role header. */
+    private static boolean isSummaryRequest(List<Msg> messages) {
+        return messages.stream()
+                .anyMatch(
+                        msg ->
+                                msg.getTextContent() != null
+                                        && msg.getTextContent()
+                                                .contains("Context Extraction Assistant"));
     }
 }

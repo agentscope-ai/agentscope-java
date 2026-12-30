@@ -96,6 +96,8 @@ Harness includes the current date (`session_state`) and the subagent capability/
 
 Stable instructions stay in the first text block. Volatile framework state goes in the second block, and `MessageMetadataKeys.SYSTEM_CACHE_PREFIX_BLOCKS = 1` marks the first block as the stable prefix. This keeps the instructions eligible for automatic prefix caching and Anthropic explicit system caching (`AnthropicBaseFormatter`) when volatile state changes. A change in the second block also affects prefix reuse for all messages that follow it. Ordinary `ContextBlock.runtime(...)` data, reference material, team notices and delivered task results retain their existing data channels. Harness may omit the date to fit the input budget. Recompilation replaces the previous date without adding it to conversation history.
 
+When a session spans multiple calendar days (or resumes on a later day than earlier history), Harness projects immutable `<CONVERSATION_DATE>` temporal anchors onto the request copy of compaction summaries, each day group's first genuine user turn, and cross-day tool-only resumes without mutating durable history or adding extra messages. Same-day sessions stay unchanged, the turn's resolved date is frozen once per call so mid-turn midnight crossings do not invalidate prefix caches, and date anchors drop gracefully under tight budgets before rejecting a request. Compaction summaries preserve covered timestamps and date spans across days.
+
 <span id="add-dynamic-business-context" />
 
 ### Add current business information
@@ -147,7 +149,7 @@ Persisted notifications are recognized by message ID, including after copying or
 
 Harness skips request-only projections at the end of the conversation when placing automatic prompt cache breakpoints. This includes a skill catalog moved to the end to avoid a trailing Assistant message. The request copy carries `MessageMetadataKeys.CACHE_CONTROL = false` unless the caller supplied a directive. With `GenerateOptions.cacheControl(true)`, Anthropic, DashScope, and OpenAI-compatible formatters look back to the latest eligible message. Multi-agent formatters preserve the boundary between a cached conversation prefix and these trailing projections, including when the caller marks a message explicitly.
 
-Tags such as `TASK_STATE`, `RUNTIME_STATE`, and `HARNESS_CONTEXT` identify purpose and origin. They help the model interpret content, but do not authorize an action or isolate untrusted instructions. Tool schemas describe callable tools; [permissions](/dev/en/docs/building-blocks/permission-system) separately decide whether execution may proceed. Filtering tools or omitting a source from the current request does not erase information already present in conversation history.
+Tags such as `TASK_STATE`, `RUNTIME_STATE`, `HARNESS_CONTEXT`, and `CONVERSATION_DATE` identify purpose and origin. They help the model interpret content, but do not authorize an action or isolate untrusted instructions. Tool schemas describe callable tools; [permissions](/dev/en/docs/building-blocks/permission-system) separately decide whether execution may proceed. Filtering tools or omitting a source from the current request does not erase information already present in conversation history.
 
 ## Keep the task visible during long work
 
@@ -246,9 +248,9 @@ These are the defaults: results exceeding 80,000 characters are eligible, and th
 
 ### Shorten accumulated conversation
 
-Conversation compaction addresses repeated rounds of work. Its lightweight passes first truncate old tool arguments when configured and prune sufficiently large aggregates of older tool output. If the remaining history meets the message or token trigger, it summarizes a prefix and keeps a recent tail, preserving tool-call/result boundaries. The built-in summarizer keeps the latest user input verbatim before the retained tool steps even when those steps fill the configured tail.
+By default, conversation compaction leaves old tool arguments and results intact below the token watermark, avoiding prefix-cache misses caused by those rewrites. At the default watermark, 80% of the model context window or configured input cap, Harness tries to summarize a prefix and keeps a recent tail without splitting tool calls from their results. The built-in summarizer keeps the latest user input verbatim before the retained tool steps even when those steps fill the configured tail.
 
-Tool-result pruning also shortens only text, keeping non-text blocks and retained text in their original order. Each result shares one head/tail text allowance and keeps its tool-call ID, tool name, metadata, state, and execution details. Pruning does not create a recovery file for each result; use Session Log to retrieve the original evidence when enabled. Retained media still counts toward the final request budget.
+When explicitly opted in via `PruneConfig`, tool-result pruning shortens only text, keeping non-text blocks and retained text in their original order. Each result shares one head/tail text allowance and keeps its tool-call ID, tool name, metadata, state, and execution details. Pruning does not create a recovery file for each result; use Session Log to retrieve the original evidence when enabled. Retained media still counts toward the final request budget.
 
 For image-heavy sessions, set `CompactionConfig.builder().maxImages(4)` to keep the four newest images inline across messages and tool results. During request preparation, older inline Base64 images are saved under `large_tool_results/context-images/` in the scoped workspace and replaced with text pointing to their files. Images backed by URLs or provider IDs are not fetched; excess images of these types, or images on a middleware without a filesystem, are replaced by a notice without a path. If decoding or uploading any image fails, no image replacements are applied for that turn. Normal compaction still runs on the original messages when its threshold is reached. The default, `maxImages(0)`, leaves the count unlimited.
 
@@ -269,7 +271,7 @@ agentBuilder.compaction(CompactionConfig.builder()
 
 The standard summary records session intent, user preferences and corrections, every genuine user message, decisions, artifacts, commands and errors, pending tasks, and the current work with an optional next step; still-active constraints — including security-relevant rules — are kept in the user's wording, and earlier compaction summaries and framework-injected messages are never treated as user speech. The working conversation becomes the summary plus recent messages, and the summary message notes that preserved post-cutoff messages are newer than the summary itself (while clarifying when a carried-forward latest user message was already included in the summary); exact tail boundaries can expand to keep tool exchanges intact. Summarization and truncation are lossy. Keep critical requirements in explicit state, store important artifacts, and retrieve original evidence when needed.
 
-A summary replaces the conversation only when it is complete and actually smaller. Output stopped at a provider token limit, tool-call output, or empty text is rejected; a missing finish reason is accepted so providers that do not report one keep working. The complete candidate — the summary wrapper, merged prior summaries, and the kept tail — is measured with the same configured estimator as the final request check, and a candidate that is not strictly smaller keeps the current conversation. However aggressive the keep settings are, the newest message always survives verbatim, so a request never degrades to a summary alone. A rejected summary leaves the already-applied lightweight reductions in place; model errors and cancellation still propagate unchanged.
+A summary replaces the conversation only when it is complete and actually smaller. Each batch rejects output stopped at a provider token limit, an explicit `incomplete` or `content_filter` finish reason, tool calls, or empty text. A rejected batch stops the sequence. A missing finish reason is allowed. The complete candidate — the summary wrapper, merged prior summaries, and the kept tail — is measured with the same configured estimator as the final request check, and only a strictly smaller candidate can replace the working conversation. However aggressive the keep settings are, the newest message always survives verbatim, so a request never degrades to a summary alone. If the summary input exceeds the summary model’s local budget, Harness summarizes it in batches on that model and carries the prior batch’s summary forward. When a summary is rejected or its input cannot fit the local budget, Harness can retain the previous summary and recent tail with a `thread_history` reference. If any message to be removed is missing from that lookup, Harness checkpoints the current working history and checks again. Before truncating, Harness verifies that the lookup returns the original messages being removed. A matching ID with different content is insufficient. Otherwise the working history retains any already-completed lightweight reductions. Provider-reported context overflow follows the existing model error handling.
 
 <span id="coordination-with-memory" />
 
@@ -280,6 +282,18 @@ To keep a synthetic message out of the built-in compaction summary and pre-compa
 <span id="what-compaction-does-not-touch" />
 
 Compaction changes the conversation list, not the independently stored task, plan, or permission state. Background subagent work has its own task lifecycle; see [Subagent](/dev/en/docs/harness/subagent) for result delivery and recovery.
+
+### Request compaction at a subtask boundary
+
+To let the model request an earlier summary, add `.enableCompactContext(0.2)` to the `CompactionConfig.builder()` chain. Harness registers `compact_context` only when you opt in and compaction is enabled. The buffer must be greater than 0 and less than 1. Only the token trigger moves earlier. The message-count trigger is off by default. If you set `.triggerMessages(50)`, it still takes 50 messages to trigger automatic compaction by count, even with the buffer.
+
+Java reduces the effective conversation token trigger by a fraction of that trigger. For a 100,000-token window and an effective trigger of 80,000, a buffer of 0.2 gives 64,000 (80,000 × 0.8). Python subtracts the buffer from the trigger ratio, giving 60,000 with the same numbers ((0.8 − 0.2) × 100,000). Java caps a positive `triggerTokens` at the available conversation budget. With the default `triggerTokens = 0`, Harness applies `triggerRatio` (default 0.80) to the input window or lower input cap, subtracts fixed inputs, and caps the result at the available conversation budget before applying the buffer. Without a declared or learned window, Harness starts with a fallback input budget of 64,000 tokens before accounting for fixed inputs.
+
+For example, `not_long_enough estimated_tokens=11400 threshold_tokens=64000` reports the conversation estimate after lightweight reductions and the buffered trigger. Even above the trigger a safe cutoff is required. Keep the full context during an investigation or when exact earlier details still matter.
+
+The tool returns `pending: compact_context` immediately. After the batch completes, Harness processes requests from that batch together while preparing the next model call. The original journal keeps the pending receipt. The validated request and active history show `compressed` with message counts before and after, `not_long_enough` if the threshold or safe cutoff prevented summarization, or `failed` if the summary failed validation or generation. A failed early request alone cannot truncate history. If the automatic threshold is also met, the verified `thread_history` fallback can still apply. If no further request is prepared, the pending receipt does not imply success.
+
+Inbox notifications after the tool results stay with the batch. If a middleware edits only the model request or the iteration limit adds a final instruction, Harness reports `failed` for the proactive request and keeps those edits out of active history. Automatic compaction can still reduce the model input.
 
 <span id="3-overflow-safety-net" />
 
@@ -339,9 +353,9 @@ Source names start with a letter or digit and contain only letters, digits, `_`,
 
 Default estimation includes messages, tool schemas, and multimodal placeholders. With a known model window, the default output reservation is one eighth of the window, capped at 4,096; the safety margin is 2%, with each at least one token. A larger explicit output request reserves more space. Unknown windows use a 64,000-token input fallback; if a request still overflows, the window stated in the provider error is remembered and replaces this fallback for subsequent requests. Workspace `maxContextTokens` (default 8,000) limits material preparation; it is not the final request budget.
 
-Harness enables compaction and tool-result offloading by default. Use `disableCompaction()` or `disableToolResultEviction()` to disable them independently. Default compaction triggers at 50 messages or the conversation token allowance calculated from the final request. `triggerTokens(0)` selects that dynamic allowance; a positive value can lower the trigger. The dynamic tail targets 25% of the allowance, bounded to 2,000–8,000 tokens and capped at half the available conversation budget. Set `keepTokens(0)` to use `keepMessages` instead.
+Harness enables compaction and tool-result offloading by default. Use `disableCompaction()` or `disableToolResultEviction()` to disable them independently. With `triggerMessages = 0` and `triggerTokens = 0`, the model window (or a lower configured input cap) sets the basis for the full-input watermark (`triggerRatio = 0.80`) and the retained tail (`keepTokensRatio = 0.10`). The tail is capped at half the available conversation budget and can be further bounded with `keepTokensMin` and `keepTokensMax`. Set `keepTokens(0)` to use `keepMessages`. For 1M-token windows, use `agentBuilder.contextPolicy(ContextPolicy.fromMap(Map.of("maxInputTokens", 128_000)))` to set a hard limit on estimated input. A positive `triggerTokens` sets the history-token threshold for starting compaction.
 
-Argument truncation is off until `truncateArgs(...)` is configured. Its defaults trigger at 25 messages or 40,000 estimated tokens and protect the latest 20 messages. `maxArgLength` is the eligibility threshold; an eligible string is replaced with a sentinel-prefixed placeholder (`<<AGENTSCOPE_HISTORY_ARG_OMITTED original_chars=...>> (...)`) without retaining leading raw file content, and marked with `agentscope.tool_args_truncated` so subsequent passes do not rewrite it again. Built-in `write_file`, `edit_file` (`new_string`), and `execute` reject calls whose arguments echo an omission placeholder. Aggregate result pruning is enabled within compaction: it protects the latest 40,000 tokens of tool output, requires 20,000 prunable tokens, and keeps 2,000-character previews. Prune exemptions follow the tool's own registration: `@Tool(prunable = false)` keeps a tool's results out of pruning — the built-in `read_file`, `memory_search`, `memory_get`, and `thread_search` declare it — and `PruneConfig` `excludedTools(...)` adds name-based exemptions. When one message contains multiple tool results, each result is counted independently toward these budgets. Customize via `CompactionConfig.PruneConfig` or use `.prune(null)` to disable it.
+Argument truncation is off until `truncateArgs(...)` is configured. Its defaults trigger at 25 messages or 40,000 estimated tokens and protect the latest 20 messages. `maxArgLength` is the eligibility threshold; an eligible string is replaced with a sentinel-prefixed placeholder (`<<AGENTSCOPE_HISTORY_ARG_OMITTED original_chars=...>> (...)`) without retaining leading raw file content, and marked with `agentscope.tool_args_truncated` so subsequent passes do not rewrite it again. Built-in `write_file`, `edit_file` (`new_string`), and `execute` reject calls whose arguments echo an omission placeholder. Aggregate tool-result pruning (`CompactionConfig.PruneConfig`) is also off by default (`null`) to avoid rewriting old results during ordinary turns; opt in via `.prune(CompactionConfig.PruneConfig.defaults())` or a custom `PruneConfig` (for example on non-caching backends). When enabled, its defaults protect the latest 40,000 tokens of tool output, require 20,000 prunable tokens, and keep 2,000-character previews; exemptions follow `@Tool(prunable = false)` — declared by `read_file`, `memory_search`, `memory_get`, and `thread_search` — plus `PruneConfig.excludedTools(...)`, counting each result independently when a message batches multiple results.
 
 Use `.model(...)` on `CompactionConfig` for a separate summary model and `.summaryPrompt(...)` for a custom template containing `{messages}`. `flushBeforeCompact` defaults to `true`. For custom material selection, `contextSelectionPolicy` returns omission order; it must not return unknown or duplicate IDs, required material, or System instructions.
 
@@ -430,6 +444,43 @@ try (HarnessAgent agent = agentBuilder.build()) {
 `context_build` reports both successful and failed preparation, before a provider request. The type check above applies to live, in-process SDK events. After JSON storage or transport, read `context_manifest` as a JSON object.
 
 The default native Thread journal stores this as `context/build`. Decode the record's payload with `SessionEvent.data()` and read its `event.value.context_manifest` object. Use `agent.threadJournal(ctx)` to inspect a past session and correlate the record with its session, turn, and run. See [Session operations, events, and recovery](/dev/en/docs/harness/session-log) for log access. A Manifest cannot replay full prompts or restore a session. Source IDs can contain filenames, so apply your application's access controls when exporting diagnostic records.
+
+<span id="compaction-lifecycle-events" />
+
+### Show compaction progress
+
+A conversation summary is a model call of its own and can take as long as a reasoning step. `context_build` arrives only after it finishes, so an interface that waits for it cannot tell a long compaction from a stalled agent. Each compaction therefore announces itself in the same `streamEvents` stream as two custom events, both before the reply of the turn that triggered it:
+
+- `context_compaction_started` — emitted once the trigger is met, before the memory flush and the summary call. Value: `compactionId`, `beforeMsgCount`, `beforeTokenCount`.
+- `context_compaction_finished` — emitted when the compaction ends. Adds `status`: `completed`, `failed` (the summary model errored) or `cancelled` (the call was cancelled). A completed compaction also carries `afterMsgCount` and `afterTokenCount`.
+
+```java
+agent.streamEvents(request, ctx)
+        .doOnNext(event -> {
+            if (event instanceof CustomEvent custom) {
+                switch (custom.getName()) {
+                    case "context_compaction_started" ->
+                            view.showStatus("Compacting conversation…");
+                    case "context_compaction_finished" -> {
+                        Map<String, Object> value = custom.getValue();
+                        if ("completed".equals(value.get("status"))) {
+                            Object after = value.get("afterMsgCount");
+                            view.showStatus(after == null
+                                    ? "Compacted " + value.get("beforeMsgCount") + " messages"
+                                    : "Compacted " + value.get("beforeMsgCount")
+                                            + " → " + after + " messages");
+                        } else {
+                            view.showStatus("Compaction " + value.get("status"));
+                        }
+                    }
+                    default -> { }
+                }
+            }
+        })
+        .blockLast();
+```
+
+The events cover ordinary compaction, overflow recovery and compaction triggered directly from the compaction middleware, with or without native logging. Message counts exclude the System prefix, and token counts are net of the fixed input overhead (both under the configured estimator). `afterMsgCount`/`afterTokenCount` are absent when the estimator fails on a completed compaction. `completed` means the compaction computation ran to its end — the event may arrive before the journal has committed its records, so treat it as progress, not as durable confirmation. A summary-model timeout is reported as `failed`, not `cancelled`. `failed` only reports that this compaction attempt failed; on an ordinary summary failure the middleware can still continue reasoning with the original input. `cancelled` is emitted on the cancellation path and is intended for other subscribers or post-hoc inspection — the client that initiated the cancellation may never see it. Unknown event names should be ignored, as with any custom event.
 
 <span id="related-pages" />
 

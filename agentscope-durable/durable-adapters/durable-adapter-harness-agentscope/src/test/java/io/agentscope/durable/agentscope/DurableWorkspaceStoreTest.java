@@ -18,6 +18,8 @@ package io.agentscope.durable.agentscope;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
@@ -27,6 +29,7 @@ import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.durable.DurableException;
 import io.agentscope.durable.DurableJson;
 import io.agentscope.durable.DurableTypes.SessionKey;
 import io.agentscope.durable.DurableTypes.SessionSpec;
@@ -60,6 +63,92 @@ class DurableWorkspaceStoreTest {
     private static final String FINALIZATION_TIME = "2026-01-01T00:00:00Z";
 
     @TempDir Path directory;
+
+    @Test
+    void retryOfConditionalWriteReturnsItsReceiptWithoutReplacingANewerFile() throws Exception {
+        try (var backend = LocalBackend.open(directory)) {
+            var context = start(backend);
+            var store = new DurableWorkspaceStore(context);
+            Map<String, Object> first = Map.of("content", "one");
+            Map<String, Object> second = Map.of("content", "two");
+            long created = store.putIfVersion("create", NAMESPACE, "note", first, 0);
+            assertTrue(created > 0);
+            assertEquals(0L, store.putIfVersion("stale", NAMESPACE, "note", first, 0));
+            long updated = store.putIfVersion("edit", NAMESPACE, "note", second, created);
+            assertTrue(updated > created);
+
+            var recovered =
+                    new DurableWorkspaceStore(
+                            new HarnessContext(backend, context.lease(), new AtomicBoolean()));
+            assertEquals(created, recovered.putIfVersion("create", NAMESPACE, "note", first, 0));
+            assertEquals(0L, recovered.putIfVersion("stale", NAMESPACE, "note", first, 0));
+            var changed =
+                    assertThrows(
+                            DurableException.class,
+                            () -> recovered.putIfVersion("create", NAMESPACE, "note", second, 0));
+            assertEquals(DurableException.Code.CONFLICT, changed.code());
+            assertEquals(updated, recovered.get(NAMESPACE, "note").version());
+            assertEquals(second, recovered.get(NAMESPACE, "note").value());
+            recovered.delete(NAMESPACE, "note");
+            assertEquals(0, recovered.putIfVersion("stale", NAMESPACE, "note", first, 0));
+            recovered.readSnapshot(
+                    () -> {
+                        assertEquals(
+                                created,
+                                recovered.putIfVersion("create", NAMESPACE, "note", first, 0));
+                        assertNull(recovered.get(NAMESPACE, "note"));
+                        return null;
+                    });
+            assertNull(recovered.get(NAMESPACE, "note"));
+            assertTrue(recovered.putIfVersion("new", NAMESPACE, "note", first, 0) > updated);
+        }
+    }
+
+    @Test
+    void olderReceiptsCannotUndoLaterMutationsInTheSameSnapshot() throws Exception {
+        try (var backend = LocalBackend.open(directory)) {
+            var store = new DurableWorkspaceStore(start(backend));
+            Map<String, Object> first = Map.of("content", "one");
+            Map<String, Object> second = Map.of("content", "two");
+            store.readSnapshot(
+                    () -> {
+                        var create = store.putIfVersion("create", NAMESPACE, "note", first, 0);
+                        var edit = store.putIfVersion("edit", NAMESPACE, "note", second, create);
+                        assertEquals(
+                                create, store.putIfVersion("create", NAMESPACE, "note", first, 0));
+                        assertEquals(second, store.get(NAMESPACE, "note").value());
+                        store.delete(NAMESPACE, "note");
+                        assertEquals(
+                                edit,
+                                store.putIfVersion("edit", NAMESPACE, "note", second, create));
+                        assertNull(store.get(NAMESPACE, "note"));
+                        return null;
+                    });
+        }
+    }
+
+    @Test
+    void explicitMutationIdLimitCountsUtf16CodeUnits() throws Exception {
+        try (var backend = LocalBackend.open(directory)) {
+            var invoked = new AtomicInteger();
+            var store =
+                    new DurableWorkspaceStore(
+                            start(backend),
+                            () -> "unused",
+                            () -> null,
+                            invoked::incrementAndGet,
+                            null);
+            var value = Map.<String, Object>of("content", "one");
+            String boundary = "😀".repeat(128);
+            assertTrue(store.putIfVersion(boundary, NAMESPACE, "note", value, 0) > 0);
+            var tooLong =
+                    assertThrows(
+                            DurableException.class,
+                            () -> store.putIfVersion(boundary + "a", NAMESPACE, "note", value, 0));
+            assertEquals(DurableException.Code.INVALID, tooLong.code());
+            assertEquals(1, invoked.get());
+        }
+    }
 
     @Test
     void readsExactKeysAndVersionsFromThePinnedInvocationSnapshot() throws Exception {

@@ -140,7 +140,12 @@ class BuilderBootstrapSmokeTest {
             var tasks = agent.getTaskRepository().listTasks(context, context.getSessionId(), null);
             assertTrue(tasks.size() == 1, "spawn must share the Harness task repository");
             var task = tasks.iterator().next();
-            assertTrue(task.waitForCompletion(5000));
+            // windows-latest under -T1C contention ran the spawned subagent turn for 9.2s
+            // (spawn-to-settle from the application log; #5142), so the previous 5s verdict
+            // expired while the task was still running. The same run's sibling test passed
+            // after 18.09s; 30s is the established deflake tier and a healthy spawn settles
+            // in ~0.4s (ubuntu).
+            assertTrue(task.waitForCompletion(30000));
             assertTrue(task.getResult().contains("EV research evidence"));
         }
     }

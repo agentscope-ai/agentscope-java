@@ -279,6 +279,7 @@ A **Chat Model** is the LLM driving conversation and tool calling, with input an
 | Anthropic | `AnthropicChatModel` | Claude models; prompt caching and thinking |
 | DashScope | `DashScopeChatModel` | Qwen models; multi-modal (vision/audio/video), reasoning |
 | Gemini | `GeminiChatModel` | Google Gemini; multi-modal |
+| Gemini Interactions | `GeminiInteractionsChatModel` | Stateless Google Interactions API |
 | Ollama | `OllamaChatModel` | Locally hosted LLMs; credential optional |
 | xAI | `OpenAIChatModel` (via `XAIModelProvider`) | Grok models; OpenAI-compatible Chat Completions REST |
 
@@ -614,6 +615,45 @@ ModelRegistry.registerFactory(
 // Then:
 // ReActAgent.builder().model("myprov:my-model-v1")...
 ```
+
+## Classifier models
+
+Use `ClassifierModel` to ask named questions about a shared input without generating a chat reply. Supply an implementation from your application or an extension; core provides the contracts, not provider clients.
+
+```java
+import io.agentscope.core.classifier.ChoiceAnswer;
+import io.agentscope.core.classifier.ChoiceQuestion;
+import io.agentscope.core.classifier.ClassifierModel;
+import io.agentscope.core.classifier.ClassifierRequest;
+import io.agentscope.core.classifier.RefusalAnswer;
+import java.util.Map;
+import java.util.Optional;
+import reactor.core.publisher.Mono;
+
+class TicketRouting {
+    static Mono<Optional<String>> topic(ClassifierModel classifier, String text) {
+        var topic = new ChoiceQuestion(
+                "Which queue should handle this ticket?",
+                Map.of("orders", "Shipping or returns", "support", "Technical help"));
+        var request = new ClassifierRequest(
+                new ClassifierRequest.Text(text), Map.of("topic", topic));
+        return classifier.classify(request)
+                .map(response -> {
+                    var answer = response.answer("topic");
+                    if (answer instanceof RefusalAnswer) {
+                        return Optional.empty();
+                    }
+                    return Optional.of(((ChoiceAnswer) answer).choice());
+                });
+    }
+}
+```
+
+The classifier still emits a response when a provider declines an individual question. The example returns an empty `Optional` at the application level in that case. Unsupported questions and execution failures are reported as Reactor errors.
+
+For structured input, use `ClassifierRequest.Json` instead of `Text`. The optional third argument to `ClassifierRequest` is a map of per-call options.
+
+When adapting a client such as Jev or OpenAI Decisions, translate each choice and its optional description into the client's question format. Use the question name if instructions are null or blank. Keep SDK types and provider limits in the extension. Return `new ClassifierResponse(request, answers)` with one compatible answer or an explicit `RefusalAnswer` per name, regardless of provider order. Preserve reported confidence and probabilities; use `new ChoiceAnswer(choice)` when neither is available. Extensions can define additional question and answer pairs for provider-specific formats such as bounding boxes or custom rubrics.
 
 ## Frontend integration
 
