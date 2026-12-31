@@ -21,18 +21,26 @@ import io.agentscope.core.chat.completions.converter.ChatMessageConverter;
 import io.agentscope.core.chat.completions.converter.OpenAIToolConverter;
 import io.agentscope.core.chat.completions.model.ChatCompletionsRequest;
 import io.agentscope.core.chat.completions.model.ChatCompletionsResponse;
+import io.agentscope.core.chat.completions.model.ModelInfo;
+import io.agentscope.core.chat.completions.model.ModelListResponse;
 import io.agentscope.core.message.Msg;
+import io.agentscope.core.model.Model;
+import io.agentscope.spring.boot.chat.config.ChatCompletionsProperties;
 import io.agentscope.spring.boot.chat.service.ChatCompletionsStreamingService;
 import jakarta.validation.Valid;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.codec.ServerSentEvent;
+import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
@@ -87,6 +95,7 @@ public class ChatCompletionsController {
     private final ChatCompletionsResponseBuilder responseBuilder;
     private final ChatCompletionsStreamingService streamingService;
     private final OpenAIToolConverter toolConverter;
+    private final ChatCompletionsProperties properties;
 
     /**
      * Constructs a new ChatCompletionsController.
@@ -97,17 +106,97 @@ public class ChatCompletionsController {
      * @param streamingService Service for streaming responses
      * @param toolConverter Converter for OpenAI tools to ToolSchema
      */
+    @Autowired(required = false)
     public ChatCompletionsController(
             ObjectProvider<ReActAgent> agentProvider,
             ChatMessageConverter messageConverter,
             ChatCompletionsResponseBuilder responseBuilder,
             ChatCompletionsStreamingService streamingService,
             OpenAIToolConverter toolConverter) {
+        this(
+                agentProvider,
+                messageConverter,
+                responseBuilder,
+                streamingService,
+                toolConverter,
+                new ChatCompletionsProperties());
+    }
+
+    /**
+     * Constructs a new ChatCompletionsController with configuration properties.
+     *
+     * @param agentProvider Provider for creating prototype-scoped agent instances
+     * @param messageConverter Converter for HTTP DTOs to framework messages
+     * @param responseBuilder Builder for response objects
+     * @param streamingService Service for streaming responses
+     * @param toolConverter Converter for OpenAI tools to ToolSchema
+     * @param properties Configuration properties for chat completions
+     */
+    @Autowired(required = false)
+    public ChatCompletionsController(
+            ObjectProvider<ReActAgent> agentProvider,
+            ChatMessageConverter messageConverter,
+            ChatCompletionsResponseBuilder responseBuilder,
+            ChatCompletionsStreamingService streamingService,
+            OpenAIToolConverter toolConverter,
+            ChatCompletionsProperties properties) {
         this.agentProvider = agentProvider;
         this.messageConverter = messageConverter;
         this.responseBuilder = responseBuilder;
         this.streamingService = streamingService;
         this.toolConverter = toolConverter;
+        this.properties = properties;
+    }
+
+    /**
+     * Lists the models exposed by this endpoint in the OpenAI models-list format.
+     *
+     * <p>The configured {@code agentscope.chat-completions.models} list takes precedence. When it
+     * is not configured, the model name of the {@link ReActAgent} bean is returned. Listing models
+     * only reports discovery metadata and does not invoke the model or switch models per request.
+     *
+     * @return the standard OpenAI models-list response envelope
+     */
+    @GetMapping(
+            value = "${agentscope.chat-completions.models-path:/v1/models}",
+            produces = MediaType.APPLICATION_JSON_VALUE)
+    public ModelListResponse listModels() {
+        List<ModelInfo> data = resolveModelIds().stream().map(ModelInfo::new).toList();
+        return new ModelListResponse(data);
+    }
+
+    private List<String> resolveModelIds() {
+        List<String> configuredModels = properties.getModels();
+        if (configuredModels != null) {
+            return normalizeModelIds(configuredModels);
+        }
+        ReActAgent agent = agentProvider.getObject();
+        if (agent == null) {
+            throw new IllegalStateException(
+                    "Failed to create ReActAgent: agentProvider returned null");
+        }
+        Model model = agent.getModel(null);
+        if (model == null) {
+            throw new IllegalStateException("Failed to resolve the ReActAgent model");
+        }
+        String modelName = model.getModelName();
+        if (modelName == null || modelName.isBlank()) {
+            throw new IllegalStateException("The ReActAgent model has no model name");
+        }
+        return List.of(modelName.trim());
+    }
+
+    private static List<String> normalizeModelIds(List<String> modelIds) {
+        Set<String> normalized = new LinkedHashSet<>();
+        for (String modelId : modelIds) {
+            if (modelId != null) {
+                String trimmed = modelId.trim();
+                if (!trimmed.isEmpty()) {
+                    normalized.add(trimmed);
+                }
+            }
+        }
+        return List.copyOf(normalized);
     }
 
     /**

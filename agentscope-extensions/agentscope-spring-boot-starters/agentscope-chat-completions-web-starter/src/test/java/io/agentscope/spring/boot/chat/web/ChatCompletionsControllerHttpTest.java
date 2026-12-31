@@ -18,18 +18,25 @@ package io.agentscope.spring.boot.chat.web;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.asyncDispatch;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.request;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import io.agentscope.core.ReActAgent;
+import io.agentscope.core.agent.Event;
+import io.agentscope.core.agent.EventType;
+import io.agentscope.core.agent.StreamOptions;
 import io.agentscope.core.chat.completions.builder.ChatCompletionsResponseBuilder;
 import io.agentscope.core.chat.completions.converter.ChatMessageConverter;
 import io.agentscope.core.chat.completions.converter.OpenAIToolConverter;
@@ -40,7 +47,10 @@ import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.URLSource;
+import io.agentscope.core.model.Model;
+import io.agentscope.spring.boot.chat.config.ChatCompletionsProperties;
 import io.agentscope.spring.boot.chat.service.ChatCompletionsStreamingService;
+import java.util.Arrays;
 import java.util.List;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -51,6 +61,7 @@ import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
 /**
@@ -72,7 +83,116 @@ class ChatCompletionsControllerHttpTest {
     @BeforeEach
     void setUp() {
         agent = mock(ReActAgent.class);
+        Model model = mock(Model.class);
+        when(model.getModelName()).thenReturn("test-model");
+        when(agent.getModel(null)).thenReturn(model);
         mockMvc = mockMvcWith(new ChatMessageConverter());
+    }
+
+    @Test
+    @DisplayName("Should list the agent model on GET /v1/models by default")
+    void shouldListAgentModelByDefault() throws Exception {
+        mockMvc.perform(get("/v1/models"))
+                .andExpect(status().isOk())
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_JSON))
+                .andExpect(jsonPath("$.object").value("list"))
+                .andExpect(jsonPath("$.data.length()").value(1))
+                .andExpect(jsonPath("$.data[0].id").value("test-model"))
+                .andExpect(jsonPath("$.data[0].object").value("model"))
+                .andExpect(jsonPath("$.data[0].owned_by").value("agentscope"))
+                .andExpect(jsonPath("$.data[0].created").value(0));
+        verify(agent, never()).call(anyList());
+    }
+
+    @Test
+    @DisplayName("Should expose explicitly configured models in order without creating an agent")
+    void shouldExposeExplicitlyConfiguredModels() throws Exception {
+        ChatCompletionsProperties properties = new ChatCompletionsProperties();
+        properties.setModels(Arrays.asList(" model-b ", "model-a", "", null, "model-b"));
+        @SuppressWarnings("unchecked")
+        ObjectProvider<ReActAgent> provider = mock(ObjectProvider.class);
+        ChatCompletionsController controller =
+                new ChatCompletionsController(
+                        provider,
+                        new ChatMessageConverter(),
+                        new ChatCompletionsResponseBuilder(),
+                        new ChatCompletionsStreamingService(new ChatCompletionsStreamingAdapter()),
+                        new OpenAIToolConverter(),
+                        properties);
+        MockMvc configuredMvc = MockMvcBuilders.standaloneSetup(controller).build();
+
+        configuredMvc
+                .perform(get("/v1/models"))
+                .andExpect(status().isOk())
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_JSON))
+                .andExpect(jsonPath("$.object").value("list"))
+                .andExpect(jsonPath("$.data.length()").value(2))
+                .andExpect(jsonPath("$.data[0].id").value("model-b"))
+                .andExpect(jsonPath("$.data[1].id").value("model-a"))
+                .andExpect(jsonPath("$.data[0].object").value("model"))
+                .andExpect(jsonPath("$.data[0].owned_by").value("agentscope"))
+                .andExpect(jsonPath("$.data[0].created").value(0));
+        verifyNoInteractions(provider);
+    }
+
+    @Test
+    @DisplayName("Should return an empty data array when the explicit model list is empty")
+    void shouldReturnEmptyListForExplicitEmptyConfiguration() throws Exception {
+        ChatCompletionsProperties properties = new ChatCompletionsProperties();
+        properties.setModels(List.of());
+        @SuppressWarnings("unchecked")
+        ObjectProvider<ReActAgent> provider = mock(ObjectProvider.class);
+        ChatCompletionsController controller =
+                new ChatCompletionsController(
+                        provider,
+                        new ChatMessageConverter(),
+                        new ChatCompletionsResponseBuilder(),
+                        new ChatCompletionsStreamingService(new ChatCompletionsStreamingAdapter()),
+                        new OpenAIToolConverter(),
+                        properties);
+        MockMvc configuredMvc = MockMvcBuilders.standaloneSetup(controller).build();
+
+        configuredMvc
+                .perform(get("/v1/models"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.object").value("list"))
+                .andExpect(jsonPath("$.data.length()").value(0));
+        verifyNoInteractions(provider);
+    }
+
+    @Test
+    @DisplayName("Should keep SSE chat completions working alongside the models endpoint")
+    void shouldKeepSseChatCompletionsWorking() throws Exception {
+        Msg reply =
+                Msg.builder()
+                        .role(MsgRole.ASSISTANT)
+                        .content(TextBlock.builder().text("Hi").build())
+                        .build();
+        when(agent.stream(anyList(), any(StreamOptions.class)))
+                .thenReturn(Flux.just(new Event(EventType.REASONING, reply, false)));
+
+        MvcResult pending =
+                mockMvc.perform(
+                                post(ENDPOINT)
+                                        .contentType(MediaType.APPLICATION_JSON)
+                                        .accept(MediaType.TEXT_EVENT_STREAM)
+                                        .content(
+                                                """
+                                                {"model": "test-model", "stream": true,
+                                                 "messages": [{"role": "user", "content": "Hello"}]}
+                                                """))
+                        .andExpect(status().isOk())
+                        .andExpect(request().asyncStarted())
+                        .andReturn();
+        String body =
+                mockMvc.perform(asyncDispatch(pending))
+                        .andExpect(status().isOk())
+                        .andExpect(content().contentTypeCompatibleWith(MediaType.TEXT_EVENT_STREAM))
+                        .andReturn()
+                        .getResponse()
+                        .getContentAsString();
+        assertTrue(body.contains("\"content\":\"Hi\""));
+        assertTrue(body.contains("data:[DONE]"));
     }
 
     @SuppressWarnings("unchecked")

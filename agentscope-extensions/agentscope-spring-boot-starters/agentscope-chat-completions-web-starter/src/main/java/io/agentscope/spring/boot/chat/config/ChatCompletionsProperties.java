@@ -15,6 +15,7 @@
  */
 package io.agentscope.spring.boot.chat.config;
 
+import java.util.List;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
 /**
@@ -27,6 +28,9 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
  *   chat-completions:
  *     enabled: true
  *     base-path: /v1/chat/completions
+ *     models-path: /v1/models
+ *     models:  # Optional; defaults to the ReActAgent's model name
+ *       - qwen-max
  *     allow-remote-image-urls: false  # Enable only when SSRF risk is mitigated
  *     session-manager:
  *       type: in-memory  # Options: in-memory, redis, mysql (future)
@@ -40,6 +44,18 @@ public class ChatCompletionsProperties {
 
     /** Base path for the chat completions endpoint. */
     private String basePath = "/v1/chat/completions";
+
+    /** Path for the model discovery endpoint. */
+    private String modelsPath = "/v1/models";
+
+    /**
+     * Explicit list of model IDs exposed by {@code GET /v1/models}.
+     *
+     * <p>When not configured ({@code null}), the endpoint falls back to the model name of the
+     * {@code ReActAgent}. Blank entries are ignored and duplicates are removed while preserving
+     * order.
+     */
+    private List<String> models;
 
     /**
      * Whether to allow remote HTTP(S) image URLs in message content.
@@ -69,6 +85,22 @@ public class ChatCompletionsProperties {
 
     public void setBasePath(String basePath) {
         this.basePath = basePath;
+    }
+
+    public String getModelsPath() {
+        return modelsPath;
+    }
+
+    public void setModelsPath(String modelsPath) {
+        this.modelsPath = modelsPath;
+    }
+
+    public List<String> getModels() {
+        return models;
+    }
+
+    public void setModels(List<String> models) {
+        this.models = models;
     }
 
     public boolean isAllowRemoteImageUrls() {

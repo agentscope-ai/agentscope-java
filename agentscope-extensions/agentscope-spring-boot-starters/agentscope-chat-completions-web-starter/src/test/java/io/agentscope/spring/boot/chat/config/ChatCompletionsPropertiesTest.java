@@ -17,6 +17,7 @@ package io.agentscope.spring.boot.chat.config;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.util.List;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
@@ -52,6 +53,44 @@ class ChatCompletionsPropertiesTest {
         @DisplayName("Should have basePath default to /v1/chat/completions")
         void shouldHaveBasePathDefaultToV1ChatCompletions() {
             assertThat(properties.getBasePath()).isEqualTo("/v1/chat/completions");
+        }
+
+        @Test
+        @DisplayName("Should have modelsPath default to /v1/models")
+        void shouldHaveModelsPathDefaultToV1Models() {
+            assertThat(properties.getModelsPath()).isEqualTo("/v1/models");
+        }
+
+        @Test
+        @DisplayName("Should have models unset by default")
+        void shouldHaveModelsUnsetByDefault() {
+            assertThat(properties.getModels()).isNull();
+        }
+    }
+
+    @Nested
+    @DisplayName("ModelsPath Property Tests")
+    class ModelsPathPropertyTests {
+
+        @Test
+        @DisplayName("Should set modelsPath to custom value")
+        void shouldSetModelsPathToCustomValue() {
+            properties.setModelsPath("/custom/models");
+
+            assertThat(properties.getModelsPath()).isEqualTo("/custom/models");
+        }
+    }
+
+    @Nested
+    @DisplayName("Models Property Tests")
+    class ModelsPropertyTests {
+
+        @Test
+        @DisplayName("Should set models list")
+        void shouldSetModelsList() {
+            properties.setModels(List.of("model-a", "model-b"));
+
+            assertThat(properties.getModels()).containsExactly("model-a", "model-b");
         }
     }
 

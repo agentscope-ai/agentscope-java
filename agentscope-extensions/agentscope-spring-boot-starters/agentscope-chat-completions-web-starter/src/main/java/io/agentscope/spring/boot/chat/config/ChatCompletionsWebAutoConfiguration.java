@@ -135,6 +135,7 @@ public class ChatCompletionsWebAutoConfiguration {
      * @param responseBuilder Builder for response objects
      * @param streamingService Service for streaming responses
      * @param toolConverter Converter for OpenAI tools to ToolSchema
+     * @param properties Configuration properties for chat completions
      * @return The configured ChatCompletionsController bean
      */
     @Bean
@@ -144,8 +145,14 @@ public class ChatCompletionsWebAutoConfiguration {
             ChatMessageConverter messageConverter,
             ChatCompletionsResponseBuilder responseBuilder,
             ChatCompletionsStreamingService streamingService,
-            OpenAIToolConverter toolConverter) {
+            OpenAIToolConverter toolConverter,
+            ChatCompletionsProperties properties) {
         return new ChatCompletionsController(
-                agentProvider, messageConverter, responseBuilder, streamingService, toolConverter);
+                agentProvider,
+                messageConverter,
+                responseBuilder,
+                streamingService,
+                toolConverter,
+                properties);
     }
 }

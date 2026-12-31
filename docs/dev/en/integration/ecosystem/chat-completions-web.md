@@ -97,3 +97,33 @@ return adapter.stream(target, req);
 
 - **AG-UI** for fine-grained UI rendering with event semantics.
 - **Chat Completions Web** for plain LLM-style integrations focused on OpenAI compatibility.
+
+## List models
+
+`GET /v1/models` returns the standard OpenAI models-list envelope:
+
+```json
+{
+  "object": "list",
+  "data": [
+    {
+      "id": "qwen-max",
+      "object": "model",
+      "created": 0,
+      "owned_by": "agentscope"
+    }
+  ]
+}
+```
+
+By default the endpoint reports the model name of the configured `ReActAgent` (`Model#getModelName()`, resolved through `ReActAgent#getModel(RuntimeContext)`). To expose different names, configure an explicit list:
+
+```yaml
+agentscope:
+  chat-completions:
+    models-path: /v1/models   # default
+    models:
+      - my-agent-model
+```
+
+When configured, the list takes precedence and is returned in order with blank entries removed and duplicates dropped. `owned_by` is always `agentscope`, and `created` is always `0` because AgentScope does not track model creation times. Listing models is only for client discovery; it does not route requests or add model switching based on the request `model` field.
