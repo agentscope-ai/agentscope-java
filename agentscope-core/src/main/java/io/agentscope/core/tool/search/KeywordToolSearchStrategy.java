@@ -16,6 +16,7 @@
 package io.agentscope.core.tool.search;
 
 import io.agentscope.core.model.ToolSchema;
+import java.text.Normalizer;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
@@ -30,10 +31,7 @@ public final class KeywordToolSearchStrategy implements ToolSearchStrategy {
         return Mono.fromSupplier(
                 () -> {
                     var terms =
-                            Arrays.stream(
-                                            request.query()
-                                                    .toLowerCase(Locale.ROOT)
-                                                    .split("[^\\p{L}\\p{N}]+"))
+                            Arrays.stream(normalize(request.query()).split("[^\\p{L}\\p{N}]+"))
                                     .filter(term -> !term.isBlank())
                                     .distinct()
                                     .toList();
@@ -53,14 +51,18 @@ public final class KeywordToolSearchStrategy implements ToolSearchStrategy {
     }
 
     private static int score(ToolSchema tool, List<String> terms) {
-        String name = tool.getName().toLowerCase(Locale.ROOT);
-        String description = tool.getDescription().toLowerCase(Locale.ROOT);
+        String name = normalize(tool.getName());
+        String description = normalize(tool.getDescription());
         int score = 0;
         for (String term : terms) {
             if (name.contains(term)) score += 3;
             if (description.contains(term)) score++;
         }
         return score;
+    }
+
+    private static String normalize(String text) {
+        return Normalizer.normalize(text, Normalizer.Form.NFC).toLowerCase(Locale.ROOT);
     }
 
     private record Match(ToolSchema tool, int score) {}

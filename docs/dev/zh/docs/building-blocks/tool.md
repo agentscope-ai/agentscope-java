@@ -25,6 +25,10 @@ toolkit.registerTool(new MyCustomTools());
 
 只调用 `registerTool(Object)` 时，被注册对象上所有 `@Tool` 方法都进入特殊的 `"basic"` 组 —— 该组始终激活。追加 MCP 客户端、tool group 或 skill 即可拓展 agent 的能力 —— 见下文各节。
 
+## 工具关键词搜索
+
+默认的关键词搜索策略匹配工具名称和描述时不区分大小写，Unicode 规范等价的关键词写法会匹配到相同文本。搜索结果保留注册时的工具名称。
+
 ## Java Tool
 
 Java tool 是任意满足 `AgentTool` 契约的对象。AgentScope 同时提供了一个 `ToolBase` 抽象基类用于显式建模带参数 schema 的 tool，以及一个反射适配器用于把普通方法包装成 tool。
