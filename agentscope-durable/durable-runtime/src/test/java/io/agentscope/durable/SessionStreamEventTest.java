@@ -108,6 +108,7 @@ class SessionStreamEventTest {
         var handle = mock(DurableSession.class);
         var transport = LiveEvents.local();
         when(handle.liveEvents()).thenReturn(transport);
+        when(handle.pendingPreviews(any())).thenAnswer(call -> call.getArgument(0));
         when(handle.key()).thenReturn(session);
         when(handle.wakeups()).thenReturn(Wakeups.none());
         var filter = EventFilter.all();
@@ -156,12 +157,13 @@ class SessionStreamEventTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
-    void snapshotSuppressesPreviewsForCommittedMessagesAndFinishedTurns(boolean subscription)
+    void snapshotDeliveryChecksQueuedPreviewsBeforeEmittingThem(boolean subscription)
             throws Exception {
         var handle = mock(DurableSession.class);
         var transport = LiveEvents.local();
         var filter = EventFilter.all();
         when(handle.liveEvents()).thenReturn(transport);
+        when(handle.pendingPreviews(any())).thenAnswer(call -> call.getArgument(0));
         when(handle.key()).thenReturn(session);
         when(handle.wakeups()).thenReturn(Wakeups.none());
         var snapshot =
@@ -214,6 +216,12 @@ class SessionStreamEventTest {
                 live(
                         "message.delta",
                         Map.of("messageId", "current", "blockId", "b", "text", "fresh"));
+        when(handle.pendingPreviews(any()))
+                .thenAnswer(
+                        call -> {
+                            List<LiveEvent> batch = call.getArgument(0);
+                            return batch.stream().filter(current::equals).toList();
+                        });
         Runnable previews =
                 () -> {
                     transport.publish(staleMessage);
@@ -275,6 +283,7 @@ class SessionStreamEventTest {
         var handle = mock(DurableSession.class);
         var transport = LiveEvents.local();
         when(handle.liveEvents()).thenReturn(transport);
+        when(handle.pendingPreviews(any())).thenAnswer(call -> call.getArgument(0));
         when(handle.key()).thenReturn(session);
         when(handle.wakeups()).thenReturn(Wakeups.none());
         when(handle.listEvents(eq(EventFilter.all()), any(), eq(100)))
@@ -288,7 +297,22 @@ class SessionStreamEventTest {
                                 "message.delta",
                                 Map.of("messageId", "m1", "blockId", "b1", "text", "" + index)));
             }
-            stream.forEach(delivered::add, Duration.ofMillis(20));
+            stream.transferTo(
+                    new SessionEventStream.Sink() {
+                        @Override
+                        public void accept(DurableTypes.PublicEvent event) {}
+
+                        @Override
+                        public void live(LiveEvent event) {
+                            delivered.add(SessionStreamEvent.from(event));
+                        }
+
+                        @Override
+                        public void idle() {
+                            stream.close();
+                        }
+                    },
+                    Duration.ofSeconds(3));
         }
         assertEquals(EventStreamOptions.LIVE_BUFFER_CAPACITY, delivered.size());
     }

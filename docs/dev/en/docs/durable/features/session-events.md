@@ -107,6 +107,8 @@ Tool and approval events depend on the execution path. When a user approves a to
 
 For example, a `tool.progress.delta` preview might show 75% while the latest committed `tool.progress` records `RUNNING`. A refreshed page can show “Running” until it receives a new preview or the final result.
 
+Each subscriber buffers up to 128 previews. Previews larger than 64 KiB of encoded JSON are dropped. Each poll checks up to 32 pending previews against committed state, including changes before the resume cursor.
+
 <Accordion title="How do I choose preview types and avoid duplicating text on reconnect?">
 
 The Java SDK delivers only committed events by default. Pass multiple `EventDeltaType` values to `deltas(...)` to select previews. The execution host must publish the requested content.

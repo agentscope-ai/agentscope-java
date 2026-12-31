@@ -26,8 +26,10 @@ import com.sun.net.httpserver.HttpServer;
 import io.agentscope.durable.DurableJson;
 import io.agentscope.durable.DurableRuntime;
 import io.agentscope.durable.DurableSession;
+import io.agentscope.durable.DurableThread;
 import io.agentscope.durable.DurableTypes.Commit;
 import io.agentscope.durable.DurableTypes.EventInput;
+import io.agentscope.durable.DurableTypes.Lease;
 import io.agentscope.durable.DurableTypes.LiveEvent;
 import io.agentscope.durable.DurableTypes.SessionKey;
 import io.agentscope.durable.DurableTypes.TurnStatus;
@@ -289,6 +291,14 @@ class ClaudeSessionEventHandlerTest {
         var service = new ClaudeSessionEvents(session);
         var event = DurableJson.parse(INTERRUPT);
         var historical = service.sendInterrupt("historical", event);
+        var visible = startPreviewTurn(session.mainThread());
+        var child = startPreviewTurn(session.createThread("child", "agent"));
+        session.createThread("idle", "agent");
+        var idleInterrupt =
+                DurableJson.value(Map.of("type", "user.interrupt", "session_thread_id", "idle"));
+        var foreign =
+                startPreviewTurn(
+                        runtime.getSession(new SessionKey("other", key.sessionId())).mainThread());
         var opened =
                 client.send(
                         request(EVENTS + "/stream?event_deltas%5B%5D=agent.message").GET().build(),
@@ -303,9 +313,9 @@ class ClaudeSessionEventHandlerTest {
         try (var lines =
                 new BufferedReader(new InputStreamReader(opened.body(), StandardCharsets.UTF_8))) {
             assertEquals(": connected", lines.readLine());
-            preview(new SessionKey("other", key.sessionId()), "main", "foreign");
-            preview(key, "child", "child");
-            preview(key, "main", "visible");
+            preview(foreign, "foreign");
+            preview(child, "child");
+            preview(visible, "visible");
             var start = frame(lines);
             assertEquals("event_start", start.data().required("type").asText());
             assertEquals("visible", start.data().at("/event/id").asText());
@@ -314,7 +324,7 @@ class ClaudeSessionEventHandlerTest {
             assertEquals("event_delta", delta.data().required("type").asText());
             assertEquals("visible", delta.data().at("/delta/content/text").asText());
             assertNull(delta.cursor());
-            var current = service.sendInterrupt("streamed", event);
+            var current = service.sendInterrupt("streamed", idleInterrupt);
             var committed = frame(lines);
             assertEquals(current, committed.data());
             assertFalse(historical.equals(committed.data()));
@@ -322,7 +332,7 @@ class ClaudeSessionEventHandlerTest {
             resume = committed.cursor();
         }
 
-        var next = service.sendInterrupt("after-disconnect", event);
+        var next = service.sendInterrupt("after-disconnect", idleInterrupt);
         var resumed =
                 client.send(
                         request(EVENTS + "/stream").header("Last-Event-ID", resume).build(),
@@ -360,14 +370,19 @@ class ClaudeSessionEventHandlerTest {
                 HttpResponse.BodyHandlers.ofString());
     }
 
-    private void preview(SessionKey scope, String thread, String id) {
+    private Lease startPreviewTurn(DurableThread thread) {
+        thread.submit("preview-turn", "preview");
+        return backend.claim(thread.key(), "brain", Duration.ofSeconds(30)).orElseThrow();
+    }
+
+    private void preview(Lease lease, String id) {
         live.publish(
                 new LiveEvent(
                         "1",
                         id,
-                        scope,
-                        thread,
-                        "turn",
+                        lease.thread().session(),
+                        lease.thread().threadId(),
+                        lease.turnId(),
                         "run",
                         "step",
                         1,

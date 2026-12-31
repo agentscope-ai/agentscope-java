@@ -346,7 +346,7 @@ public final class EventProjection {
         tools.set(id, value);
     }
 
-    private static boolean terminalTool(String status) {
+    static boolean terminalTool(String status) {
         return List.of("SUCCEEDED", "FAILED", "CANCELLED", "DENIED").contains(status);
     }
 }
