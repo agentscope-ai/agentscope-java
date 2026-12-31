@@ -29,6 +29,8 @@ import okhttp3.mockwebserver.RecordedRequest;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class AgentRunDataPlaneHttpTest {
 
@@ -47,22 +49,7 @@ class AgentRunDataPlaneHttpTest {
 
     @Test
     void usesSandboxPathsWithoutVersionPrefix() throws Exception {
-        String baseUrl = mockServer.url("/").toString();
-        if (baseUrl.endsWith("/")) {
-            baseUrl = baseUrl.substring(0, baseUrl.length() - 1);
-        }
-
-        AgentRunSandboxClientOptions opt =
-                new AgentRunSandboxClientOptions()
-                        .setApiKey("test-key")
-                        .setAccountId("1234567890")
-                        .setTemplateName("agentscope-default")
-                        .setMcpServerUrl("https://example.com/mcp")
-                        .setDataPlaneBaseUrl(baseUrl)
-                        .setHttpClient(new OkHttpClient());
-
-        AgentRunDataPlaneHttp http = new AgentRunDataPlaneHttp(opt);
-
+        AgentRunDataPlaneHttp http = newHttp();
         mockServer.enqueue(new MockResponse().setResponseCode(200).setBody("{\"id\":\"sb-1\"}"));
         JsonNode created = http.createSandbox("sb-1");
         assertNotNull(created);
@@ -91,5 +78,40 @@ class AgentRunDataPlaneHttpTest {
         assertNotNull(deleteReq);
         assertEquals("DELETE", deleteReq.getMethod());
         assertEquals("/sandboxes/sb-1", deleteReq.getPath());
+    }
+
+    @ParameterizedTest
+    @ValueSource(
+            strings = {
+                "{\"data\":{\"status\":\"READY\"}}",
+                "{\"data\":{\"state\":\"RUNNING\"}}",
+                "{\"status\":\"READY\",\"data\":{\"status\":\"FAILED\"}}",
+                "{\"state\":\"RUNNING\"}"
+            })
+    void waitUntilReadyPrefersRootStatusAndFallsBackToData(String response) throws Exception {
+        mockServer.enqueue(new MockResponse().setBody(response));
+        mockServer.enqueue(new MockResponse().setBody("{\"status\":\"FAILED\"}"));
+
+        newHttp().waitUntilReady("sb-1", 5);
+
+        assertEquals(1, mockServer.getRequestCount());
+    }
+
+    private AgentRunDataPlaneHttp newHttp() {
+        String baseUrl = mockServer.url("/").toString();
+        if (baseUrl.endsWith("/")) {
+            baseUrl = baseUrl.substring(0, baseUrl.length() - 1);
+        }
+
+        AgentRunSandboxClientOptions opt =
+                new AgentRunSandboxClientOptions()
+                        .setApiKey("test-key")
+                        .setAccountId("1234567890")
+                        .setTemplateName("agentscope-default")
+                        .setMcpServerUrl("https://example.com/mcp")
+                        .setDataPlaneBaseUrl(baseUrl)
+                        .setHttpClient(new OkHttpClient());
+
+        return new AgentRunDataPlaneHttp(opt);
     }
 }

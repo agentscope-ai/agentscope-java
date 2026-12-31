@@ -214,6 +214,8 @@ E2B 默认使用 `/home/user`。`E2bFilesystemSpec.workspaceRoot(...)` 同时设
 
 AgentRun 默认使用 `/home/agentscope/workspace`，通过 `AgentRunFilesystemSpec` 遵循相同的显式根目录一致性和调用方配置复制规则。即使当前调用提供不同的工作区布局，恢复时也保留已保存的执行根目录、NAS 元数据、就绪状态和投影哈希；复制后的布局会对齐到已保存的根目录。
 
+轮询 AgentRun 就绪状态时，客户端优先读取响应顶层的 `status` 或 `state`。如果两者都不是字符串，则读取 `data` 内的同名字段。
+
 E2B 执行的 `timeoutSeconds = 0` 表示无期限；负数会被拒绝。正数限制执行时长，超时后会尽力在服务端终止进程。
 
 ## 运行时镜像约束
