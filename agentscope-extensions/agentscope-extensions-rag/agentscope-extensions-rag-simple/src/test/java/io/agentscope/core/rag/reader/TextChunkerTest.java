@@ -189,4 +189,11 @@ class TextChunkerTest {
             assertTrue(chunk.length() <= 50); // Allow some margin
         }
     }
+
+    @Test
+    void largeTokenBudgetKeepsShortTextIntact() {
+        assertEquals(
+                List.of("short text"),
+                TextChunker.chunkText("short text", Integer.MAX_VALUE, SplitStrategy.TOKEN, 0));
+    }
 }

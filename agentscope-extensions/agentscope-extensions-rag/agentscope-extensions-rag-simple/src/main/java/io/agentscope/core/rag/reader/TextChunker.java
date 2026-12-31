@@ -83,7 +83,7 @@ public final class TextChunker {
         int start = 0;
 
         while (start < text.length()) {
-            int end = Math.min(start + chunkSize, text.length());
+            int end = start + Math.min(chunkSize, text.length() - start);
             chunks.add(text.substring(start, end));
 
             if (end >= text.length()) {
@@ -169,11 +169,15 @@ public final class TextChunker {
      */
     private static List<String> chunkByToken(String text, int chunkSize, int overlapSize) {
         // Convert token sizes to character sizes
-        int charChunkSize = chunkSize * CHARS_PER_TOKEN;
+        // Check before narrowing so a large token budget cannot wrap to zero or negative.
+        long charChunkSize = (long) chunkSize * CHARS_PER_TOKEN;
+        if (charChunkSize >= text.length()) {
+            return List.of(text);
+        }
         int charOverlapSize = overlapSize * CHARS_PER_TOKEN;
 
         // Use character-based chunking with token-based sizes
-        return chunkByCharacter(text, charChunkSize, charOverlapSize);
+        return chunkByCharacter(text, (int) charChunkSize, charOverlapSize);
     }
 
     /**
