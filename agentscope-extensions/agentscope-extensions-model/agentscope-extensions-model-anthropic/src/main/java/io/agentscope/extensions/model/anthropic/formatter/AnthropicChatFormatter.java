@@ -42,23 +42,30 @@ public class AnthropicChatFormatter extends AnthropicBaseFormatter {
     @Override
     public List<MessageParam> doFormat(List<Msg> msgs) {
         if (!AnthropicFormatterCacheHooks.usesRequestScopedCacheControl(this)) {
-            return messageConverter.convert(msgs);
+            return messageConverter.convert(msgs, buildCacheControl(formattingCacheTtl()));
         }
         return formatWithCacheControl(msgs, null, 0);
     }
 
     @Override
     protected List<MessageParam> doFormat(List<Msg> msgs, GenerateOptions options) {
-        if (AnthropicFormatterCacheHooks.usesLegacyDoFormat(this)) {
-            return doFormat(msgs);
-        }
-        return formatWithCacheControl(msgs, options, reservedCacheMarkers());
+        validateCacheOptions(options);
+        return withCacheTtl(
+                resolveCacheTtl(options),
+                () -> {
+                    if (AnthropicFormatterCacheHooks.usesLegacyDoFormat(this)) {
+                        return doFormat(msgs);
+                    }
+                    return formatWithCacheControl(msgs, options, reservedCacheMarkers());
+                });
     }
 
     private List<MessageParam> formatWithCacheControl(
             List<Msg> msgs, GenerateOptions options, int reservedMarkers) {
         List<Boolean> cacheDirectives = new ArrayList<>();
-        List<MessageParam> formatted = messageConverter.convert(msgs, cacheDirectives);
+        List<MessageParam> formatted =
+                messageConverter.convert(
+                        msgs, buildCacheControl(formattingCacheTtl()), cacheDirectives);
         return applyCacheControlPolicy(formatted, cacheDirectives, options, reservedMarkers);
     }
 

@@ -40,6 +40,7 @@ import com.anthropic.models.messages.ToolChoiceTool;
 import com.anthropic.models.messages.ToolResultBlockParam;
 import com.anthropic.models.messages.ToolUnion;
 import io.agentscope.core.model.GenerateOptions;
+import io.agentscope.core.model.PromptCacheConfig;
 import io.agentscope.core.model.ToolChoice;
 import io.agentscope.core.model.ToolSchema;
 import io.agentscope.extensions.model.anthropic.tool.AnthropicServerTool;
@@ -282,6 +283,25 @@ public class AnthropicToolsHelper {
             MessageCreateParams.Builder builder,
             GenerateOptions options,
             GenerateOptions defaultOptions) {
+        applyOptions(builder, options, defaultOptions, null);
+    }
+
+    /**
+     * Apply generation options to the builder with an optional model-level fallback cache TTL.
+     *
+     * @param builder The message create params builder
+     * @param options Generate options
+     * @param defaultOptions Default generate options
+     * @param fallbackCacheTtl fallback TTL for ephemeral cache control when not overridden per
+     *     request
+     */
+    public static void applyOptions(
+            MessageCreateParams.Builder builder,
+            GenerateOptions options,
+            GenerateOptions defaultOptions,
+            String fallbackCacheTtl) {
+        AnthropicBaseFormatter.validateCacheOptions(
+                GenerateOptions.mergeOptions(options, defaultOptions));
         Integer maxTokens = getOption(options, defaultOptions, GenerateOptions::getMaxTokens);
         if (maxTokens != null) {
             builder.maxTokens(maxTokens);
@@ -308,8 +328,31 @@ public class AnthropicToolsHelper {
         sampling.forEach(
                 (key, value) -> builder.putAdditionalBodyProperty(key, AnthropicJson.from(value)));
 
+        PromptCacheConfig promptCache =
+                PromptCacheConfig.mergeConfigs(
+                        options != null ? options.getPromptCache() : null,
+                        defaultOptions != null ? defaultOptions.getPromptCache() : null);
+        boolean hasAdditionalCacheControl =
+                hasBodyParam(defaultOptions, "cache_control")
+                        || hasBodyParam(options, "cache_control");
+        if (!hasAdditionalCacheControl
+                && promptCache != null
+                && Boolean.TRUE.equals(promptCache.getAutoCache())) {
+            String ttl =
+                    promptCache.getTtl() != null
+                            ? promptCache.getTtl().getValue()
+                            : fallbackCacheTtl;
+            builder.cacheControl(AnthropicBaseFormatter.buildCacheControl(ttl));
+        }
+
         applyAdditionalQueryParams(builder, defaultOptions);
         applyAdditionalQueryParams(builder, options);
+    }
+
+    private static boolean hasBodyParam(GenerateOptions opts, String key) {
+        return opts != null
+                && opts.getAdditionalBodyParams() != null
+                && opts.getAdditionalBodyParams().containsKey(key);
     }
 
     private static String applyAdditionalHeaders(

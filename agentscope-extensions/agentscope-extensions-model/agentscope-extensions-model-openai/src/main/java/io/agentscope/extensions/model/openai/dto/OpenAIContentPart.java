@@ -71,6 +71,11 @@ public class OpenAIContentPart {
     @JsonInclude(JsonInclude.Include.NON_EMPTY)
     private Map<String, String> cacheControl;
 
+    /** Explicit prompt cache breakpoint for Qwen4 OpenAI-compatible Chat Completions. */
+    @JsonProperty("prompt_cache_breakpoint")
+    @JsonInclude(JsonInclude.Include.NON_EMPTY)
+    private Map<String, String> promptCacheBreakpoint;
+
     public OpenAIContentPart() {}
 
     public String getType() {
@@ -129,6 +134,24 @@ public class OpenAIContentPart {
      */
     public void setCacheControl(Map<String, String> cacheControl) {
         this.cacheControl = cacheControl;
+    }
+
+    /**
+     * Get the explicit prompt cache breakpoint configuration.
+     *
+     * @return the prompt cache breakpoint configuration, or null when not configured
+     */
+    public Map<String, String> getPromptCacheBreakpoint() {
+        return promptCacheBreakpoint;
+    }
+
+    /**
+     * Set the explicit prompt cache breakpoint configuration.
+     *
+     * @param promptCacheBreakpoint the prompt cache breakpoint configuration
+     */
+    public void setPromptCacheBreakpoint(Map<String, String> promptCacheBreakpoint) {
+        this.promptCacheBreakpoint = promptCacheBreakpoint;
     }
 
     /**
@@ -238,6 +261,17 @@ public class OpenAIContentPart {
          */
         public Builder cacheControl(Map<String, String> cacheControl) {
             part.setCacheControl(cacheControl);
+            return this;
+        }
+
+        /**
+         * Set the explicit prompt cache breakpoint configuration.
+         *
+         * @param promptCacheBreakpoint the prompt cache breakpoint configuration
+         * @return this builder
+         */
+        public Builder promptCacheBreakpoint(Map<String, String> promptCacheBreakpoint) {
+            part.setPromptCacheBreakpoint(promptCacheBreakpoint);
             return this;
         }
 

@@ -32,6 +32,8 @@ public class ChatUsage {
     private final int outputTokens;
     private final int cachedTokens;
     private final int cacheCreationTokens;
+    private final int cacheCreation5mTokens;
+    private final int cacheCreation1hTokens;
     private final int reasoningTokens;
     private final int toolUsePromptTokens;
     private final double time;
@@ -87,7 +89,6 @@ public class ChatUsage {
      *     this information
      * @param time the execution time in seconds
      */
-    @JsonCreator
     public ChatUsage(
             @JsonProperty("inputTokens") int inputTokens,
             @JsonProperty("outputTokens") int outputTokens,
@@ -96,10 +97,59 @@ public class ChatUsage {
             @JsonProperty("reasoningTokens") int reasoningTokens,
             @JsonProperty("toolUsePromptTokens") int toolUsePromptTokens,
             @JsonProperty("time") double time) {
+        this(
+                inputTokens,
+                outputTokens,
+                cachedTokens,
+                cacheCreationTokens,
+                0,
+                0,
+                reasoningTokens,
+                toolUsePromptTokens,
+                time);
+    }
+
+    /**
+     * Creates a new ChatUsage instance with all token breakdowns including per-TTL cache creation.
+     *
+     * <p>This constructor is also used by Jackson to deserialize a {@code ChatUsage} object. When
+     * a breakdown property is omitted from JSON, its primitive value defaults to {@code 0}.
+     *
+     * @param inputTokens the number of tokens used for the input/prompt
+     * @param outputTokens the number of tokens used for the output/generated response
+     * @param cachedTokens the number of input tokens served from the prompt cache (a subset of
+     *     {@code inputTokens}); {@code 0} when the provider does not report cache information
+     * @param cacheCreationTokens the number of input tokens used to create a prompt cache entry
+     *     (a subset of {@code inputTokens}); {@code 0} when the provider does not report this
+     *     information
+     * @param cacheCreation5mTokens the number of cache-creation input tokens billed at the 5m TTL
+     *     tier (a subset of {@code cacheCreationTokens}); {@code 0} when unreported
+     * @param cacheCreation1hTokens the number of cache-creation input tokens billed at the 1h TTL
+     *     tier (a subset of {@code cacheCreationTokens}); {@code 0} when unreported
+     * @param reasoningTokens the number of output tokens used for model reasoning (a subset of
+     *     {@code outputTokens}); {@code 0} when the provider does not report this information
+     * @param toolUsePromptTokens the number of input tokens representing tool results returned to
+     *     the model (a subset of {@code inputTokens}); {@code 0} when the provider does not report
+     *     this information
+     * @param time the execution time in seconds
+     */
+    @JsonCreator
+    public ChatUsage(
+            @JsonProperty("inputTokens") int inputTokens,
+            @JsonProperty("outputTokens") int outputTokens,
+            @JsonProperty("cachedTokens") int cachedTokens,
+            @JsonProperty("cacheCreationTokens") int cacheCreationTokens,
+            @JsonProperty("cacheCreation5mTokens") int cacheCreation5mTokens,
+            @JsonProperty("cacheCreation1hTokens") int cacheCreation1hTokens,
+            @JsonProperty("reasoningTokens") int reasoningTokens,
+            @JsonProperty("toolUsePromptTokens") int toolUsePromptTokens,
+            @JsonProperty("time") double time) {
         this.inputTokens = inputTokens;
         this.outputTokens = outputTokens;
         this.cachedTokens = cachedTokens;
         this.cacheCreationTokens = cacheCreationTokens;
+        this.cacheCreation5mTokens = cacheCreation5mTokens;
+        this.cacheCreation1hTokens = cacheCreation1hTokens;
         this.reasoningTokens = reasoningTokens;
         this.toolUsePromptTokens = toolUsePromptTokens;
         this.time = time;
@@ -147,6 +197,30 @@ public class ChatUsage {
      */
     public int getCacheCreationTokens() {
         return cacheCreationTokens;
+    }
+
+    /**
+     * Gets the number of cache-creation input tokens billed at the 5-minute TTL tier.
+     *
+     * <p>This is a subset of {@link #getCacheCreationTokens()} (not an additional amount). Returns
+     * {@code 0} when the provider does not report a per-TTL breakdown.
+     *
+     * @return the number of 5m cache-creation input tokens
+     */
+    public int getCacheCreation5mTokens() {
+        return cacheCreation5mTokens;
+    }
+
+    /**
+     * Gets the number of cache-creation input tokens billed at the 1-hour TTL tier.
+     *
+     * <p>This is a subset of {@link #getCacheCreationTokens()} (not an additional amount). Returns
+     * {@code 0} when the provider does not report a per-TTL breakdown.
+     *
+     * @return the number of 1h cache-creation input tokens
+     */
+    public int getCacheCreation1hTokens() {
+        return cacheCreation1hTokens;
     }
 
     /**
@@ -212,6 +286,8 @@ public class ChatUsage {
                 && outputTokens == other.outputTokens
                 && cachedTokens == other.cachedTokens
                 && cacheCreationTokens == other.cacheCreationTokens
+                && cacheCreation5mTokens == other.cacheCreation5mTokens
+                && cacheCreation1hTokens == other.cacheCreation1hTokens
                 && reasoningTokens == other.reasoningTokens
                 && toolUsePromptTokens == other.toolUsePromptTokens
                 && Double.compare(time, other.time) == 0;
@@ -224,6 +300,8 @@ public class ChatUsage {
                 outputTokens,
                 cachedTokens,
                 cacheCreationTokens,
+                cacheCreation5mTokens,
+                cacheCreation1hTokens,
                 reasoningTokens,
                 toolUsePromptTokens,
                 time);
@@ -237,6 +315,8 @@ public class ChatUsage {
         private int outputTokens;
         private int cachedTokens;
         private int cacheCreationTokens;
+        private int cacheCreation5mTokens;
+        private int cacheCreation1hTokens;
         private int reasoningTokens;
         private int toolUsePromptTokens;
         private double time;
@@ -288,6 +368,30 @@ public class ChatUsage {
         }
 
         /**
+         * Sets the number of cache-creation input tokens billed at the 5-minute TTL tier.
+         *
+         * @param cacheCreation5mTokens the 5m cache-creation input tokens (a subset of {@code
+         *     cacheCreationTokens})
+         * @return this builder instance
+         */
+        public Builder cacheCreation5mTokens(int cacheCreation5mTokens) {
+            this.cacheCreation5mTokens = cacheCreation5mTokens;
+            return this;
+        }
+
+        /**
+         * Sets the number of cache-creation input tokens billed at the 1-hour TTL tier.
+         *
+         * @param cacheCreation1hTokens the 1h cache-creation input tokens (a subset of {@code
+         *     cacheCreationTokens})
+         * @return this builder instance
+         */
+        public Builder cacheCreation1hTokens(int cacheCreation1hTokens) {
+            this.cacheCreation1hTokens = cacheCreation1hTokens;
+            return this;
+        }
+
+        /**
          * Sets the number of output tokens used for model reasoning.
          *
          * @param reasoningTokens the number of output tokens used for reasoning (a subset of
@@ -333,6 +437,8 @@ public class ChatUsage {
                     outputTokens,
                     cachedTokens,
                     cacheCreationTokens,
+                    cacheCreation5mTokens,
+                    cacheCreation1hTokens,
                     reasoningTokens,
                     toolUsePromptTokens,
                     time);

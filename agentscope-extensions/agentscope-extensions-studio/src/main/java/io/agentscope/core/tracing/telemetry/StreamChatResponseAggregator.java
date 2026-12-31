@@ -45,6 +45,8 @@ final class StreamChatResponseAggregator {
     private int outputTokens;
     private int cachedTokens;
     private int cacheCreationTokens;
+    private int cacheCreation5mTokens;
+    private int cacheCreation1hTokens;
     private int reasoningTokens;
     private int toolUsePromptTokens;
     private double time;
@@ -80,6 +82,10 @@ final class StreamChatResponseAggregator {
             outputTokens = Math.max(outputTokens, usage.getOutputTokens());
             cachedTokens = Math.max(cachedTokens, usage.getCachedTokens());
             cacheCreationTokens = Math.max(cacheCreationTokens, usage.getCacheCreationTokens());
+            cacheCreation5mTokens =
+                    Math.max(cacheCreation5mTokens, usage.getCacheCreation5mTokens());
+            cacheCreation1hTokens =
+                    Math.max(cacheCreation1hTokens, usage.getCacheCreation1hTokens());
             reasoningTokens = Math.max(reasoningTokens, usage.getReasoningTokens());
             toolUsePromptTokens = Math.max(toolUsePromptTokens, usage.getToolUsePromptTokens());
             time = usage.getTime();
@@ -106,6 +112,8 @@ final class StreamChatResponseAggregator {
                                 .outputTokens(outputTokens)
                                 .cachedTokens(cachedTokens)
                                 .cacheCreationTokens(cacheCreationTokens)
+                                .cacheCreation5mTokens(cacheCreation5mTokens)
+                                .cacheCreation1hTokens(cacheCreation1hTokens)
                                 .reasoningTokens(reasoningTokens)
                                 .toolUsePromptTokens(toolUsePromptTokens)
                                 .time(time)

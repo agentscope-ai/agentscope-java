@@ -47,6 +47,12 @@ DashScopeChatModel model = DashScopeChatModel.builder()
     .build();
 ```
 
+## 提示词缓存
+
+`DashScopeChatModel` 对接的是 DashScope 原生接口（`/api/v1/services/aigc/...`），继续保留旧版 `GenerateOptions.cacheControl(true)` 与 `MessageMetadataKeys.CACHE_CONTROL` 的内容块 ephemeral `cache_control` 标记能力。
+
+阿里云百炼 Qwen4 显式缓存进阶能力（`prompt_cache_options`、输入末尾自动显式缓存及 `1h` TTL）目前仅在三条兼容协议接口文档化，并未在 DashScope 原生协议文档化。因此向 `DashScopeChatModel` 传入非空的 `GenerateOptions.promptCache(...)` 会快速失败并抛出 `IllegalArgumentException`。如需使用 Qwen4 显式前缀缓存，请接入 [OpenAI](/dev/zh/integration/model/openai)、[OpenAI Official](/dev/zh/integration/model/openai-official) 或 [Anthropic](/dev/zh/integration/model/anthropic) 兼容协议模块。
+
 ## Spring Boot
 
 Spring Boot 应用可以使用 DashScope starter：
