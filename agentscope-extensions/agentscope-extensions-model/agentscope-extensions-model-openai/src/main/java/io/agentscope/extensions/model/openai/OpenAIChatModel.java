@@ -91,6 +91,7 @@ public class OpenAIChatModel extends ChatModelBase {
     private final Formatter<OpenAIMessage, OpenAIResponse, OpenAIRequest> formatter;
     private final GenerateOptions configuredOptions;
     private final Boolean strictJsonSchema;
+    private final String voice;
 
     /**
      * Creates a new OpenAI chat model instance with pre-configured options.
@@ -103,7 +104,9 @@ public class OpenAIChatModel extends ChatModelBase {
             OpenAIClient client,
             Formatter<OpenAIMessage, OpenAIResponse, OpenAIRequest> formatter,
             GenerateOptions configuredOptions,
-            Boolean strictJsonSchema) {
+            Boolean strictJsonSchema,
+            String voice) {
+        this.voice = voice;
         this.client = client != null ? client : new OpenAIClient();
         this.formatter = formatter != null ? formatter : new OpenAIChatFormatter();
         this.configuredOptions = configuredOptions;
@@ -268,6 +271,10 @@ public class OpenAIChatModel extends ChatModelBase {
         // Apply generation options (formatter handles provider-specific options)
         formatter.applyOptions(request, effectiveOptions, null);
         applyStrictJsonSchemaDefault(request);
+        if (voice != null) {
+            request.setModalities(List.of("text", "audio"));
+            request.setAudio(Map.of("voice", voice, "format", "pcm16"));
+        }
 
         // Apply tool choice if specified (formatter handles provider-specific tool choice)
         if (effectiveOptions.getToolChoice() != null) {
@@ -283,13 +290,25 @@ public class OpenAIChatModel extends ChatModelBase {
         String baseUrl = effectiveOptions.getBaseUrl();
         String modelName = effectiveOptions.getModelName();
         if (Boolean.TRUE.equals(effectiveOptions.getStream())) {
-            return client.stream(apiKey, baseUrl, request, effectiveOptions)
-                    .map(response -> formatter.parseResponse(response, start))
-                    .filter(Objects::nonNull);
+            return Flux.defer(
+                    () -> {
+                        var audio = new ChatAudioOutput();
+                        return client.stream(apiKey, baseUrl, request, effectiveOptions)
+                                .mapNotNull(
+                                        response -> {
+                                            ChatResponse parsed =
+                                                    formatter.parseResponse(response, start);
+                                            return voice == null
+                                                    ? parsed
+                                                    : audio.append(response, parsed, true);
+                                        });
+                    });
         }
         try {
             OpenAIResponse response = client.call(apiKey, baseUrl, request, effectiveOptions);
             ChatResponse chatResponse = formatter.parseResponse(response, start);
+            if (voice != null)
+                chatResponse = new ChatAudioOutput().append(response, chatResponse, false);
             return chatResponse != null ? Flux.just(chatResponse) : Flux.empty();
         } catch (Exception e) {
             return Flux.error(
@@ -372,6 +391,7 @@ public class OpenAIChatModel extends ChatModelBase {
         private String apiKey;
         private String modelName;
         private boolean stream = true;
+        private String voice;
         private GenerateOptions defaultOptions;
         private String baseUrl;
         private String endpointPath;
@@ -404,6 +424,14 @@ public class OpenAIChatModel extends ChatModelBase {
          */
         public Builder modelName(String modelName) {
             this.modelName = modelName;
+            return this;
+        }
+
+        /** Request spoken PCM16 and text from a model supporting audio output. */
+        public Builder voice(String voice) {
+            if (voice != null && voice.isBlank())
+                throw new IllegalArgumentException("voice must not be blank");
+            this.voice = voice;
             return this;
         }
 
@@ -650,7 +678,7 @@ public class OpenAIChatModel extends ChatModelBase {
                     formatter != null ? formatter : new OpenAIChatFormatter();
 
             OpenAIChatModel model =
-                    new OpenAIChatModel(client, fmt, effectiveOptions, strictJsonSchema);
+                    new OpenAIChatModel(client, fmt, effectiveOptions, strictJsonSchema, voice);
             model.setContextWindowSize(
                     contextWindowSize >= 0
                             ? contextWindowSize

@@ -110,3 +110,7 @@ Spring Boot applications can use the OpenAI starter:
 Enabling `retry-on-connection-failure` allows the transport to resend a POST. The model attempt limit applies only to model-level retries.
 
 Full builder options, formatters, credentials, and registry context details are covered in [Model](/dev/en/docs/building-blocks/model).
+
+## Spoken replies
+
+For an audio-capable Chat Completions model, set `OpenAIChatModel.builder().modelName("gpt-audio").voice("alloy")` and supply your credentials as usual. Streaming and non-streaming calls request PCM16. The agent returns the transcript as text and the audio as a WAV `DataBlock`. Omit the voice to keep text-only defaults.

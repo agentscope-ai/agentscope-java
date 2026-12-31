@@ -48,6 +48,8 @@ import io.agentscope.core.hook.PostSummaryEvent;
 import io.agentscope.core.journal.InMemoryThreadJournalStore;
 import io.agentscope.core.journal.ThreadInteractions;
 import io.agentscope.core.message.AssistantMessage;
+import io.agentscope.core.message.Base64Source;
+import io.agentscope.core.message.DataBlock;
 import io.agentscope.core.message.GenerateReason;
 import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
@@ -1015,6 +1017,26 @@ class ReActAgentFinalAnswerGateTest {
                 agent.getAgentState().getContext().stream()
                         .noneMatch(m -> "again".equals(m.getTextContent())),
                 "the feedback of the vetoed rounds is cleared with them");
+    }
+
+    @Test
+    void replacementDoesNotLeakDraftAudio() {
+        var audio =
+                DataBlock.builder()
+                        .id("draft")
+                        .source(new Base64Source("audio/pcm", "AQI="))
+                        .build();
+        var response = ChatResponse.builder().content(List.of(audio)).build();
+        var model = new ScriptedModel(List.of(() -> Flux.just(response)));
+        var gate =
+                new GateRecorder(input -> FinalAnswerDecision.accept(assistantText("sanitized")));
+        try (var agent = baseBuilder(model).middleware(gate).build()) {
+            var events =
+                    agent.streamEvents(List.of(new UserMessage("hi"))).collectList().block(TIMEOUT);
+            assertEquals(List.of("sanitized"), textDeltas(events));
+            assertTrue(
+                    events.stream().noneMatch(e -> e.getType().name().startsWith("DATA_BLOCK_")));
+        }
     }
 
     @Test

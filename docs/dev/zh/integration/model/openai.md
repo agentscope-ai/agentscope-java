@@ -110,3 +110,7 @@ Spring Boot 应用可以使用 OpenAI starter：
 开启 `retry-on-connection-failure` 会允许连接层重发 POST。模型尝试上限只控制模型层重试。
 
 完整 builder 选项、formatter、credential 和 registry context 细节见 [模型](/dev/zh/docs/building-blocks/model)。
+
+## 语音回复
+
+对支持语音输出的 Chat Completions 模型，配置 `OpenAIChatModel.builder().modelName("gpt-audio").voice("alloy")` 并按原有方式提供凭证。流式与非流式请求均使用 PCM16，智能体将转写文本和 WAV 格式的 `DataBlock` 一并返回。省略音色即可保留原有默认行为。

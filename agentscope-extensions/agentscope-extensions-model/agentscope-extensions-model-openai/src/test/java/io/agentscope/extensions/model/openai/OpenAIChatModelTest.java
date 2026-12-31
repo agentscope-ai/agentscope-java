@@ -820,4 +820,67 @@ class OpenAIChatModelTest {
                 streamThreadName.get(),
                 "OpenAIChatModel should be NON-BLOCKING");
     }
+
+    @Test
+    void voiceOutputWithAndWithoutStreaming() throws Exception {
+        for (boolean stream : List.of(true, false)) {
+            String first =
+                    "{\"id\":\"reply\",\"choices\":[{\"index\":0,\"delta\":{\"audio\":{\"id\":\"voice1\",\"transcript\":\"hi\",\"data\":\"AQI=\"}}}]}";
+            String last =
+                    "{\"id\":\"reply\",\"choices\":[{\"index\":0,\"delta\":{\"audio\":{\"data\":\"AwQ=\"}},\"finish_reason\":\"stop\"}]}";
+            mockServer.enqueue(
+                    new MockResponse()
+                            .setHeader(
+                                    "Content-Type",
+                                    stream ? "text/event-stream" : "application/json")
+                            .setBody(
+                                    stream
+                                            ? "data: "
+                                                    + first
+                                                    + "\n\ndata: "
+                                                    + last
+                                                    + "\n\ndata: [DONE]\n\n"
+                                            : first.replace("delta", "message")
+                                                    .replace("AQI=", "AQIDBA==")));
+            var chat =
+                    OpenAIChatModel.builder()
+                            .apiKey("test")
+                            .modelName("gpt-audio")
+                            .voice("alloy")
+                            .stream(stream)
+                            .baseUrl(mockServer.url("/").toString())
+                            .build();
+            var chunks =
+                    chat.stream(
+                                    List.of(
+                                            Msg.builder()
+                                                    .role(MsgRole.USER)
+                                                    .textContent("hello")
+                                                    .build()),
+                                    null,
+                                    null)
+                            .collectList()
+                            .block(java.time.Duration.ofSeconds(10));
+            var ctx = new io.agentscope.core.agent.accumulator.ReasoningContext("agent");
+            chunks.forEach(ctx::processChunk);
+            var msg = ctx.buildFinalMessage();
+            assertEquals("hi", msg.getTextContent());
+            var block = msg.getFirstContentBlock(io.agentscope.core.message.DataBlock.class);
+            assertEquals("voice1", block.getId());
+            byte[] wav =
+                    java.util.Base64.getDecoder()
+                            .decode(
+                                    ((io.agentscope.core.message.Base64Source) block.getSource())
+                                            .getData());
+            assertEquals(48, wav.length);
+            assertEquals(4, wav[40]);
+            org.junit.jupiter.api.Assertions.assertArrayEquals(
+                    new byte[] {1, 2, 3, 4}, java.util.Arrays.copyOfRange(wav, 44, 48));
+            String body = mockServer.takeRequest().getBody().readUtf8();
+            assertTrue(
+                    body.contains("\"alloy\"")
+                            && body.contains("\"pcm16\"")
+                            && body.contains("\"modalities\""));
+        }
+    }
 }
