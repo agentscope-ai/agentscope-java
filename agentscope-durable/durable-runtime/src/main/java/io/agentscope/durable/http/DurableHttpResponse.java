@@ -30,7 +30,7 @@ public record DurableHttpResponse(int status, byte[] body) {
 
     public static DurableHttpResponse error(Throwable error) {
         var code =
-                error instanceof DurableException durable
+                error instanceof DurableException durable && durable.code() != null
                         ? durable.code()
                         : error instanceof IllegalArgumentException
                                         || error instanceof SecurityException
@@ -47,7 +47,7 @@ public record DurableHttpResponse(int status, byte[] body) {
                             default -> 400;
                         };
         String message =
-                error instanceof DurableException
+                error instanceof DurableException && error.getMessage() != null
                         ? error.getMessage()
                         : error instanceof SecurityException
                                 ? "Access denied"
