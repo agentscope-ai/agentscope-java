@@ -98,7 +98,11 @@ class AgentSpawnToolResultStateTest {
     }
 
     private static String key(ToolResultBlock result) {
-        return assertText(result, ToolResultState.SUCCESS)
+        return assertText(
+                        result,
+                        result.getState() == ToolResultState.SUSPENDED
+                                ? ToolResultState.SUSPENDED
+                                : ToolResultState.SUCCESS)
                 .lines()
                 .filter(line -> line.startsWith("agent_key: "))
                 .findFirst()
@@ -179,6 +183,16 @@ class AgentSpawnToolResultStateTest {
 
         for (ToolResultBlock result : List.of(spawned, sent, reused, restored)) {
             assertNoErrorMetadata(result);
+            if (reason == GenerateReason.PERMISSION_ASKING) {
+                // A child paused on a tool permission confirmation suspends the parent's
+                // agent_spawn call instead of reporting success (#4961): the run pauses and
+                // the pending confirmation stays live instead of being dropped.
+                assertEquals(ToolResultState.SUSPENDED, result.getState());
+                assertTrue(
+                        assertText(result, ToolResultState.SUSPENDED)
+                                .contains("status: pending_confirmation"));
+                continue;
+            }
             assertLocalReply(assertText(result, ToolResultState.SUCCESS), reply, true);
         }
     }
