@@ -69,6 +69,7 @@ public abstract class ToolBase implements AgentTool {
     private final boolean mcp;
     private final String mcpName;
     private final boolean returnDirect;
+    private Map<String, Object> metadataSchema;
 
     /** Whether this is a system capability exempt from grant-layer trimming. */
     private final boolean system;
@@ -103,6 +104,11 @@ public abstract class ToolBase implements AgentTool {
                 builder.system,
                 builder.evictable,
                 builder.prunable);
+        this.metadataSchema =
+                builder.metadataSchema == null
+                        ? null
+                        : java.util.Collections.unmodifiableMap(
+                                new java.util.HashMap<>(builder.metadataSchema));
         if (builder.dangerousFiles != null) {
             this.dangerousFiles = List.copyOf(builder.dangerousFiles);
         }
@@ -179,6 +185,11 @@ public abstract class ToolBase implements AgentTool {
     @Override
     public final String getName() {
         return name;
+    }
+
+    @Override
+    public Map<String, Object> getMetadataSchema() {
+        return metadataSchema;
     }
 
     @Override
@@ -367,6 +378,7 @@ public abstract class ToolBase implements AgentTool {
         private String description;
         private String title;
         private Map<String, Object> inputSchema;
+        private Map<String, Object> metadataSchema;
         private boolean readOnly = false;
         private boolean concurrencySafe = true;
         private boolean externalTool = false;
@@ -400,6 +412,12 @@ public abstract class ToolBase implements AgentTool {
 
         public Builder inputSchema(Map<String, Object> inputSchema) {
             this.inputSchema = inputSchema;
+            return this;
+        }
+
+        /** Sets the JSON Schema for metadata returned by external execution. */
+        public Builder metadataSchema(Map<String, Object> metadataSchema) {
+            this.metadataSchema = metadataSchema;
             return this;
         }
 

@@ -23,6 +23,7 @@ import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.state.AgentState;
 import java.util.List;
+import java.util.Map;
 import org.junit.jupiter.api.Test;
 
 class AgentStateRestorerTest {
@@ -68,6 +69,20 @@ class AgentStateRestorerTest {
         AgentStateRestorer.restore(live, snapshotJson);
 
         assertThat(live.getFinalAnswerRetry()).isNull();
+    }
+
+    @Test
+    void restoreReplacesPendingExternalMetadataSnapshots() {
+        AgentState live = AgentState.builder().sessionId("sess-1").build();
+        live.setPendingExternalMetadataSchemas(Map.of("old", Map.of()));
+        AgentState snap = AgentState.builder().sessionId("sess-1").build();
+        snap.setPendingExternalMetadataSchemas(
+                Map.of("new", Map.of("schema", Map.of("type", "object"))));
+        AgentStateRestorer.restore(live, snap.toJson());
+        assertThat(live.getPendingExternalMetadataSchemas())
+                .isEqualTo(snap.getPendingExternalMetadataSchemas());
+        AgentStateRestorer.restore(live, AgentState.builder().sessionId("sess-1").build().toJson());
+        assertThat(live.getPendingExternalMetadataSchemas()).isEmpty();
     }
 
     @Test

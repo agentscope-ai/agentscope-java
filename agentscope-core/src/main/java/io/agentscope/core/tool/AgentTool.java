@@ -116,6 +116,16 @@ public interface AgentTool {
     }
 
     /**
+     * Optional JSON Schema for metadata returned by an external executor.
+     * This does not validate model-facing output content.
+     *
+     * @return metadata schema, or null when metadata is unrestricted
+     */
+    default Map<String, Object> getMetadataSchema() {
+        return null;
+    }
+
+    /**
      * Gets the human-readable display name of this tool, for rendering to an end user.
      *
      * <p>{@link #getName()} is a programmatic identifier chosen for model consumption and

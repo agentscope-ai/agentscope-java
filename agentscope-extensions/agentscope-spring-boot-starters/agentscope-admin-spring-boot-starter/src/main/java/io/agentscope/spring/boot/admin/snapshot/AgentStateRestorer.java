@@ -81,6 +81,10 @@ public final class AgentStateRestorer {
         // The live conversation's pending final-answer retry belongs to the conversation being
         // replaced; it must not ride along into the restored one.
         live.setFinalAnswerRetry(null);
+        live.setPendingExternalMetadataSchemas(
+                snap.getPendingExternalMetadataSchemas() == null
+                        ? java.util.Map.of()
+                        : snap.getPendingExternalMetadataSchemas());
         live.contextMutable().clear();
         live.contextMutable().addAll(snap.getContext());
     }

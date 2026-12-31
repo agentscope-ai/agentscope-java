@@ -41,6 +41,7 @@ import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolResultBlock;
+import io.agentscope.core.message.ToolResultMessage;
 import io.agentscope.core.message.ToolResultState;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.message.URLSource;
@@ -50,10 +51,13 @@ import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.ToolSchema;
 import io.agentscope.core.permission.PermissionContextState;
 import io.agentscope.core.permission.PermissionDecision;
+import io.agentscope.core.tool.SchemaOnlyTool;
 import io.agentscope.core.tool.Tool;
 import io.agentscope.core.tool.ToolBase;
 import io.agentscope.core.tool.ToolCallParam;
+import io.agentscope.core.tool.ToolMergeMode;
 import io.agentscope.core.tool.ToolParam;
+import io.agentscope.core.tool.ToolRequestConfig;
 import io.agentscope.core.tool.Toolkit;
 import io.agentscope.core.util.JsonUtils;
 import java.time.Duration;
@@ -123,11 +127,20 @@ class ReActAgentReturnDirectTest {
         private long delayMillis;
 
         TestTool(String name, boolean returnDirect, ToolResultBlock result) {
+            this(name, returnDirect, result, null);
+        }
+
+        TestTool(
+                String name,
+                boolean returnDirect,
+                ToolResultBlock result,
+                Map<String, Object> metadataSchema) {
             super(
                     ToolBase.builder()
                             .name(name)
                             .description(name)
                             .inputSchema(schemaFor())
+                            .metadataSchema(metadataSchema)
                             .returnDirect(returnDirect));
             this.result = result;
         }
@@ -271,6 +284,222 @@ class ReActAgentReturnDirectTest {
     /** Resume payload carrying externally produced tool results, mirroring the HITL pattern. */
     private static Msg externalResultMsg(ToolResultBlock... results) {
         return Msg.builder().role(MsgRole.TOOL).content(List.of(results)).build();
+    }
+
+    @Test
+    void externalMetadataSchemaRejectsInvalidResultsAndPreservesPendingSchema() {
+        Map<String, Object> schema =
+                Map.of(
+                        "type",
+                        "object",
+                        "properties",
+                        Map.of("approved", Map.of("type", "boolean")),
+                        "required",
+                        List.of("approved"));
+        ScriptedModel model =
+                new ScriptedModel(
+                        List.of(
+                                () -> Flux.just(toolUseResponse("tc1", "ext", Map.of())),
+                                () -> Flux.just(textResponse("continued"))));
+        ReActAgent agent =
+                buildAgent(model, toolkitWith(new TestTool("ext", true, null, schema).suspended()));
+        agent.call(List.of()).block();
+        agent.getToolkit().replaceAgentTool(new TestTool("ext", true, null).suspended());
+        ToolResultBlock invalid =
+                successResult("tc1", "ext", "external").withMetadata(Map.of("approved", "no"));
+        agent.call(List.of(new ToolResultMessage(invalid))).block();
+        ToolResultBlock stored =
+                toolResults(agent).stream()
+                        .filter(r -> "tc1".equals(r.getId()))
+                        .findFirst()
+                        .orElseThrow();
+        assertEquals(ToolResultState.ERROR, stored.getState());
+        assertTrue(findToolResultMsg(agent, "tc1") instanceof ToolResultMessage);
+        assertTrue(stored.getOutput().toString().contains("approved"));
+        assertEquals(
+                "invalid_argument", stored.getMetadata().get(ToolResultBlock.METADATA_ERROR_KIND));
+    }
+
+    @Test
+    void externalMetadataSchemaAcceptsValidResults() {
+        Map<String, Object> schema =
+                Map.of(
+                        "type",
+                        "object",
+                        "properties",
+                        Map.of("approved", Map.of("type", "boolean")),
+                        "required",
+                        List.of("approved"));
+        ScriptedModel model =
+                new ScriptedModel(
+                        List.of(() -> Flux.just(toolUseResponse("tc1", "ext", Map.of()))));
+        ReActAgent agent =
+                buildAgent(model, toolkitWith(new TestTool("ext", true, null, schema).suspended()));
+        agent.call(List.of()).block();
+        ToolResultBlock valid =
+                successResult("tc1", "ext", "external").withMetadata(Map.of("approved", true));
+        Msg result = agent.call(List.of(externalResultMsg(valid))).block();
+        assertEquals(GenerateReason.TOOL_RETURN_DIRECT, result.getGenerateReason());
+    }
+
+    @Test
+    void requestScopedSchemaSurvivesResumeWithoutRequestToolConfiguration() {
+        Map<String, Object> schema =
+                Map.of(
+                        "type",
+                        "object",
+                        "properties",
+                        Map.of("approved", Map.of("type", "boolean")),
+                        "required",
+                        List.of("approved"));
+        var tool = new SchemaOnlyTool("ext", "external", schemaFor(), null, null, schema);
+        var config =
+                new ToolRequestConfig(Map.of("ext", tool), ToolMergeMode.MERGE_EXTERNAL_PRIORITY);
+        var first =
+                RuntimeContext.builder()
+                        .sessionId("metadata-session")
+                        .toolRequestConfig(config)
+                        .build();
+        var second = RuntimeContext.builder().sessionId("metadata-session").build();
+        var model =
+                new ScriptedModel(
+                        List.of(
+                                () -> Flux.just(toolUseResponse("tc1", "ext", Map.of())),
+                                () -> Flux.just(textResponse("continued"))));
+        var agent = buildAgent(model, new Toolkit());
+        assertEquals(
+                GenerateReason.TOOL_SUSPENDED,
+                agent.call(List.of(), first).block().getGenerateReason());
+        var serialized = JsonUtils.getJsonCodec().toJson(agent.getAgentState(first));
+        var restored =
+                JsonUtils.getJsonCodec()
+                        .fromJson(serialized, io.agentscope.core.state.AgentState.class);
+        assertEquals(
+                agent.getAgentState(first).getPendingExternalMetadataSchemas(),
+                restored.getPendingExternalMetadataSchemas());
+        var invalid =
+                successResult("tc1", "ext", "external").withMetadata(Map.of("approved", "no"));
+        agent.call(List.of(externalResultMsg(invalid)), second).block();
+        var stored =
+                agent.getAgentState(second).getContext().stream()
+                        .flatMap(m -> m.getContentBlocks(ToolResultBlock.class).stream())
+                        .filter(r -> "tc1".equals(r.getId()))
+                        .findFirst()
+                        .orElseThrow();
+        assertEquals(ToolResultState.ERROR, stored.getState());
+        assertEquals(
+                "invalid_argument", stored.getMetadata().get(ToolResultBlock.METADATA_ERROR_KIND));
+    }
+
+    @Test
+    void metadataSchemaSurvivesPartialResultsAndASecondSuspension() {
+        Map<String, Object> schema =
+                Map.of(
+                        "type",
+                        "object",
+                        "properties",
+                        Map.of("approved", Map.of("type", "boolean")),
+                        "required",
+                        List.of("approved"));
+        var first =
+                ToolUseBlock.builder().id("tc1").name("a").input(Map.of()).content("{}").build();
+        var second =
+                ToolUseBlock.builder().id("tc2").name("b").input(Map.of()).content("{}").build();
+        var model =
+                new ScriptedModel(
+                        List.of(
+                                () -> Flux.just(toolUsesResponse(List.of(first, second))),
+                                () -> Flux.just(textResponse("continued"))));
+        var agent =
+                buildAgent(
+                        model,
+                        toolkitWith(
+                                new TestTool("a", false, null).suspended(),
+                                new TestTool("b", false, null, schema).suspended()));
+        assertEquals(
+                GenerateReason.TOOL_SUSPENDED, agent.call(List.of()).block().getGenerateReason());
+        agent.getToolkit().replaceAgentTool(new TestTool("b", false, null).suspended());
+        assertEquals(
+                GenerateReason.TOOL_SUSPENDED,
+                agent.call(List.of(externalResultMsg(successResult("tc1", "a", "first"))))
+                        .block()
+                        .getGenerateReason());
+        assertEquals(1, agent.getAgentState().getPendingExternalMetadataSchemas().size());
+        assertTrue(agent.getAgentState().getPendingExternalMetadataSchemas().containsKey("tc2"));
+        var invalid = successResult("tc2", "b", "second").withMetadata(Map.of("approved", "no"));
+        agent.call(List.of(externalResultMsg(invalid))).block();
+        var stored =
+                toolResults(agent).stream()
+                        .filter(r -> "tc2".equals(r.getId()))
+                        .findFirst()
+                        .orElseThrow();
+        assertEquals(ToolResultState.ERROR, stored.getState());
+        assertTrue(agent.getAgentState().getPendingExternalMetadataSchemas().isEmpty());
+    }
+
+    @Test
+    void toolCallMetadataCannotSpoofTheExternalValidationSnapshot() {
+        Map<String, Object> schema =
+                Map.of(
+                        "type",
+                        "object",
+                        "properties",
+                        Map.of("approved", Map.of("type", "boolean")),
+                        "required",
+                        List.of("approved"));
+        var call =
+                ToolUseBlock.builder()
+                        .id("tc1")
+                        .name("ext")
+                        .input(Map.of())
+                        .content("{}")
+                        .metadata(Map.of("agentscope.externalMetadataSchema", Map.of()))
+                        .build();
+        var model =
+                new ScriptedModel(
+                        List.of(
+                                () -> Flux.just(toolUsesResponse(List.of(call))),
+                                () -> Flux.just(textResponse("continued"))));
+        var agent =
+                buildAgent(
+                        model, toolkitWith(new TestTool("ext", false, null, schema).suspended()));
+        agent.call(List.of()).block();
+        var invalid =
+                successResult("tc1", "ext", "external").withMetadata(Map.of("approved", "no"));
+        agent.call(List.of(externalResultMsg(invalid))).block();
+        var stored =
+                toolResults(agent).stream()
+                        .filter(r -> "tc1".equals(r.getId()))
+                        .findFirst()
+                        .orElseThrow();
+        assertEquals(ToolResultState.ERROR, stored.getState());
+    }
+
+    @Test
+    void pendingRecoveryClearsOrphanedMetadataSchemas() {
+        Map<String, Object> schema = Map.of("type", "object", "required", List.of("approved"));
+        var model =
+                new ScriptedModel(
+                        List.of(
+                                () -> Flux.just(toolUseResponse("tc1", "ext", Map.of())),
+                                () -> Flux.just(textResponse("continued"))));
+        var agent =
+                ReActAgent.builder()
+                        .name("asst")
+                        .model(model)
+                        .toolkit(toolkitWith(new TestTool("ext", false, null, schema).suspended()))
+                        .enablePendingToolRecovery(true)
+                        .build();
+        assertEquals(
+                GenerateReason.TOOL_SUSPENDED, agent.call(List.of()).block().getGenerateReason());
+        assertTrue(agent.getAgentState().getPendingExternalMetadataSchemas().containsKey("tc1"));
+        var newPrompt =
+                Msg.builder()
+                        .role(MsgRole.USER)
+                        .content(TextBlock.builder().text("continue").build())
+                        .build();
+        agent.call(List.of(newPrompt)).block();
+        assertTrue(agent.getAgentState().getPendingExternalMetadataSchemas().isEmpty());
     }
 
     private static ToolResultBlock successResult(String id, String name, String text) {

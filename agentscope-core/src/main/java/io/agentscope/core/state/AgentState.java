@@ -23,6 +23,7 @@ import io.agentscope.core.permission.PermissionContextState;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 
@@ -64,6 +65,29 @@ public final class AgentState implements State {
     private final List<Msg> context;
     private String replyId;
     private String returnDirectTurn;
+
+    private Map<String, Map<String, Object>> pendingExternalMetadataSchemas;
+
+    /**
+     * Returns snapshots of result metadata schemas for pending calls, keyed by call ID.
+     *
+     * @return pending snapshots, or null when none have been captured
+     */
+    @JsonProperty("pending_external_metadata_schemas")
+    @com.fasterxml.jackson.annotation.JsonInclude(
+            com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    public Map<String, Map<String, Object>> getPendingExternalMetadataSchemas() {
+        return pendingExternalMetadataSchemas;
+    }
+
+    /**
+     * Replaces the pending external metadata schema snapshots.
+     *
+     * @param schemas snapshots keyed by call ID, or null when none have been captured
+     */
+    public void setPendingExternalMetadataSchemas(Map<String, Map<String, Object>> schemas) {
+        this.pendingExternalMetadataSchemas = schemas;
+    }
 
     @JsonProperty("return_direct_turn")
     @com.fasterxml.jackson.annotation.JsonInclude(
@@ -338,7 +362,9 @@ public final class AgentState implements State {
                 && Objects.equals(toolContext, other.toolContext)
                 && Objects.equals(tasksContext, other.tasksContext)
                 && Objects.equals(planModeContext, other.planModeContext)
-                && Objects.equals(finalAnswerRetry, other.finalAnswerRetry);
+                && Objects.equals(finalAnswerRetry, other.finalAnswerRetry)
+                && Objects.equals(
+                        pendingExternalMetadataSchemas, other.pendingExternalMetadataSchemas);
     }
 
     @Override
@@ -356,7 +382,8 @@ public final class AgentState implements State {
                 toolContext,
                 tasksContext,
                 planModeContext,
-                finalAnswerRetry);
+                finalAnswerRetry,
+                pendingExternalMetadataSchemas);
     }
 
     @Override
