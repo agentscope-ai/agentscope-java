@@ -10,7 +10,9 @@ en_link: /v2/en/integration/protocol/a2a
 
 两个模块完全独立，可以单用其一。
 
-不支持 A2A 0.3：客户端无法调用 A2A 0.3 的 Agent；A2A 0.3 客户端的请求不带 `A2A-Version` 请求头，服务端会以版本错误拒绝。服务端暂不支持 `ListTasks`，因为还不认证调用方。
+本模块不支持 A2A 0.3，客户端和远端 Agent 都需要升级到 1.0。服务端尚未认证调用方，因此暂不支持 `ListTasks`。
+
+从 0.3 迁移 JSON-RPC 客户端时，除了添加 `A2A-Version: 1.0` 请求头，还要更新 RPC 方法名和消息格式。例如，查询任务时将 `tasks/get` 改为 `GetTask`。即使加了请求头，调用旧方法仍会返回 `-32601 METHOD_NOT_FOUND`。发送消息时使用 `SendMessage`，用户角色写作 `ROLE_USER`，文本片段写作 `{"text":"你好"}`。
 
 ## 客户端：调用远端 A2A Agent
 
@@ -54,9 +56,11 @@ Msg result = remote.call(new UserMessage("Translate to English: 你好")).block(
 
 远端任务停下来等调用方（`TASK_STATE_INPUT_REQUIRED` 或 `TASK_STATE_AUTH_REQUIRED`）时，调用以任务的状态消息结束，通常就是远端提的问题。结果消息的 metadata 里，`MessageConstants.TASK_ID_METADATA_KEY` 是任务 id，`MessageConstants.TASK_STATE_METADATA_KEY` 是状态。远端的任务不会被关闭。
 
+确认工具调用时，请复用同一个 `A2aAgent` 和会话，并在 `Msg.METADATA_CONFIRM_RESULTS` 中只放本轮的确认结果。客户端会按任务 ID 恢复等待输入的任务，后续请求会自动排除历史确认结果。
+
 不走流式时（客户端配置或 AgentCard 不支持流式），如果返回的任务仍是 `SUBMITTED` 或 `WORKING`，调用会以 `IllegalStateException` 失败，因为 `A2aAgent` 不轮询任务。
 
-取消一次调用时（比如取消订阅，或上游的 `timeout` 触发），如果已经拿到任务 id，会同时取消远端任务（`tasks/cancel`），并关闭默认 JSON-RPC 传输的事件流；取消之后再到的事件会被丢弃。通过 `clientTransports` 配置的传输使用自己的 HTTP 客户端，它们的事件流会一直开着，直到远端结束任务。
+取消一次调用时（比如取消订阅，或上游的 `timeout` 触发），如果已经拿到任务 id，会同时取消远端任务（`CancelTask`），并关闭默认 JSON-RPC 传输的事件流；取消之后再到的事件会被丢弃。通过 `clientTransports` 配置的传输使用自己的 HTTP 客户端，它们的事件流会一直开着，直到远端结束任务。
 
 ```java
 remote.streamEvents(new UserMessage("Translate to English: 你好"))

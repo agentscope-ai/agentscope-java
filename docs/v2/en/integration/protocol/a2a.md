@@ -10,7 +10,9 @@ zh_link: /v2/zh/integration/protocol/a2a
 
 The two modules are independent — use either one alone.
 
-A2A 0.3 is not supported: the client cannot call A2A 0.3 agents, and the server rejects requests from A2A 0.3 clients, which send no `A2A-Version` header, with a version error. The server does not support `ListTasks` yet, since it does not authenticate callers.
+A2A 0.3 is unsupported. Upgrade both the client and the remote agent to 1.0. The server does not support `ListTasks` yet because it does not authenticate callers.
+
+When migrating a JSON-RPC client from 0.3, send the `A2A-Version: 1.0` header and update both the RPC methods and the message format. For example, use `GetTask` in place of `tasks/get`. The old method returns `-32601 METHOD_NOT_FOUND` even with the header. To send a message, use `SendMessage` with a role such as `ROLE_USER` and text parts such as `{"text":"hello"}`.
 
 ## Client: call a remote A2A Agent
 
@@ -54,9 +56,11 @@ For completed tasks, the final result prefers output artifacts. When no artifact
 
 When the remote task stops to wait for the caller (`TASK_STATE_INPUT_REQUIRED` or `TASK_STATE_AUTH_REQUIRED`), the call ends with the status message of the task, which usually carries the question. The metadata of the reply has the task id under `MessageConstants.TASK_ID_METADATA_KEY` and the state under `MessageConstants.TASK_STATE_METADATA_KEY`. The task stays open on the remote agent.
 
+For tool approvals, reuse the same `A2aAgent` and session. Put only the current decisions in `Msg.METADATA_CONFIRM_RESULTS`. The client resumes the task waiting for input by ID and omits previous decisions from subsequent requests.
+
 Without streaming (the client config or the AgentCard does not stream), a reply that is a task still `SUBMITTED` or `WORKING` fails the call with an `IllegalStateException`, because `A2aAgent` does not poll tasks.
 
-Cancelling a call, for example by disposing the subscription or with a `timeout` upstream, also cancels its remote task (`tasks/cancel`) once the task id is known, and closes the event stream of the default JSON-RPC transport. Events that arrive after the cancel are dropped. Transports configured with `clientTransports` keep their own HTTP client, so their streams stay open until the remote ends the task.
+Cancelling a call, for example by disposing the subscription or with a `timeout` upstream, also cancels its remote task (`CancelTask`) once the task id is known, and closes the event stream of the default JSON-RPC transport. Events that arrive after the cancel are dropped. Transports configured with `clientTransports` keep their own HTTP client, so their streams stay open until the remote ends the task.
 
 ```java
 remote.streamEvents(new UserMessage("Translate to English: 你好"))

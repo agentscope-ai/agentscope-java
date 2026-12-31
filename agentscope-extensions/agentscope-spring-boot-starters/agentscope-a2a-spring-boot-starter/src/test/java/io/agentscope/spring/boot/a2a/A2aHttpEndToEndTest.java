@@ -22,27 +22,43 @@ import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.AppenderBase;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.agentscope.core.ReActAgent;
 import io.agentscope.core.a2a.agent.A2aAgent;
 import io.agentscope.core.a2a.agent.A2aAgentConfig;
 import io.agentscope.core.a2a.agent.card.WellKnownAgentCardResolver;
+import io.agentscope.core.a2a.agent.message.MessageConstants;
 import io.agentscope.core.a2a.server.executor.AgentScopeAgentExecutor;
 import io.agentscope.core.a2a.server.executor.runner.AgentRequestOptions;
 import io.agentscope.core.a2a.server.executor.runner.AgentRunner;
+import io.agentscope.core.a2a.server.executor.runner.BaseReActAgentRunner;
 import io.agentscope.core.event.AgentEndEvent;
 import io.agentscope.core.event.AgentEvent;
 import io.agentscope.core.event.AgentResultEvent;
 import io.agentscope.core.event.AgentStartEvent;
+import io.agentscope.core.event.ConfirmResult;
 import io.agentscope.core.event.TextBlockDeltaEvent;
 import io.agentscope.core.event.ThinkingBlockDeltaEvent;
 import io.agentscope.core.event.ToolResultTextDeltaEvent;
 import io.agentscope.core.hook.Hook;
 import io.agentscope.core.hook.HookEvent;
 import io.agentscope.core.hook.ReasoningChunkEvent;
+import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ThinkingBlock;
 import io.agentscope.core.message.ToolResultBlock;
+import io.agentscope.core.message.ToolUseBlock;
+import io.agentscope.core.model.ChatModelBase;
+import io.agentscope.core.model.ChatResponse;
+import io.agentscope.core.model.GenerateOptions;
+import io.agentscope.core.model.ToolSchema;
+import io.agentscope.core.permission.PermissionContextState;
+import io.agentscope.core.permission.PermissionDecision;
+import io.agentscope.core.state.InMemoryAgentStateStore;
+import io.agentscope.core.tool.ToolBase;
+import io.agentscope.core.tool.ToolCallParam;
+import io.agentscope.core.tool.Toolkit;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.ServerSocket;
@@ -54,11 +70,15 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BiFunction;
 import java.util.function.Function;
+import java.util.stream.IntStream;
 import org.a2aproject.sdk.A2A;
 import org.a2aproject.sdk.client.Client;
 import org.a2aproject.sdk.client.TaskUpdateEvent;
@@ -72,6 +92,8 @@ import org.a2aproject.sdk.spec.TaskNotFoundError;
 import org.a2aproject.sdk.spec.TaskStatusUpdateEvent;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.SpringBootConfiguration;
@@ -323,6 +345,27 @@ class A2aHttpEndToEndTest {
     }
 
     @Test
+    void streamsAllDeltasBeyondTheOldQueueCapacity() {
+        String[] chunks = IntStream.range(0, 1500).mapToObj(i -> i + ",").toArray(String[]::new);
+        String expected = String.join("", chunks);
+        runner.script(messages -> reply(expected, chunks));
+
+        List<AgentEvent> events =
+                newAgent(null).streamEvents(userMsg("hi")).collectList().block(TIMEOUT);
+
+        assertThat(events)
+                .filteredOn(TextBlockDeltaEvent.class::isInstance)
+                .extracting(event -> ((TextBlockDeltaEvent) event).getDelta())
+                .containsExactly(chunks);
+        assertThat(events.get(events.size() - 2))
+                .isInstanceOfSatisfying(
+                        AgentResultEvent.class,
+                        event ->
+                                assertThat(event.getResult().getTextContent()).isEqualTo(expected));
+        assertThat(events.get(events.size() - 1)).isInstanceOf(AgentEndEvent.class);
+    }
+
+    @Test
     void streamingCallReturnsFinalResultWithoutDeltas() {
         runner.script(messages -> reply("final-only answer"));
 
@@ -418,6 +461,40 @@ class A2aHttpEndToEndTest {
         // "Request cancelled". Give such an error time to arrive.
         Thread.sleep(500);
         assertThat(errors).isEmpty();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void consecutiveApprovalsResumeTheSameTask(boolean streaming) {
+        TwoApprovalRunner approvals = new TwoApprovalRunner();
+        runner.script = approvals::streamEvents;
+        A2aAgent agent = newAgent(new ClientConfig.Builder().setStreaming(streaming).build());
+
+        Msg first = agent.call(userMsg("start")).block(TIMEOUT);
+        String taskId = (String) first.getMetadata().get(MessageConstants.TASK_ID_METADATA_KEY);
+        assertThat(taskId).isNotBlank();
+        Msg second = agent.call(approve(first, "call-1")).block(TIMEOUT);
+        Msg result = agent.call(approve(second, "call-2")).block(TIMEOUT);
+
+        assertThat(result.getTextContent()).isEqualTo("done");
+        assertThat(approvals.executed).containsExactly("call-1", "call-2");
+        assertThat(runner.taskIds()).containsExactly(taskId, taskId, taskId);
+
+        runner.script(messages -> reply("new reply", "new reply"));
+        agent.call(userMsg("next question")).block(TIMEOUT);
+        assertThat(runner.taskIds().get(3)).isNotEqualTo(taskId);
+        assertThat(runner.requests().get(3))
+                .noneMatch(msg -> msg.getMetadata().containsKey(Msg.METADATA_CONFIRM_RESULTS));
+    }
+
+    private static Msg approve(Msg question, String expectedId) {
+        ToolUseBlock tool = question.getFirstContentBlock(ToolUseBlock.class);
+        assertThat(tool.getId()).isEqualTo(expectedId);
+        return userMsg("approve")
+                .withMetadata(
+                        Map.of(
+                                Msg.METADATA_CONFIRM_RESULTS,
+                                List.of(new ConfirmResult(true, tool))));
     }
 
     @Test
@@ -655,6 +732,63 @@ class A2aHttpEndToEndTest {
         }
     }
 
+    private static final class TwoApprovalRunner extends BaseReActAgentRunner {
+        private final InMemoryAgentStateStore store = new InMemoryAgentStateStore();
+        private final List<String> executed = new CopyOnWriteArrayList<>();
+        private final AtomicInteger turns = new AtomicInteger();
+
+        @Override
+        protected ReActAgent buildReActAgent() {
+            Toolkit toolkit = new Toolkit();
+            toolkit.registerAgentTool(
+                    new ToolBase(
+                            ToolBase.builder()
+                                    .name("ask")
+                                    .description("asks for permission")
+                                    .inputSchema(
+                                            Map.of("type", "object", "properties", Map.of()))) {
+                        @Override
+                        public Mono<PermissionDecision> checkPermissions(
+                                Map<String, Object> input, PermissionContextState context) {
+                            return Mono.just(PermissionDecision.ask("approve?"));
+                        }
+
+                        @Override
+                        public Mono<ToolResultBlock> callAsync(ToolCallParam param) {
+                            executed.add(param.getToolUseBlock().getId());
+                            return Mono.just(ToolResultBlock.text("executed"));
+                        }
+                    });
+            ChatModelBase model =
+                    new ChatModelBase() {
+                        @Override
+                        public String getModelName() {
+                            return "scripted";
+                        }
+
+                        @Override
+                        protected Flux<ChatResponse> doStream(
+                                List<Msg> messages,
+                                List<ToolSchema> tools,
+                                GenerateOptions options) {
+                            int turn = turns.incrementAndGet();
+                            ContentBlock block =
+                                    turn <= 2
+                                            ? new ToolUseBlock("call-" + turn, "ask", Map.of())
+                                            : TextBlock.builder().text("done").build();
+                            return Flux.just(
+                                    ChatResponse.builder().content(List.of(block)).build());
+                        }
+                    };
+            return ReActAgent.builder()
+                    .name("assistant")
+                    .model(model)
+                    .toolkit(toolkit)
+                    .stateStore(store)
+                    .build();
+        }
+    }
+
     static class ScriptedAgentRunner implements AgentRunner {
 
         static final String NAME = "scripted-agent";
@@ -667,12 +801,13 @@ class A2aHttpEndToEndTest {
 
         private final List<String> stoppedTaskIds = new CopyOnWriteArrayList<>();
 
-        private volatile Function<List<Msg>, Flux<AgentEvent>> script = messages -> Flux.empty();
+        private volatile BiFunction<List<Msg>, AgentRequestOptions, Flux<AgentEvent>> script =
+                (messages, options) -> Flux.empty();
 
         private volatile CountDownLatch stopped = new CountDownLatch(1);
 
         void script(Function<List<Msg>, Flux<AgentEvent>> script) {
-            this.script = script;
+            this.script = (messages, options) -> script.apply(messages);
         }
 
         void reset() {
@@ -680,7 +815,7 @@ class A2aHttpEndToEndTest {
             taskIds.clear();
             stoppedTaskIds.clear();
             stopped = new CountDownLatch(1);
-            script = messages -> Flux.empty();
+            script(messages -> Flux.empty());
         }
 
         List<List<Msg>> requests() {
@@ -714,7 +849,7 @@ class A2aHttpEndToEndTest {
                 List<Msg> requestMessages, AgentRequestOptions options) {
             requests.add(List.copyOf(requestMessages));
             taskIds.add(options.getTaskId());
-            return script.apply(requestMessages);
+            return script.apply(requestMessages, options);
         }
 
         @Override

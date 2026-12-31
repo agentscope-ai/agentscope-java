@@ -46,6 +46,7 @@ import io.agentscope.core.state.AgentState;
 import io.agentscope.core.state.AgentStateStore;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -68,6 +69,7 @@ import org.a2aproject.sdk.spec.AgentCard;
 import org.a2aproject.sdk.spec.CancelTaskParams;
 import org.a2aproject.sdk.spec.Message;
 import org.a2aproject.sdk.spec.Task;
+import org.a2aproject.sdk.spec.TaskState;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import reactor.core.Disposable;
@@ -129,6 +131,9 @@ public class A2aAgent extends AgentBase {
 
     /** The call in progress in each session, which {@link #interrupt(RuntimeContext)} cancels. */
     private final Map<Session, A2aCall> runningCalls = new ConcurrentHashMap<>();
+
+    /** A shared Memory may contain other sessions' replies, so track paused tasks separately. */
+    private final Map<Session, String> pausedTasks = new ConcurrentHashMap<>();
 
     private A2aAgent(
             String name,
@@ -302,13 +307,17 @@ public class A2aAgent extends AgentBase {
         return Mono.deferContextual(
                 view -> {
                     Session session = sessionOf(view.getOrDefault(RUNTIME_CONTEXT_KEY, null));
+                    // Decisions apply only to this turn. Keep the originals in local history.
+                    List<Msg> history = new ArrayList<>(historyOf(session));
+                    history.replaceAll(A2aAgent::withoutConfirmation);
                     if (msgs != null && !msgs.isEmpty()) {
                         addToHistory(session, msgs);
+                        history.addAll(msgs);
                     }
                     // The client is closed however the call ends, also when it is cancelled.
                     return Mono.using(
                                     () -> startCall(session),
-                                    call -> execute(call, session, view),
+                                    call -> execute(call, history, view),
                                     this::endCall)
                             .doOnNext(reply -> addToHistory(session, List.of(reply)));
                 });
@@ -376,8 +385,23 @@ public class A2aAgent extends AgentBase {
         return call;
     }
 
-    private Mono<Msg> execute(A2aCall call, Session session, ContextView view) {
-        List<Msg> history = historyOf(session);
+    private static boolean hasConfirmation(Msg msg) {
+        return msg != null
+                && msg.getMetadata() != null
+                && msg.getMetadata().get(Msg.METADATA_CONFIRM_RESULTS) instanceof List<?> results
+                && !results.isEmpty();
+    }
+
+    private static Msg withoutConfirmation(Msg msg) {
+        if (!hasConfirmation(msg)) {
+            return msg;
+        }
+        Map<String, Object> metadata = new HashMap<>(msg.getMetadata());
+        metadata.remove(Msg.METADATA_CONFIRM_RESULTS);
+        return msg.withMetadata(metadata);
+    }
+
+    private Mono<Msg> execute(A2aCall call, List<Msg> history, ContextView view) {
         LoggerUtil.info(log, "[{}] A2aAgent start call.", call.requestId());
         LoggerUtil.debug(log, "[{}] A2aAgent call with input messages: ", call.requestId());
         LoggerUtil.logTextMsgDetail(log, history);
@@ -430,15 +454,19 @@ public class A2aAgent extends AgentBase {
                             .setEventEmitter(
                                     null == events ? call.requestId() : events.replyId(),
                                     sink::next);
+                    Session session = call.session();
+                    Message message =
+                            MessageConvertUtil.convertFromMsg(
+                                    msgs, session.userId(), session.sessionId());
+                    String taskId = pausedTasks.get(session);
+                    if (taskId != null && msgs.stream().anyMatch(A2aAgent::hasConfirmation)) {
+                        message = Message.builder(message).taskId(taskId).build();
+                    }
                     Disposable disposable =
-                            doExecute(
-                                            call,
-                                            MessageConvertUtil.convertFromMsg(
-                                                    msgs,
-                                                    call.session().userId(),
-                                                    call.session().sessionId()))
+                            doExecute(call, message)
                                     .subscribe(
                                             msg -> {
+                                                updatePausedTask(call);
                                                 reply.set(msg);
                                                 sink.complete();
                                             },
@@ -446,6 +474,17 @@ public class A2aAgent extends AgentBase {
                     sink.onCancel(disposable);
                 },
                 FluxSink.OverflowStrategy.BUFFER);
+    }
+
+    private void updatePausedTask(A2aCall call) {
+        Task task = call.eventContext().getTask();
+        if (task != null
+                && task.status() != null
+                && task.status().state() == TaskState.TASK_STATE_INPUT_REQUIRED) {
+            pausedTasks.put(call.session(), task.id());
+        } else {
+            pausedTasks.remove(call.session());
+        }
     }
 
     private void endCall(A2aCall call) {

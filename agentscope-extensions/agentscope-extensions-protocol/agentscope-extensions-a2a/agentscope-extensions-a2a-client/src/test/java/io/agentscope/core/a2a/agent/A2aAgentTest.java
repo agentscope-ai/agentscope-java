@@ -20,6 +20,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -961,6 +962,56 @@ public class A2aAgentTest {
                 agent.getAgentState(sessionB).getContext().stream()
                         .map(Msg::getTextContent)
                         .toList());
+    }
+
+    @Test
+    @DisplayName("Should isolate paused tasks and one-time decisions even with shared memory")
+    void testConfirmationsWithSharedMemory() {
+        A2aAgent agent =
+                A2aAgent.builder()
+                        .name("test-agent")
+                        .agentCard(agentCard)
+                        .clientReplacer(this::useMockClient)
+                        .memory(new InMemoryMemory())
+                        .build();
+        doAnswer(mockFinalTask(TaskState.TASK_STATE_INPUT_REQUIRED, "Approve?", null))
+                .doAnswer(mockSuccessMessage())
+                .when(a2aClient)
+                .sendMessage(any(Message.class), anyList(), any());
+        RuntimeContext alice = RuntimeContext.builder().userId("alice").sessionId("chat").build();
+        RuntimeContext bob = RuntimeContext.builder().userId("bob").sessionId("chat").build();
+        Msg decision =
+                Msg.builder()
+                        .textContent("yes")
+                        .metadata(
+                                Map.of(
+                                        Msg.METADATA_CONFIRM_RESULTS,
+                                        List.of(Map.of("confirmed", true)),
+                                        "note",
+                                        "keep"))
+                        .build();
+
+        agent.call(List.of(Msg.builder().textContent("start").build()), alice).block();
+        agent.call(List.of(decision), bob).block();
+        agent.call(
+                        List.of(
+                                Msg.builder()
+                                        .textContent("yes")
+                                        .metadata(decision.getMetadata())
+                                        .build()),
+                        alice)
+                .block();
+        agent.call(List.of(decision), alice).block();
+
+        ArgumentCaptor<Message> sent = ArgumentCaptor.forClass(Message.class);
+        verify(a2aClient, times(4)).sendMessage(sent.capture(), anyList(), any());
+        List<Message> requests = sent.getAllValues();
+        assertNull(requests.get(1).taskId());
+        assertEquals("taskId", requests.get(2).taskId());
+        assertEquals("chat", requests.get(2).contextId());
+        assertEquals(Map.of("note", "keep"), requests.get(2).metadata().get(decision.getId()));
+        assertTrue(decision.getMetadata().containsKey(Msg.METADATA_CONFIRM_RESULTS));
+        assertNull(requests.get(3).taskId());
     }
 
     @Test
