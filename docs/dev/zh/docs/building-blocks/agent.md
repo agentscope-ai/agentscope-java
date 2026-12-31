@@ -508,6 +508,8 @@ for (var tc : externalEvent.getToolCalls()) {
 
 **3. 恢复智能体** —— 将结果作为下一次 `call` 的输入消息回传。结果校验通过后会被注入智能体上下文，agent 会先发出 `ExternalExecutionResultEvent`，其 `getReplyId()` 与之前的 `RequireExternalExecutionEvent#getReplyId()` 相同，然后从中断处继续推理。
 
+结果可以分次返回。只回传一项结果时，其余外部调用仍保持暂停，保留原始请求和回复 ID，不会再次派发。全部待处理工具结果到齐后，智能体才继续推理。使用原生日志或暂停后保存的状态快照时，以相同存储和会话上下文重建智能体后也保持这一行为。
+
 
 <Tip>
 
