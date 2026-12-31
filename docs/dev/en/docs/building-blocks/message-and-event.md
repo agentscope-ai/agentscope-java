@@ -483,3 +483,7 @@ How messages are stored and persisted
 AgentEvent is a typed live event; SessionEvent is an immutable durable fact, not a one-to-one copy. Standard execution exposes agentId/sessionId/turnId/runId through event.getExecution(). runId matches native executionRunId. Forwarded children keep their own identity. Live event IDs, native seq and public SSE cursors remain independent; receiving a live event is not a commit acknowledgment.
 
 A logical turn may span multiple executions. AgentEndEvent only ends the current invocation. See [Session operations, events and recovery](/dev/en/docs/harness/session-log).
+
+## Interrupted tool history
+
+When a new turn follows an incomplete client tool batch, the base formatter supplies interrupted results for missing IDs in the request only. Duplicate and unmatched client results after a client call are omitted. Complete parallel results keep their arrival order. Standalone result fragments and trailing pending calls remain available to incremental callers.
