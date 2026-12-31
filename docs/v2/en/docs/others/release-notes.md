@@ -14,6 +14,14 @@ This page tracks per-version changes for AgentScope Java 2.0. For the overall mi
 
 The filesystem-backed `WorkspaceMessageBus` queue will publish `{id}.payload` and `{id}.ready` instead of a single `{id}.json` ([#3281](https://github.com/agentscope-ai/agentscope-java/pull/3281)). Older drain-side instances scan only `.json` and cannot see new entries. On a shared backend, upgrade all drain-side instances before new writers publish, or pause queue traffic during the rollout.
 
+### Compatibility
+
+- `ModelUtils.applyTimeoutAndRetry` now defaults `retryOn` to `RETRYABLE_ERRORS` when the
+  execution config leaves it unset: auth/request-side errors (401/403/400/422) are no longer
+  retried (previously every error was retried), while 429 / 5xx / timeouts / network errors
+  still are. Callers that relied on the old retry-everything behaviour should set `retryOn`
+  explicitly.
+
 ---
 
 ## 2.0.4

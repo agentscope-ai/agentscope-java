@@ -64,6 +64,11 @@ class RecordedModelRequestsTest {
                     .executionConfig(
                             ExecutionConfig.builder()
                                     .maxAttempts(2)
+                                    // This suite scripts retries with a plain
+                                    // IllegalStateException, so it
+                                    // opts into retry-all explicitly now that the default is
+                                    // RETRYABLE_ERRORS.
+                                    .retryOn(error -> true)
                                     .initialBackoff(Duration.ofMillis(1))
                                     .maxBackoff(Duration.ofMillis(1))
                                     .build())
