@@ -15,6 +15,7 @@
  */
 package io.agentscope.core.tool.mcp;
 
+import io.agentscope.core.tool.ToolEmitter;
 import io.modelcontextprotocol.spec.McpSchema;
 import java.util.List;
 import java.util.Map;
@@ -41,6 +42,30 @@ public abstract class McpClientWrapper implements AutoCloseable {
 
     /** Unique identifier for this MCP client */
     protected final String name;
+
+    private McpProgressDispatcher progressDispatcher;
+
+    void setProgressDispatcher(McpProgressDispatcher progressDispatcher) {
+        this.progressDispatcher = progressDispatcher;
+    }
+
+    /** Returns whether this connection was built with MCP progress forwarding enabled. */
+    public boolean isStreamProgress() {
+        return progressDispatcher != null;
+    }
+
+    /** Requests progress only for builder-enabled clients with request metadata enabled. */
+    Mono<McpSchema.CallToolResult> callToolWithProgress(
+            String toolName,
+            Map<String, Object> arguments,
+            Map<String, Object> meta,
+            ToolEmitter emitter) {
+        if (progressDispatcher == null || meta == null) {
+            return callTool(toolName, arguments, meta);
+        }
+        return progressDispatcher.call(
+                meta, emitter, requestMeta -> callTool(toolName, arguments, requestMeta));
+    }
 
     /** Cache of tools available from this MCP server */
     protected final Map<String, McpSchema.Tool> cachedTools;

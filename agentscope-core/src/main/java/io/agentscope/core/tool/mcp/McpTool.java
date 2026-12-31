@@ -275,7 +275,9 @@ public class McpTool extends ToolBase {
      * <p>Request metadata (user {@link McpMeta} entries plus the framework tool-call id) is
      * propagated to the MCP server only when both {@link #isPropagateMeta()} and the
      * connection-level {@link McpClientWrapper#isPropagateMeta()} are {@code true} (logical AND);
-     * otherwise the {@code meta} field is omitted from the request entirely.
+     * otherwise the {@code meta} field is omitted from the request entirely (including progress
+     * tokens). Builder-enabled MCP progress is emitted through the call-scoped emitter, not
+     * appended to the final result.
      *
      * <p>Response metadata is opt-in: the server's raw {@code _meta} map is available to a
      * connection's {@link McpToolResultCustomizer}, but is not exposed on the {@link ToolResultBlock}
@@ -298,8 +300,10 @@ public class McpTool extends ToolBase {
         boolean propagate = propagateMeta && clientWrapper.isPropagateMeta();
         Map<String, Object> metaMap = propagate ? buildMetaMap(param) : null;
 
-        return clientWrapper
-                .callTool(remoteToolName, mergedArgs, metaMap)
+        return (clientWrapper.isStreamProgress() && metaMap != null
+                        ? clientWrapper.callToolWithProgress(
+                                remoteToolName, mergedArgs, metaMap, param.getEmitter())
+                        : clientWrapper.callTool(remoteToolName, mergedArgs, metaMap))
                 .map(result -> toToolResult(result, param, mergedArgs))
                 .doOnSuccess(
                         result -> logger.debug("MCP tool '{}' completed successfully", getName()))
