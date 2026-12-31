@@ -56,13 +56,11 @@ flowchart TD
     C -->|No Match| D{Tool-Specific Checks}
     D -->|EXPLORE + write op| DENY
     D -->|Dangerous path| ASK2([ASK])
+    D -->|ACCEPT_EDITS + all declared paths in scope| ALLOW([ALLOW])
+    D -->|Read-only Bash command| ALLOW
     D -->|Pass| E{Allow Rules?}
-    E -->|Match| ALLOW([ALLOW])
-    E -->|No Match| F{"ACCEPT_EDITS + safe file op?"}
-    F -->|Yes| ALLOW
-    F -->|No| G{"Read-only Bash command?"}
-    G -->|Yes| ALLOW
-    G -->|No| H{BYPASS mode?}
+    E -->|Match| ALLOW
+    E -->|No Match| H{BYPASS mode?}
     H -->|Yes| ALLOW
     H -->|No| I{DONT_ASK mode?}
     I -->|Yes| DENY
@@ -99,7 +97,7 @@ The `PermissionMode` enum (`io.agentscope.core.permission.PermissionMode`) suppo
 | Mode | Behaviour | Use case |
 |------|-----------|----------|
 | `DEFAULT` | All operations require explicit rules or user confirmation | Safest default, recommended |
-| `ACCEPT_EDITS` | Auto-allow file ops inside the working directory | Active development with the user present |
+| `ACCEPT_EDITS` | Allow read-only tools and declared file edits whose targets resolve inside configured working directories | Active development with the user present |
 | `EXPLORE` | Read-only: allow reads, deny all writes and commands | Code exploration, planning |
 | `BYPASS` | Allow everything (deny / ask rules still apply) | Fully trusted sandbox |
 | `DONT_ASK` | Demote ASK to DENY | Unattended / scheduled runs |
@@ -261,7 +259,7 @@ public class MyTool extends ToolBase {
 
 ### Dangerous-path protection
 
-The `ToolBase` dangerous-path list is maintained in `ToolDangerousPathConstants`. A custom tool can append more paths via the `dangerousFiles` / `dangerousDirectories` attributes on `@Tool`. Once matched, the path triggers ASK even in `BYPASS` mode.
+When an edit tool declares its path parameters, the default `ToolBase.checkPermissions` checks them against the sensitive file and directory names in `ToolDangerousPathConstants`. A matching path triggers `ASK` even in `BYPASS` mode. Tools that override the default check can call `isDangerousPath(path)` directly. This helper also treats invalid paths and symbolic links that it cannot resolve, such as a link cycle, as dangerous.
 
 | Category | Examples |
 |----------|----------|
@@ -270,6 +268,18 @@ The `ToolBase` dangerous-path list is maintained in `ToolDangerousPathConstants`
 | SSH | `.ssh/config`, `.ssh/authorized_keys`, `id_rsa`, `id_ed25519` |
 | Credentials | `.env`, `.env.local`, `.npmrc`, `.pypirc`, `.aws/credentials` |
 | Directories | `.git/`, `.ssh/`, `.aws/`, `.kube/` |
+
+### File edits and working directories
+
+Declare every path an edit tool operates on. For example, a copy tool can use `@Tool(filePathParams = {"src", "dst"})` or `ToolBase.builder().filePathParams(Set.of("src", "dst"))`. For tools executed locally, the permission check includes preset values, which override model input. For external tools, including those registered locally, the check uses the original arguments sent to the client for execution.
+
+Under `ACCEPT_EDITS`, the default check auto-allows the edit only when every declared path resolves inside a configured working directory and passes the dangerous-path check. A parameter can hold a path string or a nonempty list of path strings. A missing parameter or blank path string defers to the permission rules and mode. An invalid value type or malformed list requires confirmation. With no declared parameters the default check returns `PASSTHROUGH`.
+
+For a relative path, the permission check needs the same base directory the tool uses for execution. A tool registered through `@Tool` can supply it by implementing `ToolFilePathResolver`. A `ToolBase` subclass can override `resolveExecutionPath`. For example, the core `WriteFileTool` resolves relative paths against its `baseDir`, or the JVM working directory when no base is set. A tool that cannot resolve a relative path leaves the decision to the permission rules and mode.
+
+The Harness tools `write_file` and `edit_file` use a filesystem selected at runtime. Its execution path is unavailable during the permission check, so these tools still ask for confirmation under `ACCEPT_EDITS` unless an explicit rule decides the call.
+
+The path check follows symbolic links, including links to files that do not exist yet. On Windows it does not expand directory junctions or other reparse points that Java does not report as symbolic links, or canonicalize 8.3 short names. Use an explicit `ASK` rule for edit tools when the working-directory boundary depends on those path forms.
 
 ## HITL integration
 
