@@ -605,7 +605,7 @@ agent.call("Run the tests", context).block();
 Matching rules:
 
 - A CLI type matches when its name appears anywhere in the command text (`command.contains(cliType)`, case-sensitive); every matching CLI type's variables are applied.
-- Matched variables are overlaid on the inherited process environment, overriding entries with the same name; when several CLI types match, they are applied in configuration order, so later entries override earlier ones. CLI types that do not match are not injected.
+- Matched variables are overlaid on the inherited process environment, overriding entries with the same name; when several CLI types match and define the same variable, the final value is unspecified because map iteration order is not guaranteed, so avoid conflicting definitions across CLI types. CLI types that do not match are not injected.
 - The environment is read from the call's `RuntimeContext` typed layer first, falling back to its legacy `ToolExecutionContext` view.
 
 <Warning>

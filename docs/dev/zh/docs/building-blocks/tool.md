@@ -605,7 +605,7 @@ agent.call("运行测试", context).block();
 匹配规则：
 
 - 命令文本中包含某个 CLI 类型名称即命中（`command.contains(cliType)`，区分大小写），所有命中的 CLI 类型变量都会生效。
-- 命中的变量会覆盖写入继承的宿主进程环境，同名变量中后配置的覆盖先配置的；未命中的 CLI 类型不注入。
+- 命中的变量会覆盖写入继承的宿主进程环境；当多个 CLI 类型同时命中并定义了同名变量时，由于 Map 的遍历顺序不确定，最终生效的值也是不确定的（请避免在多个 CLI 类型中为同名变量配置不同值）；未命中的 CLI 类型不注入。
 - 环境优先从调用的 `RuntimeContext` typed 层读取，找不到时回退到旧的 `ToolExecutionContext` 视图。
 
 <Warning>
