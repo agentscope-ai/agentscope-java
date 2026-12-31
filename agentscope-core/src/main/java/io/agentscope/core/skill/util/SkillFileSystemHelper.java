@@ -113,7 +113,7 @@ public final class SkillFileSystemHelper {
                     .forEach(
                             p -> {
                                 String rel = originDir.relativize(p).toString().replace('\\', '/');
-                                if (!rel.isBlank() && !SKILL_FILE_NAME.equals(rel)) {
+                                if (!rel.isBlank() && !SKILL_FILE_NAME.equalsIgnoreCase(rel)) {
                                     entries.add(rel);
                                 }
                             });
@@ -191,11 +191,13 @@ public final class SkillFileSystemHelper {
             throw new IllegalArgumentException("Skill path is not a directory: " + skillDir);
         }
 
-        Path skillFile = skillDir.resolve(SKILL_FILE_NAME);
-        if (!Files.exists(skillFile)) {
-            throw new IllegalArgumentException(
-                    "SKILL.md not found in skill directory: " + skillDir);
-        }
+        Path skillFile =
+                findSkillFile(skillDir)
+                        .orElseThrow(
+                                () ->
+                                        new IllegalArgumentException(
+                                                "SKILL.md not found in skill directory: "
+                                                        + skillDir));
 
         try {
             String skillMdContent = Files.readString(skillFile, StandardCharsets.UTF_8);
@@ -419,11 +421,24 @@ public final class SkillFileSystemHelper {
      * @return true if SKILL.md exists in the directory
      */
     public static boolean hasSkillFile(Path dir) {
-        try (Stream<Path> files = Files.walk(dir, 1)) {
-            return files.anyMatch(p -> p.getFileName().toString().equals(SKILL_FILE_NAME));
+        return findSkillFile(dir).isPresent();
+    }
+
+    /** Finds the manifest, preferring exact spelling and sorting case variants deterministically. */
+    public static Optional<Path> findSkillFile(Path dir) {
+        try (Stream<Path> files = Files.list(dir)) {
+            return files.filter(Files::isRegularFile)
+                    .filter(p -> SKILL_FILE_NAME.equalsIgnoreCase(p.getFileName().toString()))
+                    .sorted(
+                            Comparator.comparing(
+                                            (Path p) ->
+                                                    !SKILL_FILE_NAME.equals(
+                                                            p.getFileName().toString()))
+                                    .thenComparing(p -> p.getFileName().toString()))
+                    .findFirst();
         } catch (IOException e) {
             logger.warn("Failed to check for SKILL.md in directory: {}", dir, e);
-            return false;
+            return Optional.empty();
         }
     }
 
@@ -559,10 +574,11 @@ public final class SkillFileSystemHelper {
     }
 
     private static Optional<String> readSkillName(Path skillDir) {
-        Path skillFile = skillDir.resolve(SKILL_FILE_NAME);
-        if (!Files.exists(skillFile)) {
+        Optional<Path> found = findSkillFile(skillDir);
+        if (found.isEmpty()) {
             return Optional.empty();
         }
+        Path skillFile = found.get();
 
         try {
             String skillMdContent = Files.readString(skillFile, StandardCharsets.UTF_8);

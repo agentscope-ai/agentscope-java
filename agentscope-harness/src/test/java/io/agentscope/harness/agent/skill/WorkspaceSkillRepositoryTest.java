@@ -88,6 +88,27 @@ class WorkspaceSkillRepositoryTest {
     class ReadPath {
 
         @Test
+        void lowercaseManifestLoads() throws IOException {
+            Path dir = workspace.resolve("skills/lower");
+            Files.createDirectories(dir);
+            Files.writeString(dir.resolve("skill.md"), skillMd("lower", "Lower skill.", "# Body"));
+            WorkspaceSkillRepository repo = new WorkspaceSkillRepository(fs, "skills");
+            assertEquals(List.of("lower"), repo.getAllSkillNames());
+        }
+
+        @Test
+        void exactManifestTakesPriorityWithoutDuplicatingSkill() throws IOException {
+            writeSkill("alpha", "Exact description.", "# Exact");
+            Path dir = workspace.resolve("skills/alpha");
+            org.junit.jupiter.api.Assumptions.assumeFalse(Files.exists(dir.resolve("skill.md")));
+            Files.writeString(
+                    dir.resolve("skill.md"), skillMd("alpha", "Other description.", "# Other"));
+            WorkspaceSkillRepository repo = new WorkspaceSkillRepository(fs, "skills");
+            assertEquals(1, repo.getAllSkills().size());
+            assertEquals("Exact description.", repo.getSkill("alpha").getDescription());
+        }
+
+        @Test
         void getAllSkillsLoadsOnlySkillMd() throws IOException {
             writeSkill("alpha", "First skill description here.", "# Alpha\nBody.\n");
             writeSkill("beta", "Second skill description here.", "# Beta\nBody.\n");

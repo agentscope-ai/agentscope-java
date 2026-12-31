@@ -60,7 +60,6 @@ import org.slf4j.LoggerFactory;
 public class FileSystemSkillRepository implements AgentSkillRepository {
 
     private static final Logger logger = LoggerFactory.getLogger(FileSystemSkillRepository.class);
-    private static final String SKILL_FILE_NAME = "SKILL.md";
 
     private final Path baseDir;
     private final String source;
@@ -184,10 +183,11 @@ public class FileSystemSkillRepository implements AgentSkillRepository {
                 if (!Files.isDirectory(dir)) {
                     continue;
                 }
-                Path skillFile = dir.resolve(SKILL_FILE_NAME);
-                if (!Files.exists(skillFile)) {
+                var found = SkillFileSystemHelper.findSkillFile(dir);
+                if (found.isEmpty()) {
                     continue;
                 }
+                Path skillFile = found.get();
                 Path key = dir.toAbsolutePath().normalize();
                 seenDirs.add(key);
                 try {
@@ -196,13 +196,16 @@ public class FileSystemSkillRepository implements AgentSkillRepository {
                     long mtime = attrs.lastModifiedTime().toMillis();
                     long size = attrs.size();
                     Snapshot cached = skillCache.get(key);
-                    if (cached != null && cached.mtime == mtime && cached.size == size) {
+                    if (cached != null
+                            && cached.file.equals(skillFile)
+                            && cached.mtime == mtime
+                            && cached.size == size) {
                         out.add(cached.skill);
                         continue;
                     }
                     AgentSkill skill =
                             SkillFileSystemHelper.loadSkillFromDirectory(dir, getSource(), !lazy);
-                    skillCache.put(key, new Snapshot(mtime, size, skill));
+                    skillCache.put(key, new Snapshot(skillFile, mtime, size, skill));
                     out.add(skill);
                 } catch (IOException e) {
                     logger.warn("Failed to stat SKILL.md for '{}': {}", dir, e.getMessage(), e);
@@ -220,7 +223,7 @@ public class FileSystemSkillRepository implements AgentSkillRepository {
     }
 
     /** Cache entry pairing the SKILL.md mtime/size with the parsed AgentSkill. */
-    private record Snapshot(long mtime, long size, AgentSkill skill) {}
+    private record Snapshot(Path file, long mtime, long size, AgentSkill skill) {}
 
     @Override
     public boolean save(List<AgentSkill> skills, boolean force) {

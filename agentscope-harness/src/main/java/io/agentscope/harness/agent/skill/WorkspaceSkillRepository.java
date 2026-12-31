@@ -39,6 +39,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.TreeMap;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.yaml.snakeyaml.DumperOptions;
@@ -70,6 +71,7 @@ public class WorkspaceSkillRepository
     private static final Logger log = LoggerFactory.getLogger(WorkspaceSkillRepository.class);
 
     private static final String SKILL_FILE = "SKILL.md";
+    private static final String SKILL_FILE_GLOB = "[sS][kK][iI][lL][lL].[mM][dD]";
     private static final String DEFAULT_SOURCE = "workspace";
     private static final String ARCHIVE_PREFIX = ".archive";
 
@@ -151,7 +153,7 @@ public class WorkspaceSkillRepository
         RuntimeContext ctx = context != null ? context : RuntimeContext.empty();
         GlobResult glob;
         try {
-            glob = filesystem.glob(ctx, SKILL_FILE, skillsRelativeDir);
+            glob = filesystem.glob(ctx, SKILL_FILE_GLOB, skillsRelativeDir);
         } catch (Exception e) {
             log.debug("Filesystem glob for skills failed: {}", e.getMessage());
             return Collections.emptyList();
@@ -160,7 +162,7 @@ public class WorkspaceSkillRepository
             return Collections.emptyList();
         }
 
-        List<AgentSkill> skills = new ArrayList<>(glob.matches().size());
+        Map<String, FileInfo> manifests = new TreeMap<>();
         for (FileInfo fi : glob.matches()) {
             String path = fi.path();
             if (path == null || path.isBlank()) {
@@ -169,6 +171,29 @@ public class WorkspaceSkillRepository
             if (hasMetadataAncestor(path, skillsRelativeDir)) {
                 continue;
             }
+            String normalized = path.replace('\\', '/');
+            int slash = normalized.lastIndexOf('/');
+            String name = normalized.substring(slash + 1);
+            if (!SKILL_FILE.equalsIgnoreCase(name)) {
+                continue;
+            }
+            String parent = slash < 0 ? "" : normalized.substring(0, slash);
+            manifests.merge(
+                    parent,
+                    fi,
+                    (left, right) -> {
+                        String a = left.path().replace('\\', '/');
+                        String b = right.path().replace('\\', '/');
+                        String aName = a.substring(a.lastIndexOf('/') + 1);
+                        String bName = b.substring(b.lastIndexOf('/') + 1);
+                        if (SKILL_FILE.equals(aName)) return left;
+                        if (SKILL_FILE.equals(bName)) return right;
+                        return aName.compareTo(bName) <= 0 ? left : right;
+                    });
+        }
+        List<AgentSkill> skills = new ArrayList<>(manifests.size());
+        for (FileInfo fi : manifests.values()) {
+            String path = fi.path();
             try {
                 ReadResult rr = filesystem.read(ctx, path, 0, 0);
                 if (!rr.isSuccess() || rr.fileData() == null || rr.fileData().content() == null) {
@@ -626,7 +651,7 @@ public class WorkspaceSkillRepository
                         continue;
                     }
                     String rel = relativeTo(fi.path(), skillDir);
-                    if (rel == null || rel.isBlank() || SKILL_FILE.equals(rel)) {
+                    if (rel == null || rel.isBlank() || SKILL_FILE.equalsIgnoreCase(rel)) {
                         continue;
                     }
                     rels.add(rel);
