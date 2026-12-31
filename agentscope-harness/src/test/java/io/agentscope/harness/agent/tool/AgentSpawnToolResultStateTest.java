@@ -39,11 +39,13 @@ import io.agentscope.core.message.GenerateReason;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.message.ToolCallState;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolResultState;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.message.URLSource;
 import io.agentscope.core.state.AgentState;
+import io.agentscope.core.tool.DelegatedPermission;
 import io.agentscope.core.tool.ToolCallParam;
 import io.agentscope.core.tool.Toolkit;
 import io.agentscope.harness.agent.bus.WorkspaceMessageBus;
@@ -165,12 +167,22 @@ class AgentSpawnToolResultStateTest {
     @ParameterizedTest
     @EnumSource(GenerateReason.class)
     void syncSpawnSendReuseAndRestorePreserveCompletionReasonAndDocuments(GenerateReason reason) {
-        Msg reply = replyWithDocument(reason);
+        boolean asking = reason == GenerateReason.PERMISSION_ASKING;
+        ToolUseBlock pending =
+                new ToolUseBlock("pending", "write", Map.of()).withState(ToolCallState.ASKING);
+        Msg reply =
+                asking
+                        ? Msg.builder()
+                                .role(MsgRole.ASSISTANT)
+                                .content(List.of(pending))
+                                .generateReason(reason)
+                                .build()
+                        : replyWithDocument(reason);
         when(agent.call(anyList())).thenReturn(Mono.just(reply));
         AgentSpawnTool tool = localTool(true);
         ToolResultBlock spawned =
                 tool.agentSpawn(context, null, "worker", "go", "worker", 1, null).block();
-        String agentKey = key(spawned);
+        String agentKey = asking ? delegatedPermission(spawned).key() : key(spawned);
         ToolResultBlock sent = tool.agentSend(context, null, agentKey, null, "next", 1).block();
         ToolResultBlock reused =
                 tool.agentSpawn(context, null, "worker", "again", "worker", 1, null).block();
@@ -179,8 +191,22 @@ class AgentSpawnToolResultStateTest {
 
         for (ToolResultBlock result : List.of(spawned, sent, reused, restored)) {
             assertNoErrorMetadata(result);
-            assertLocalReply(assertText(result, ToolResultState.SUCCESS), reply, true);
+            if (asking) {
+                assertEquals(
+                        new DelegatedPermission(agentKey, List.of(pending)),
+                        delegatedPermission(result));
+            } else {
+                assertLocalReply(assertText(result, ToolResultState.SUCCESS), reply, true);
+            }
         }
+    }
+
+    private static DelegatedPermission delegatedPermission(ToolResultBlock result) {
+        assertEquals(ToolResultState.SUSPENDED, result.getState());
+        assertTrue(result.getOutput().isEmpty());
+        return assertInstanceOf(
+                DelegatedPermission.class,
+                result.getMetadata().get(DelegatedPermission.METADATA_KEY));
     }
 
     @ParameterizedTest

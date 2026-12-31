@@ -32,13 +32,16 @@ import io.agentscope.core.formatter.DocumentReferenceRenderer;
 import io.agentscope.core.journal.JournalException;
 import io.agentscope.core.message.GenerateReason;
 import io.agentscope.core.message.Msg;
+import io.agentscope.core.message.ToolCallState;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolResultState;
+import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.permission.PermissionContextState;
 import io.agentscope.core.permission.PermissionMode;
 import io.agentscope.core.permission.PermissionRule;
 import io.agentscope.core.state.AgentState;
 import io.agentscope.core.state.ToolContextState.SpawnEntry;
+import io.agentscope.core.tool.DelegatedPermission;
 import io.agentscope.core.tool.Tool;
 import io.agentscope.core.tool.ToolParam;
 import io.agentscope.core.tool.ToolSuspendException;
@@ -319,6 +322,11 @@ public class AgentSpawnTool implements AutoCloseable {
             this.onTerminal = onTerminal;
         }
 
+        // End this invocation without releasing a one-shot child awaiting confirmation.
+        private void pause() {
+            if (closed.compareAndSet(false, true)) owner.releaseLease();
+        }
+
         @Override
         public void close() {
             if (closed.compareAndSet(false, true)) {
@@ -518,6 +526,27 @@ public class AgentSpawnTool implements AutoCloseable {
         ScopedRegistry registry = registryFor(runtimeContext);
         try {
 
+            var resume = DelegatedPermission.Resume.from(runtimeContext);
+            if (resume != null) {
+                if (resume.results().isEmpty()) return Mono.just(resume.request().suspend());
+                String key = resume.request().key();
+                ManagedAgent original = registry.agentsByKey.get(key);
+                if (original == null)
+                    original = tryRestoreFromState(parentState, key, runtimeContext);
+                if (original == null
+                        || !isAccessible(original, runtimeContext, parentState)
+                        || !original.spawned.agentId().equals(agentId))
+                    return Mono.just(ToolResultBlock.error("Unknown agent_key."));
+                return execManagedTask(
+                        original,
+                        runtimeContext,
+                        parentState,
+                        formatSpawnInfo(key, agentId, original.spawned.sessionId(), null),
+                        task,
+                        timeoutSeconds,
+                        wakeOnCompletion,
+                        declOpt);
+            }
             String key;
             String sessionId;
             if (persist) {
@@ -905,6 +934,12 @@ public class AgentSpawnTool implements AutoCloseable {
             }
         }
 
+        var resume = DelegatedPermission.Resume.from(runtimeContext);
+        if (resume != null) {
+            if (!key.equals(resume.request().key()))
+                return Mono.just(ToolResultBlock.error("Unknown agent_key."));
+            if (resume.results().isEmpty()) return Mono.just(resume.request().suspend());
+        }
         ManagedAgent resolved = registry != null ? registry.agentsByKey.get(key) : null;
         if (resolved == null) {
             var entry =
@@ -1536,7 +1571,6 @@ public class AgentSpawnTool implements AutoCloseable {
                     RuntimeContext interruptContext =
                             childInterruptContext(runtimeContext, spawned.sessionId());
                     CompletableFuture<Msg> bridge = new CompletableFuture<>();
-                    bridge.whenComplete((ignored, error) -> lease.close());
                     RuntimeContext invocationContext =
                             RuntimeContext.builder(runtimeContext)
                                     .put(
@@ -1601,6 +1635,10 @@ public class AgentSpawnTool implements AutoCloseable {
                                 race.whenComplete(
                                         (msg, err) -> {
                                             if (err != null) {
+                                                // A promoted task still owns its lease until it
+                                                // finishes.
+                                                bridge.whenComplete(
+                                                        (ignored, error) -> lease.close());
                                                 handleExecError(
                                                         err,
                                                         bridge,
@@ -1612,7 +1650,13 @@ public class AgentSpawnTool implements AutoCloseable {
                                                         forceSync,
                                                         wakeOnCompletion,
                                                         innerSub);
+                                            } else if (msg != null
+                                                    && msg.getGenerateReason()
+                                                            == GenerateReason.PERMISSION_ASKING) {
+                                                lease.pause();
+                                                sink.success(pendingPermission(spawned, msg));
                                             } else {
+                                                lease.close();
                                                 sink.success(
                                                         ToolResultBlock.success(
                                                                 header
@@ -1778,7 +1822,7 @@ public class AgentSpawnTool implements AutoCloseable {
         SpawnEntry entry = parentState.getToolContext().getSpawnRegistry().get(key);
         if (entry == null
                 || !Objects.equals(key, entry.key())
-                || !entry.reusable()
+                || (!entry.reusable() && DelegatedPermission.Resume.from(runtimeContext) == null)
                 || knownInAnotherScope(key, runtimeContext)) {
             return null;
         }
@@ -1830,6 +1874,14 @@ public class AgentSpawnTool implements AutoCloseable {
         } finally {
             releaseRegistry(runtimeContext, registry);
         }
+    }
+
+    private static ToolResultBlock pendingPermission(SpawnedAgent spawned, Msg msg) {
+        List<ToolUseBlock> calls =
+                msg.getContentBlocks(ToolUseBlock.class).stream()
+                        .filter(call -> call.getState() == ToolCallState.ASKING)
+                        .toList();
+        return new DelegatedPermission(spawned.key(), calls).suspend();
     }
 
     private static String formatLocalSyncReply(Msg msg) {

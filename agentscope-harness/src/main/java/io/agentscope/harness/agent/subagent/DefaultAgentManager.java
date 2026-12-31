@@ -31,6 +31,7 @@ import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.model.Model;
+import io.agentscope.core.tool.DelegatedPermission;
 import io.agentscope.harness.agent.HarnessAgent;
 import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
 import io.agentscope.harness.agent.middleware.SubagentEntry;
@@ -190,13 +191,12 @@ public final class DefaultAgentManager {
     public Mono<Msg> invokeAgent(
             Agent agent, String sessionId, String userId, String prompt, RuntimeContext parentRc) {
         RuntimeContext ctx = childContext(sessionId, userId, parentRc);
+        Msg input = userMessage(prompt, parentRc);
         Supplier<Mono<Msg>> local =
                 () -> {
-                    if (agent instanceof ReActAgent react)
-                        return react.call(List.of(userMessage(prompt)), ctx);
-                    if (agent instanceof HarnessAgent harness)
-                        return harness.call(userMessage(prompt), ctx);
-                    return agent.call(List.of(userMessage(prompt)));
+                    if (agent instanceof ReActAgent react) return react.call(List.of(input), ctx);
+                    if (agent instanceof HarnessAgent harness) return harness.call(input, ctx);
+                    return agent.call(List.of(input));
                 };
         SubagentExecution execution =
                 parentRc == null ? null : parentRc.get(SubagentExecution.class);
@@ -243,12 +243,13 @@ public final class DefaultAgentManager {
         Flux<Event> childFlux;
         StreamOptions effective = options != null ? options : StreamOptions.defaults();
         RuntimeContext ctx = childContext(sessionId, userId, parentRc);
+        Msg input = userMessage(prompt, parentRc);
         if (agent instanceof ReActAgent react) {
-            childFlux = react.stream(List.of(userMessage(prompt)), effective, ctx);
+            childFlux = react.stream(List.of(input), effective, ctx);
         } else if (agent instanceof HarnessAgent harness) {
-            childFlux = harness.stream(List.of(userMessage(prompt)), effective, ctx);
+            childFlux = harness.stream(List.of(input), effective, ctx);
         } else {
-            childFlux = agent.stream(List.of(userMessage(prompt)), effective);
+            childFlux = agent.stream(List.of(input), effective);
         }
         return childFlux.map(event -> event.withSource(source));
     }
@@ -278,6 +279,7 @@ public final class DefaultAgentManager {
         child.put(ExecutionIdentity.CONTEXT_KEY, null);
         child.put(AgentExecutionPosition.class, null);
         child.put(ToolUseBlock.class, null);
+        child.put(DelegatedPermission.Batch.class, null);
         child.put(SubagentExecution.Invocation.class, null);
         child.setAgentState(null);
         // A child agent must install its own filesystem and sandbox defaults. Keep only
@@ -308,7 +310,15 @@ public final class DefaultAgentManager {
         return workspaceManager;
     }
 
-    private static Msg userMessage(String prompt) {
+    private static Msg userMessage(String prompt, RuntimeContext parentRc) {
+        var resume = DelegatedPermission.Resume.from(parentRc);
+        if (resume != null) {
+            return Msg.builder()
+                    .role(MsgRole.USER)
+                    .textContent("")
+                    .metadata(Map.of(Msg.METADATA_CONFIRM_RESULTS, resume.results()))
+                    .build();
+        }
         return Msg.builder().role(MsgRole.USER).textContent(prompt).build();
     }
 }
