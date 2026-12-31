@@ -75,7 +75,9 @@ call(msgs, RuntimeContext(userId, sessionId))
   return result
 ```
 
-This wiring lives in `ReActAgent` itself; `HarnessAgent` inherits it for free. The agent instance holds no fixed session — each call reads / writes the slot named by its `RuntimeContext` (falling back to the builder-time `defaultSessionId`).
+For both `ReActAgent` and `HarnessAgent`, `call`, `streamEvents` and `clearContext` use the same session for a given user. An explicit nonblank `RuntimeContext.sessionId` wins. Otherwise the agent uses the builder’s `defaultSessionId`, which defaults to the agent name.
+
+**Upgrading from 2.0.5** — If you configured a different default, earlier Harness calls may have written history under the agent name. Pass that name explicitly as the session ID with the same user ID to continue the old conversation. To switch IDs, pause writes, back up both sessions and copy the old state only into an empty destination. Verify the history before switching callers. Keep the original ID for rollback.
 
 > Mid-`call()` state changes happen against the in-memory `AgentState`. **The state store is written once per call (and on shutdown), not on every message** — so the throughput pressure on your store stays low.
 

@@ -74,7 +74,9 @@ call(msgs, RuntimeContext(userId, sessionId))
   返回结果
 ```
 
-这套机制是 **`ReActAgent` 自带**的,`HarnessAgent` 直接继承,无需额外配置。Agent 实例不绑定固定 session——每次调用读写的是其 `RuntimeContext` 指定的槽位(缺省回退到 builder 上的 `defaultSessionId`)。
+对于同一个用户，`ReActAgent` 和 `HarnessAgent` 的 `call`、`streamEvents` 和 `clearContext` 都按相同规则选择会话。优先使用 `RuntimeContext` 中显式传入的非空白 `sessionId`，缺省时使用 builder 的 `defaultSessionId`，未配置时使用 agent 名称。
+
+**从 2.0.5 升级**时，如果曾将默认会话设为与 agent 名称不同的值，旧版 Harness 可能把历史写到了以名称为 ID 的会话。沿用原用户 ID，显式传入该名称作为 `sessionId` 即可继续访问。需要切换 ID 时，先暂停写入并备份两边的会话，仅在目标为空时复制旧状态，核对历史后再切换调用方。保留原 ID 以便回退。
 
 > 单次 `call()` 期间的中间状态变更靠的是内存里的 `AgentState` 对象。**状态存储不在每条消息后落盘,而是在 call 结束 / shutdown 时整体写入**——所以对后端的吞吐压力很低。
 
