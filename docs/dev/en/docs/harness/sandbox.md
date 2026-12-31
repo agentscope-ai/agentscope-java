@@ -165,7 +165,7 @@ HarnessAgent.builder()
 
 The framework stores sandbox metadata (container ID, snapshot pointers, workspace-ready flag) in the same `AgentStateStore` that holds agent runtime state. Providing a distributed store automatically enables cross-replica sandbox resume — no extra configuration needed.
 
-If you're using a local `AgentStateStore` (the default `JsonFileAgentStateStore`) with sandbox mode, the framework logs a warning at build time reminding you that sandbox state won't survive JVM restarts and can't be shared across instances.
+With `SandboxFilesystemSpec`, a local `AgentStateStore` (including the default `JsonFileAgentStateStore`) is allowed, but the framework logs a build-time warning: sandbox state will not survive JVM restarts or be shared across instances. This warning-only behavior does not apply to the legacy `RemoteFilesystemSpec` in snapshot mode (`journalEnabled(false)`); that combination fails at build time with `IllegalStateException` when the effective state store is local. Use a distributed `AgentStateStore` for that mode.
 
 ## Concurrency control (multi-replica)
 
