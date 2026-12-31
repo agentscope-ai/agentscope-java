@@ -99,10 +99,20 @@ Agent 返回的消息包含额外的元信息，帮助理解执行状态：
 | `getGenerateReason()` | 消息生成原因，用于判断后续操作 |
 | `getChatUsage()` | 输入和输出 Token 数、耗时，以及可选的推理和提示缓存读写 Token 数 |
 
-有用量信息时，可通过 `getReasoningTokens()`、`getCachedInputTokens()` 和
-`getCacheWriteInputTokens()` 分别读取推理、缓存读取和缓存写入的 Token 数。
-模型未上报的明细返回 `null`，明确上报零值时返回 `0`。这些明细已计入输入或输出 Token 总数。
+1.x 开发版（`1.1.0-SNAPSHOT`）为 `ChatUsage` 新增了三个方法，1.0.12 尚不支持。
+使用 `OpenAIChatModel` 调用兼容 OpenAI Chat Completions 协议的服务时，这些方法读取下表中的响应字段。
+
+| 方法 | `usage` 中的字段 |
+|------|------------------|
+| `getReasoningTokens()` | `completion_tokens_details.reasoning_tokens` |
+| `getCachedInputTokens()` | `prompt_tokens_details.cached_tokens` |
+| `getCacheWriteInputTokens()` | `prompt_tokens_details.cache_write_tokens` |
+
+1.x 的原生 `DashScopeChatModel` 暂不填充这些明细。未上报的明细返回 `null`，明确上报零值时返回 `0`。
+推理 Token 已计入输出总数，缓存读取和写入 Token 已计入输入总数。
 1.x 的 JSON 格式不保存这些明细，请直接从本次调用的 `ChatUsage` 对象读取。
+
+同一条流中的各项计数分别保留最近一次上报的值。结构化输出会累加本次调用各轮推理上报的用量，包括重试。
 
 **GenerateReason 枚举值**：
 

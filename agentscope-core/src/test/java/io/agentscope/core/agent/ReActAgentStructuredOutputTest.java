@@ -18,6 +18,8 @@ package io.agentscope.core.agent;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import io.agentscope.core.ReActAgent;
 import io.agentscope.core.agent.test.MockModel;
@@ -36,11 +38,14 @@ import io.agentscope.core.util.JsonUtils;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.RepeatedTest;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import reactor.core.scheduler.Schedulers;
 
 class ReActAgentStructuredOutputTest {
@@ -439,6 +444,112 @@ class ReActAgentStructuredOutputTest {
         assertEquals(7L, usage.getReasoningTokens());
         assertEquals(32L, usage.getCachedInputTokens());
         assertEquals(0L, usage.getCacheWriteInputTokens());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void countsTextOnlyAttemptBeforeStructuredOutputRetry(boolean stream) {
+        ChatResponse text =
+                ChatResponse.builder()
+                        .id("text")
+                        .content(List.of(TextBlock.builder().text("Sunny").build()))
+                        .usage(new ChatUsage(10, 5, 0.5, 2L, 4L, 1L))
+                        .build();
+        AtomicInteger round = new AtomicInteger();
+        MockModel model =
+                new MockModel(msgs -> List.of(round.getAndIncrement() == 0 ? text : weatherCall()));
+        Memory memory = new InMemoryMemory();
+        ReActAgent agent = ReActAgent.builder().name("weather").model(model).memory(memory).build();
+        Msg input = Msg.builder().role(MsgRole.USER).textContent("Weather?").build();
+        Duration timeout = Duration.ofMillis(TestConstants.LONG_TEST_TIMEOUT_MS);
+
+        Msg result =
+                stream
+                        ? agent.stream(
+                                        List.of(input),
+                                        StreamOptions.builder()
+                                                .eventTypes(EventType.AGENT_RESULT)
+                                                .build(),
+                                        WeatherResponse.class)
+                                .blockLast(timeout)
+                                .getMessage()
+                        : agent.call(input, WeatherResponse.class).block(timeout);
+
+        assertEquals(2, model.getCallCount());
+        assertEquals("Sunny", result.getStructuredData(WeatherResponse.class).condition);
+        List<Msg> history = memory.getMessages();
+        for (Msg msg : List.of(result, history.get(history.size() - 1))) {
+            ChatUsage usage = msg.getChatUsage();
+            assertEquals(30, usage.getInputTokens());
+            assertEquals(13, usage.getOutputTokens());
+            assertEquals(1.5, usage.getTime());
+            assertEquals(5L, usage.getReasoningTokens());
+            assertEquals(4L, usage.getCachedInputTokens());
+            assertEquals(1L, usage.getCacheWriteInputTokens());
+        }
+    }
+
+    @Test
+    void excludesUsageFromFailedStructuredCallOnSameAgent() {
+        AtomicInteger round = new AtomicInteger();
+        MockModel model =
+                new MockModel(
+                        msgs ->
+                                switch (round.getAndIncrement()) {
+                                    case 0 ->
+                                            List.of(
+                                                    structuredCall(
+                                                            "invalid",
+                                                            Map.of(),
+                                                            new ChatUsage(10, 5, 0.5, 2L, 4L, 1L)));
+                                    case 1 -> throw new IllegalStateException("model unavailable");
+                                    default -> List.of(weatherCall());
+                                });
+        ReActAgent agent =
+                ReActAgent.builder()
+                        .name("weather")
+                        .model(model)
+                        .memory(new InMemoryMemory())
+                        .build();
+        Msg first = Msg.builder().role(MsgRole.USER).textContent("Yesterday?").build();
+        Msg second = Msg.builder().role(MsgRole.USER).textContent("Today?").build();
+        Duration timeout = Duration.ofMillis(TestConstants.LONG_TEST_TIMEOUT_MS);
+
+        assertThrows(
+                IllegalStateException.class,
+                () -> agent.call(first, WeatherResponse.class).block(timeout));
+        assertEquals(2, model.getCallCount());
+        Msg result = agent.call(second, WeatherResponse.class).block(timeout);
+
+        assertEquals(3, model.getCallCount());
+        ChatUsage usage = result.getChatUsage();
+        assertEquals(20, usage.getInputTokens());
+        assertEquals(8, usage.getOutputTokens());
+        assertEquals(1.0, usage.getTime());
+        assertEquals(3L, usage.getReasoningTokens());
+        assertEquals(0L, usage.getCachedInputTokens());
+        assertNull(usage.getCacheWriteInputTokens());
+    }
+
+    private static ChatResponse weatherCall() {
+        return structuredCall(
+                "valid",
+                Map.of(
+                        "response",
+                        Map.of("location", "London", "temperature", "20°C", "condition", "Sunny")),
+                new ChatUsage(20, 8, 1, 3L, 0L, null));
+    }
+
+    private static ChatResponse structuredCall(
+            String id, Map<String, Object> input, ChatUsage usage) {
+        ToolUseBlock call =
+                ToolUseBlock.builder()
+                        .id(id)
+                        .name(StructuredOutputHook.TOOL_NAME)
+                        .input(input)
+                        .content(JsonUtils.getJsonCodec().toJson(input))
+                        .build();
+        return ChatResponse.builder().id(id).content(List.of(call)).usage(usage).build();
     }
 
     @Test

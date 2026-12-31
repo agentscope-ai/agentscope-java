@@ -97,7 +97,10 @@ Msg response = agent.call(Msg.builder()
 System.out.println(response.getTextContent());
 ```
 
-Use `response.getChatUsage()` to inspect [token usage](./docs/en/quickstart/key-concepts.md), including reasoning and prompt cache counts when available.
+Use `response.getChatUsage()` to inspect [token usage](./docs/en/quickstart/key-concepts.md).
+The DashScope example above uses 1.0.12 and reports input and output totals.
+On the 1.x development branch (`1.1.0-SNAPSHOT`), `OpenAIChatModel` also exposes reasoning
+and prompt cache counts when the provider reports them.
 
 For more examples, see the [documentation](https://java.agentscope.io/).
 

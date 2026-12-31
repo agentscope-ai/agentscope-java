@@ -27,8 +27,9 @@ import com.fasterxml.jackson.annotation.JsonIgnore;
  */
 public class ChatUsage {
 
-    private final int inputTokens;
-    private final int outputTokens;
+    // Keep omissions distinct from explicit zeroes while merging streaming snapshots.
+    private final Integer inputTokens;
+    private final Integer outputTokens;
     private final double time;
     private final Long reasoningTokens;
     private final Long cachedInputTokens;
@@ -63,6 +64,22 @@ public class ChatUsage {
             Long reasoningTokens,
             Long cachedInputTokens,
             Long cacheWriteInputTokens) {
+        this(
+                Integer.valueOf(inputTokens),
+                Integer.valueOf(outputTokens),
+                time,
+                reasoningTokens,
+                cachedInputTokens,
+                cacheWriteInputTokens);
+    }
+
+    private ChatUsage(
+            Integer inputTokens,
+            Integer outputTokens,
+            double time,
+            Long reasoningTokens,
+            Long cachedInputTokens,
+            Long cacheWriteInputTokens) {
         this.inputTokens = inputTokens;
         this.outputTokens = outputTokens;
         this.time = time;
@@ -73,6 +90,26 @@ public class ChatUsage {
 
     private static Long nonNegative(Long count) {
         return count != null && count >= 0 ? count : null;
+    }
+
+    /**
+     * Merge a later cumulative usage snapshot from the same model stream.
+     * Omitted counts retain their previous values, including when only details are reported.
+     * Explicit zeroes replace earlier counts.
+     *
+     * @param update the later snapshot
+     * @return the combined snapshot with the latest elapsed time
+     */
+    public ChatUsage mergeStreamingUpdate(ChatUsage update) {
+        return new ChatUsage(
+                update.inputTokens != null ? update.inputTokens : inputTokens,
+                update.outputTokens != null ? update.outputTokens : outputTokens,
+                update.time,
+                update.reasoningTokens != null ? update.reasoningTokens : reasoningTokens,
+                update.cachedInputTokens != null ? update.cachedInputTokens : cachedInputTokens,
+                update.cacheWriteInputTokens != null
+                        ? update.cacheWriteInputTokens
+                        : cacheWriteInputTokens);
     }
 
     /** @return output tokens used for reasoning, or null if unreported */
@@ -99,7 +136,7 @@ public class ChatUsage {
      * @return the number of tokens used for the input/prompt
      */
     public int getInputTokens() {
-        return inputTokens;
+        return inputTokens != null ? inputTokens : 0;
     }
 
     /**
@@ -108,7 +145,7 @@ public class ChatUsage {
      * @return the number of tokens used for the output/generated response
      */
     public int getOutputTokens() {
-        return outputTokens;
+        return outputTokens != null ? outputTokens : 0;
     }
 
     /**
@@ -117,7 +154,7 @@ public class ChatUsage {
      * @return the sum of input and output tokens
      */
     public int getTotalTokens() {
-        return inputTokens + outputTokens;
+        return getInputTokens() + getOutputTokens();
     }
 
     /**
@@ -142,8 +179,8 @@ public class ChatUsage {
      * Builder for creating ChatUsage instances.
      */
     public static class Builder {
-        private int inputTokens;
-        private int outputTokens;
+        private Integer inputTokens;
+        private Integer outputTokens;
         private double time;
         private Long reasoningTokens;
         private Long cachedInputTokens;

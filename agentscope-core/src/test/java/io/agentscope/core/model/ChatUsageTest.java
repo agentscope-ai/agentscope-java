@@ -62,6 +62,24 @@ class ChatUsageTest {
     }
 
     @Test
+    void streamingUpdateDistinguishesOmittedTotalsFromLegacyConstructorZeros() throws Exception {
+        ChatUsage details = ChatUsage.builder().cachedInputTokens(3L).time(1.0).build();
+        ObjectMapper mapper = new ObjectMapper();
+        assertEquals(mapper.valueToTree(new ChatUsage(0, 0, 1.0)), mapper.valueToTree(details));
+
+        ChatUsage first = new ChatUsage(12, 7, 0.5);
+        ChatUsage merged = first.mergeStreamingUpdate(details);
+        assertEquals(19, merged.getTotalTokens());
+        assertEquals(3L, merged.getCachedInputTokens());
+        assertEquals(1.0, merged.getTime());
+        assertNull(first.getCachedInputTokens());
+
+        ChatUsage reset = merged.mergeStreamingUpdate(new ChatUsage(0, 0, 1.5, null, 0L, null));
+        assertEquals(0, reset.getTotalTokens());
+        assertEquals(0L, reset.getCachedInputTokens());
+    }
+
+    @Test
     void negativeDetailsAreUnknownButZeroIsReported() {
         ChatUsage usage = new ChatUsage(20, 10, 1.5, -1L, 0L, -2L);
 
