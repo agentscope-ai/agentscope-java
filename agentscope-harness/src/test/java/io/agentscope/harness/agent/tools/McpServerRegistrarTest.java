@@ -36,12 +36,16 @@ import static org.mockito.Mockito.when;
 import io.agentscope.core.tool.Toolkit;
 import io.agentscope.core.tool.mcp.McpClientBuilder;
 import io.agentscope.core.tool.mcp.McpClientWrapper;
+import io.modelcontextprotocol.spec.McpSchema;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
 import reactor.core.publisher.Mono;
 
@@ -123,6 +127,7 @@ class McpServerRegistrarTest {
         McpServerConfig config = new McpServerConfig();
         config.setTransport("stdio");
         config.setCommand("test-command");
+        config.setEnableTools(List.of("search"));
         RegistrationFixture fixture = registrationFixture();
         List<McpServerRegistrationResult> results = new ArrayList<>();
 
@@ -140,6 +145,70 @@ class McpServerRegistrarTest {
         verify(fixture.builder(), never()).propagateMeta(anyBoolean());
         verify(fixture.registration(), never()).propagateMeta(anyBoolean());
         verify(fixture.registration(), never()).propagateMeta(anyString(), anyBoolean());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void registerClient_appliesPolicyToTheCatalogUsedByToolkit(boolean defaultEnabled) {
+        McpServerConfig server = new McpServerConfig();
+        server.setPrefixToolNames(true);
+        server.setDefaultToolsEnabled(defaultEnabled);
+        server.setDisableTools(List.of("delete"));
+        if (!defaultEnabled) {
+            server.setEnableTools(List.of("search", "lookup", "delete"));
+        }
+
+        var client = mock(McpClientWrapper.class);
+        when(client.getName()).thenReturn("crm");
+        when(client.initialize()).thenReturn(Mono.empty());
+        var initial = McpSchema.Tool.builder("search", Map.of("type", "object")).build();
+        var updated =
+                McpSchema.Tool.builder(
+                                "search",
+                                Map.of(
+                                        "type", "object",
+                                        "properties", Map.of("scope", Map.of("type", "string")),
+                                        "required", List.of("scope")))
+                        .build();
+        var latest =
+                List.of(
+                        updated,
+                        McpSchema.Tool.builder("lookup", Map.of()).build(),
+                        McpSchema.Tool.builder("delete", Map.of()).build(),
+                        McpSchema.Tool.builder("export", Map.of()).build());
+        when(client.listTools())
+                .thenReturn(Mono.just(List.of(initial)))
+                .thenReturn(Mono.just(latest));
+
+        Toolkit toolkit = new Toolkit();
+        McpServerRegistrar.registerClient(toolkit, "crm", server, client);
+
+        var search =
+                toolkit.getToolSchemas().stream()
+                        .filter(schema -> schema.getName().equals("crm__search"))
+                        .findFirst()
+                        .orElseThrow();
+        assertEquals(List.of("scope"), search.getParameters().get("required"));
+        assertEquals(defaultEnabled, toolkit.getToolNames().contains("crm__export"));
+
+        ToolsConfig workspace = new ToolsConfig();
+        workspace.setDeny(List.of("crm__export"));
+        ToolFilter.apply(toolkit, workspace);
+        assertEquals(Set.of("crm__search", "crm__lookup"), toolkit.getToolNames());
+        verify(client, never()).close();
+    }
+
+    @Test
+    void registerClient_doesNotPassAnEmptyAllowlistAsEnableAll() {
+        McpServerConfig server = new McpServerConfig();
+        server.setEnableTools(List.of("search"));
+        server.setDisableTools(List.of("search"));
+        var fixture = registrationFixture();
+
+        McpServerRegistrar.registerClient(fixture.toolkit(), "crm", server, fixture.wrapper());
+
+        verify(fixture.wrapper()).close();
+        verify(fixture.toolkit(), never()).registration();
     }
 
     @Test

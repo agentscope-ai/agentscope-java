@@ -431,7 +431,7 @@ tools: [read_file, grep_files]   # 可选；继承工具的白名单
 
 行为细节：
 
-- **MCP server 在构建期一次性注册到 toolkit**，agent 看到的就是这些 server 暴露的工具。
+- **MCP server 在构建期一次性注册到 toolkit**。首次发现符合条件的工具后，toolkit 会再次查询工具列表，并对这次返回的列表应用该服务器的筛选规则。`enableTools` 非空时按远端工具名选择，否则使用 `defaultToolsEnabled` 的设置。`disableTools` 始终优先。注册完成后，服务端的变化不会自动更新到 toolkit。
 - **`allow` / `deny` 在所有工具注册完之后才应用**——所以也会过滤掉 Harness 的内置工具（`read_file` / `memory_search` / `agent_spawn` 等）。**用 `allow` 列白名单时务必把要保留的内置工具一并列出**，否则会一起被砍掉。
 - `${ENV_VAR}` 语法做环境变量替换；未设置时给 warning 并替换成空字符串。
 - 不想用文件？直接 `builder.toolsConfig(ToolsConfig.builder()...)` 编程注入；要完全关掉读取用 `disableToolsConfig()`。
