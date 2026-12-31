@@ -37,8 +37,11 @@ import io.agentscope.core.tool.Toolkit;
 import io.agentscope.core.tool.builtin.TodoTools.TodoItem;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
 
 class TodoToolsTest {
     @Test
@@ -190,6 +193,32 @@ class TodoToolsTest {
         assertEquals("high", tasks.get(0).getMetadata().get("priority"));
         assertEquals("Todo list updated (revision 1; 3 open).", out);
         assertTrue(TodoTools.render(tasks).contains("Investigate bug"));
+    }
+
+    @Test
+    @ResourceLock(Resources.LOCALE)
+    void normalizesNewAndUpdatedPrioritiesUnderTurkishLocale() {
+        Locale original = Locale.getDefault();
+        Locale display = Locale.getDefault(Locale.Category.DISPLAY);
+        Locale format = Locale.getDefault(Locale.Category.FORMAT);
+        try {
+            Locale.setDefault(Locale.forLanguageTag("tr-TR"));
+            var state = AgentState.builder().build();
+            tool.write(List.of(new TodoItem("A", "pending", "low")), state);
+            tool.write(
+                    List.of(
+                            new TodoItem("A", "pending", "HIGH"),
+                            new TodoItem("B", "pending", "MEDIUM")),
+                    state);
+
+            List<Task> tasks = state.getTasksContext().getTasks();
+            assertEquals("high", tasks.get(0).getMetadata().get("priority"));
+            assertEquals("medium", tasks.get(1).getMetadata().get("priority"));
+        } finally {
+            Locale.setDefault(original);
+            Locale.setDefault(Locale.Category.DISPLAY, display);
+            Locale.setDefault(Locale.Category.FORMAT, format);
+        }
     }
 
     @Test

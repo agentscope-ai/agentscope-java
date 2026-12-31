@@ -71,6 +71,7 @@ Toolkit toolkit = new Toolkit();
 toolkit.registerTool(new io.agentscope.core.tool.builtin.TodoTools());
 ```
 
+`todo_write` 支持 `high`、`medium` 和 `low` 三种优先级，不区分大小写，也不受 JVM 默认语言环境影响。例如，将任务优先级从 `low` 更新为 `HIGH` 后，保存的值为 `high`。
 
 <Note>
 
