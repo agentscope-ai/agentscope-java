@@ -436,7 +436,9 @@ public class CompositeFilesystem implements AbstractFilesystem {
     }
 
     private LsResult scopedLs(RuntimeContext context, String path) {
-        RouteResult route = routeForPath(isRootScope(path) ? "/" : path);
+        // Forward null verbatim so default backends resolve the caller's working directory /
+        // namespace rather than host root "/" on UNRESTRICTED LocalFilesystem (#3378).
+        RouteResult route = routeForPath("/".equals(path) || ".".equals(path) ? "/" : path);
         LsResult result = route.backend().ls(context, route.backendPath());
         if (!result.isSuccess() && !result.isNotFound()) {
             return result;
