@@ -53,6 +53,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.Mockito;
 
 /** Tests for JsonFileAgentStateStore. */
 @DisplayName("JsonFileAgentStateStore Tests")
@@ -448,6 +449,37 @@ class JsonFileAgentStateStoreTest {
                 Named.of("delete session", s -> s.delete(null, "session1")),
                 Named.of("exists", s -> s.exists(null, "session1")),
                 Named.of("clearAllSessions", s -> s.clearAllSessions().block()));
+    }
+
+    @Test
+    void failedHashUpdateDoesNotHideNextRewrite(@TempDir Path tempDir) throws IOException {
+        JsonFileAgentStateStore store = new JsonFileAgentStateStore(tempDir);
+        List<TestState> original = List.of(new TestState("a", 1));
+        List<TestState> replacement = List.of(new TestState("b", 2));
+        store.save(null, "session1", "memory_messages", original);
+        Path hashFile = findListFile(tempDir).resolveSibling("memory_messages.hash").toRealPath();
+
+        try (var ignored =
+                Mockito.mockStatic(
+                        Files.class,
+                        invocation -> {
+                            if (invocation.getMethod().getName().equals("move")
+                                    && hashFile.equals(invocation.getArgument(1))) {
+                                throw new IOException("Failed to publish hash");
+                            }
+                            return invocation.callRealMethod();
+                        })) {
+            RuntimeException failure =
+                    assertThrows(
+                            RuntimeException.class,
+                            () -> store.save(null, "session1", "memory_messages", replacement));
+            assertEquals("Failed to publish hash", failure.getCause().getMessage());
+        }
+
+        assertEquals(
+                replacement, store.getList(null, "session1", "memory_messages", TestState.class));
+        store.save(null, "session1", "memory_messages", original);
+        assertEquals(original, store.getList(null, "session1", "memory_messages", TestState.class));
     }
 
     @Test

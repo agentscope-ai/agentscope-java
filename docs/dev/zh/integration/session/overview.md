@@ -36,6 +36,8 @@ BaseStore 能保存文件，也不等于具备日志要求的 CAS 和 writer fen
 | `JdbcAgentStateStore` | `agentscope-extensions-jdbc` | [已有数据库的场景](/dev/zh/integration/distributed/jdbc) |
 | `OssAgentStateStore` | `agentscope-extensions-oss` | [阿里云生态](/dev/zh/integration/distributed/oss) |
 
+如果 `JsonFileAgentStateStore` 保存列表失败，请用期望的完整列表重试。此时数据文件可能已经替换。若缺少对应的 `.hash` 文件，下次保存时会重写已有记录。
+
 ## 单独配置
 
 ```java
