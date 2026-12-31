@@ -18,6 +18,10 @@ package io.agentscope.core.tool.builtin;
 import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.annotation.JsonPropertyDescription;
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.ObjectWriter;
+import com.fasterxml.jackson.databind.SerializationFeature;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolResultState;
@@ -54,6 +58,9 @@ import java.util.Map;
  * different layer that this tool neither reads nor writes.
  */
 public class TodoTools {
+
+    private static final ObjectWriter METADATA_WRITER =
+            new ObjectMapper().writer(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS);
 
     private static final String DESCRIPTION =
             """
@@ -128,6 +135,11 @@ public class TodoTools {
         }
         List<NormalizedTodo> items = normalized.items();
 
+        String argsDigest = digest(items);
+        if (argsDigest == null) {
+            return ToolResultBlock.error("todo metadata must be JSON serializable.");
+        }
+
         TaskContextState ctx = state.getTasksContext();
         TaskContextState snapshot = ctx.snapshot();
         // Preserve ids/created_at for tasks whose content matches an existing one (best-effort),
@@ -144,13 +156,24 @@ public class TodoTools {
             if (prior != null && prior.getMetadata() != null) {
                 metadata.putAll(prior.getMetadata());
             }
+            for (var entry : item.metadata().entrySet()) {
+                if (entry.getValue() == null) {
+                    metadata.remove(entry.getKey());
+                } else {
+                    metadata.put(entry.getKey(), entry.getValue());
+                }
+            }
             if (item.priority() != null) {
                 metadata.put("priority", item.priority());
+            }
+            String description = item.description();
+            if (description == null) {
+                description = prior == null ? item.content() : prior.getDescription();
             }
             Task.Builder b =
                     Task.builder()
                             .subject(item.content())
-                            .description(item.content())
+                            .description(description)
                             .state(item.state())
                             .metadata(metadata.isEmpty() ? null : metadata);
             if (prior != null) {
@@ -172,7 +195,7 @@ public class TodoTools {
                                 "context.representation",
                                 checklist ? "full" : "receipt",
                                 "context.args_digest",
-                                digest(items)))
+                                argsDigest))
                 .withState(ToolResultState.SUCCESS);
     }
 
@@ -195,6 +218,16 @@ public class TodoTools {
             appendField(canonical, item.state().name());
             appendField(canonical, item.content());
             appendField(canonical, item.priority());
+            // Keep legacy receipts valid. A field length can never start with the display marker.
+            if (item.description() != null || !item.metadata().isEmpty()) {
+                canonical.append('D');
+                appendField(canonical, item.description());
+                try {
+                    appendField(canonical, METADATA_WRITER.writeValueAsString(item.metadata()));
+                } catch (JsonProcessingException e) {
+                    return null;
+                }
+            }
         }
         try {
             return HexFormat.of()
@@ -219,20 +252,35 @@ public class TodoTools {
             Object contentObj;
             Object statusObj;
             Object priorityObj;
+            Object description;
+            Object expectedOutcome;
+            Object outcome;
+            Object metadata;
             if (item instanceof Map<?, ?> args) {
                 contentObj = args.get("content");
                 statusObj = args.get("status");
                 priorityObj = args.get("priority");
+                description = args.get("description");
+                expectedOutcome = args.get("expectedOutcome");
+                outcome = args.get("outcome");
+                metadata = args.get("metadata");
             } else if (item instanceof TodoItem todo) {
                 contentObj = todo.getContent();
                 statusObj = todo.getStatus();
                 priorityObj = todo.getPriority();
+                description = todo.getDescription();
+                expectedOutcome = todo.getExpectedOutcome();
+                outcome = todo.getOutcome();
+                metadata = todo.getMetadata();
             } else {
                 return NormalizedTodos.invalid("todos items must be TodoItem or Map.");
             }
             if (!(contentObj == null || contentObj instanceof String)
                     || !(statusObj == null || statusObj instanceof String)
-                    || !(priorityObj == null || priorityObj instanceof String)) {
+                    || !(priorityObj == null || priorityObj instanceof String)
+                    || !(description == null || description instanceof String)
+                    || !(expectedOutcome == null || expectedOutcome instanceof String)
+                    || !(outcome == null || outcome instanceof String)) {
                 return NormalizedTodos.invalid("todo fields must be strings.");
             }
             String content = (String) contentObj;
@@ -253,7 +301,33 @@ public class TodoTools {
             if (content == null || content.isBlank()) {
                 return NormalizedTodos.invalid("every todo must have non-blank content.");
             }
-            normalized.add(new NormalizedTodo(content, parsed, normalizePriority(priority)));
+            // Keep nulls as deletion requests until the update is applied to the prior task.
+            Map<String, Object> updates = new LinkedHashMap<>();
+            if (metadata instanceof Map<?, ?> fields) {
+                for (var entry : fields.entrySet()) {
+                    if (!(entry.getKey() instanceof String key)) {
+                        return NormalizedTodos.invalid("todo metadata keys must be strings.");
+                    }
+                    if (!"priority".equals(key)) {
+                        updates.put(key, entry.getValue());
+                    }
+                }
+            } else if (metadata != null) {
+                return NormalizedTodos.invalid("todo metadata must be an object.");
+            }
+            if (expectedOutcome != null) {
+                updates.put("expectedOutcome", expectedOutcome);
+            }
+            if (outcome != null) {
+                updates.put("outcome", outcome);
+            }
+            normalized.add(
+                    new NormalizedTodo(
+                            content,
+                            parsed,
+                            normalizePriority(priority),
+                            (String) description,
+                            updates));
         }
         if (inProgress > 1) {
             return NormalizedTodos.invalid(
@@ -264,7 +338,12 @@ public class TodoTools {
         return NormalizedTodos.ok(normalized);
     }
 
-    private record NormalizedTodo(String content, Task.State state, String priority) {}
+    private record NormalizedTodo(
+            String content,
+            Task.State state,
+            String priority,
+            String description,
+            Map<String, Object> metadata) {}
 
     private record NormalizedTodos(List<NormalizedTodo> items, String error) {
         static NormalizedTodos ok(List<NormalizedTodo> items) {
@@ -308,8 +387,21 @@ public class TodoTools {
                 sb.append(" (priority: ").append(priority).append(')');
             }
             sb.append('\n');
+            if (!t.getDescription().equals(t.getSubject()) && !t.getDescription().isBlank()) {
+                sb.append("  ").append(t.getDescription()).append('\n');
+            }
+            if (t.getMetadata() != null) {
+                appendDisplayField(sb, "Expected outcome", t.getMetadata().get("expectedOutcome"));
+                appendDisplayField(sb, "Outcome", t.getMetadata().get("outcome"));
+            }
         }
         return sb.toString().stripTrailing();
+    }
+
+    private static void appendDisplayField(StringBuilder sb, String label, Object value) {
+        if (value instanceof String text && !text.isBlank()) {
+            sb.append("  ").append(label).append(": ").append(text).append('\n');
+        }
     }
 
     static String marker(Task.State state) {
@@ -351,15 +443,60 @@ public class TodoTools {
         private final String content;
         private final String status;
         private final String priority;
+        private final String description;
+        private final String expectedOutcome;
+        private final String outcome;
+        private final Map<String, Object> metadata;
+
+        /** Compatibility constructor for a minimal task item. */
+        public TodoItem(String content, String status, String priority) {
+            this(content, status, priority, null, null, null, null);
+        }
 
         @JsonCreator
         public TodoItem(
                 @JsonProperty("content") String content,
                 @JsonProperty("status") String status,
-                @JsonProperty("priority") String priority) {
+                @JsonProperty("priority") String priority,
+                @JsonProperty("description") String description,
+                @JsonProperty("expectedOutcome") String expectedOutcome,
+                @JsonProperty("outcome") String outcome,
+                @JsonProperty("metadata") Map<String, Object> metadata) {
             this.content = content;
             this.status = status;
             this.priority = priority;
+            this.description = description;
+            this.expectedOutcome = expectedOutcome;
+            this.outcome = outcome;
+            this.metadata = metadata == null ? null : new LinkedHashMap<>(metadata);
+        }
+
+        @JsonProperty("description")
+        @JsonPropertyDescription(
+                "Optional display description. Omit to retain the previous description.")
+        public String getDescription() {
+            return description;
+        }
+
+        @JsonProperty("expectedOutcome")
+        @JsonPropertyDescription(
+                "Optional expected result of this task; does not change execution semantics.")
+        public String getExpectedOutcome() {
+            return expectedOutcome;
+        }
+
+        @JsonProperty("outcome")
+        @JsonPropertyDescription("Optional actual result of this task; does not change its status.")
+        public String getOutcome() {
+            return outcome;
+        }
+
+        @JsonProperty("metadata")
+        @JsonPropertyDescription(
+                "Optional application metadata merged with existing metadata. Null values remove"
+                        + " keys. Priority must use the top-level field.")
+        public Map<String, Object> getMetadata() {
+            return metadata;
         }
 
         @JsonProperty("content")
