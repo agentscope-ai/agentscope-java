@@ -141,6 +141,17 @@ class WriteFileToolTest {
                 resultText(tool.writeTextFile("sample.txt", "replaced", "2,2").block()));
     }
 
+    @Test
+    void writeRangeShowsAllReplacementLinesAndFollowingContext() {
+        ToolResultBlock result = tool.writeTextFile("sample.txt", "A\nB\nC", "2,2").block();
+
+        assertEquals("one\nA\nB\nC\nthree\n", readFile(tempDir.resolve("sample.txt")));
+        assertEquals(
+                "Write sample.txt successfully. The new content snippet:\n"
+                        + "```\n1: one\n2: A\n3: B\n4: C\n5: three\n```",
+                resultText(result));
+    }
+
     private String readFile() {
         return readFile(file);
     }

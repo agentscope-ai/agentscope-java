@@ -402,11 +402,11 @@ public class WriteFileTool {
                                         end,
                                         filePath);
 
-                                // Calculate view range using newContent size
+                                // A single replacement entry can span multiple lines.
                                 int[] viewRange =
                                         FileToolUtils.calculateViewRanges(
                                                 originalLines.size(),
-                                                newContent.size(),
+                                                (int) joinedContent.lines().count(),
                                                 start,
                                                 end,
                                                 5);
