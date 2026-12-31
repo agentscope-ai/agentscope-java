@@ -16,8 +16,10 @@
 package io.agentscope.harness.agent.middleware;
 
 import io.agentscope.core.agent.Agent;
+import io.agentscope.core.agent.RunOutcome;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.event.AgentEvent;
+import io.agentscope.core.event.AgentResultEvent;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
@@ -41,6 +43,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -289,8 +292,8 @@ public final class TeamsMiddleware implements HarnessRuntimeMiddleware {
 
     /**
      * Gives the lead the board as it stands when its turn starts, and settles a worker's tasks when
-     * its turn ends. The lead's tasks are left alone: it answers to a user who can pick the
-     * conversation back up, so its turn ending is not the end of its execution.
+     * execution ends without a recoverable pause. The lead's tasks are left alone: it answers to a
+     * user who can pick the conversation back up, so its turn ending is not the end of its execution.
      */
     @Override
     public Flux<AgentEvent> onAgent(
@@ -309,17 +312,40 @@ public final class TeamsMiddleware implements HarnessRuntimeMiddleware {
                     .thenMany(Flux.defer(() -> next.apply(input)));
         }
         final RuntimeContext rc = ctx != null ? ctx : RuntimeContext.empty();
-        return next.apply(input)
-                .concatWith(
-                        Mono.<AgentEvent>fromRunnable(() -> settleOwnedTasks(agent, rc))
-                                .subscribeOn(Schedulers.boundedElastic())
-                                .onErrorResume(
-                                        e -> {
-                                            log.debug(
-                                                    "team turn-end settlement failed: {}",
-                                                    e.toString());
-                                            return Mono.empty();
-                                        }));
+        return Flux.defer(
+                () -> {
+                    AtomicBoolean suspended = new AtomicBoolean();
+                    return next.apply(input)
+                            .doOnNext(
+                                    event -> {
+                                        // Forwarded child results do not end this worker's
+                                        // execution.
+                                        if (event instanceof AgentResultEvent result
+                                                && (event.getSource() == null
+                                                        || event.getSource().isBlank())) {
+                                            suspended.set(
+                                                    RunOutcome.fromResult(result.getResult())
+                                                                    .status()
+                                                            == RunOutcome.Status.SUSPENDED);
+                                        }
+                                    })
+                            .concatWith(
+                                    Mono.<AgentEvent>fromRunnable(
+                                                    () -> {
+                                                        if (!suspended.get()) {
+                                                            settleOwnedTasks(agent, rc);
+                                                        }
+                                                    })
+                                            .subscribeOn(Schedulers.boundedElastic())
+                                            .onErrorResume(
+                                                    e -> {
+                                                        log.debug(
+                                                                "team turn-end settlement failed:"
+                                                                        + " {}",
+                                                                e.toString());
+                                                        return Mono.empty();
+                                                    }));
+                });
     }
 
     private void settleOwnedTasks(Agent agent, RuntimeContext rc) {
@@ -329,11 +355,10 @@ public final class TeamsMiddleware implements HarnessRuntimeMiddleware {
     /**
      * Fails every task this member was still executing, using its closing message as the reason.
      *
-     * <p>A worker's turn is its whole execution: it runs when woken and stops when the turn ends,
-     * with no human to answer it and no later round of its own. So a task it has not settled by then
-     * is not being worked on by anyone, and leaving it in progress makes the board claim otherwise
-     * while the lead waits for a result that is never coming. Failing it records what the worker
-     * last said and notifies the lead, who decides whether to answer, retry or drop it.
+     * <p>Recoverable pauses are filtered before this method: those workers still own their tasks
+     * while waiting for continuation. A worker that has ended execution without settling its tasks
+     * is no longer working on them. Failing those tasks records what the worker last said and
+     * notifies the lead, who decides whether to answer, retry or drop them.
      */
     void settleOwnedTasks(String closing) {
         String me = teamContext.myRole();

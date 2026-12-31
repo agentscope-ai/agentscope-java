@@ -26,6 +26,12 @@ Ordinary calls do not create persistent Turns. Local subagents have their own Ru
 
 See [Agent](/dev/en/docs/building-blocks/agent) for direct calls and [Durable](/dev/en/docs/durable/index) for background task workflows. Applications with an existing workflow scheduler can continue using direct calls.
 
+### Team worker pauses
+
+For an application-hosted worker configured with `teamsMode(...)`, a recoverable pause keeps its claimed tasks `IN_PROGRESS`. When the worker returns `TOOL_SUSPENDED`, the application executes the pending external tool and submits the matching result to the same worker and session. The worker can then continue and report its result through `completeTask` or `failTask`.
+
+Waiting for permission or a host or middleware continuation also preserves task ownership without sending a failure notice to the lead. If a worker ends execution without reporting a result, its unfinished claimed tasks are marked `FAILED` and the lead is notified.
+
 ## Core components
 
 Configure capabilities and use session operations as your application needs them.
