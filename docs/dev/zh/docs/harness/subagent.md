@@ -245,6 +245,12 @@ Harness 会关闭子 agent，并删除它的 `agent_key`、label 和持久化 sp
 组合；这些选项都意味着后续寻址或复用。对于没有正在执行工作的可复用实例，不再需要时
 调用 `agent_release`。有任务在执行时，释放会被拒绝。
 
+`HarnessAgent.close()` 只会关闭当前 agent 由 builder 默认创建的 `WorkspaceTaskRepository`。通过
+`taskRepository(...)` 或非空的 `DistributedStore.taskRepository()` 传入的仓库由调用方或 store
+负责生命周期：在各借用 agent 的任务结束后关闭对应 agent，最终由应用层统一关闭共享仓库。将
+`A.getTaskRepository()` 返回的默认仓库注入 `B` 不会转移所有权，`A` 关闭时仍会关闭该仓库；需要
+独立生命周期的多个 agent 应由应用层创建共享仓库并分别注入。
+
 ## 持久会话
 
 默认每次 `agent_spawn` 都创建新的子 agent 实例和会话——不保留之前调用的上下文。在声明里设 `persistSession(true)` 可以让同一子 agent 在多次 spawn 之间复用：

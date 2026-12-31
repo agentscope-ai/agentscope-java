@@ -247,6 +247,14 @@ removes its `agent_key`, label, and persisted spawn entry.
 no active work, call `agent_release` when it is no longer needed. Release is rejected while work
 is in flight.
 
+`HarnessAgent.close()` shuts down a `TaskRepository` only when the builder created the default
+workspace repository for that agent. Repositories supplied via `taskRepository(...)` or a non-null
+`DistributedStore.taskRepository()` remain caller-owned: close borrowing agents after their work
+finishes, then shut down the shared repository at application shutdown. Passing another agent's
+default repository from `A.getTaskRepository()` into `B` does not transfer ownership — `A` still
+shuts it down when `A` closes, so agents with independent lifetimes should share an
+application-managed repository injected into each builder.
+
 ## Persistent sessions
 
 By default every `agent_spawn` creates a fresh subagent with a new session — no memory of previous calls. Set `persistSession(true)` in the declaration to reuse the same subagent instance across multiple spawns:
