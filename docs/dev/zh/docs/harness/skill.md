@@ -318,15 +318,19 @@ agent 感知不到这种差异，`load_skill_through_path` 调起来都一样。
 
 | 文件系统模式（是否有 shell） | 工作区 skill 的 `<files-root>` | 市场 skill 的 `<files-root>` |
 |---------------------------|----------------------------|---------------------------|
-| Sandbox | `/workspace/skills/<name>` | `/workspace/.skills-cache/<source>/<name>` |
-| Local-with-shell | `<wsRoot>/skills/<name>` | `<wsRoot>/.skills-cache/<source>/<name>` |
+| Sandbox | `/workspace/skills/<name>` | `/workspace/.skills-cache/<scope>/<source>/<name>` |
+| Local-with-shell | `<wsRoot>/skills/<name>` | `<wsRoot>/.skills-cache/<scope>/<source>/<name>` |
 | Local 不带 shell / Composite | （不渲染——没注册 shell 工具） | （不渲染） |
 
 所以 agent 发出来的 shell 命令永远是 `execute("python3 <files-root>/scripts/foo.py")`——不用猜路径，不用记每种来源对应哪个前缀。
 
+Harness 根据用户或会话标识生成 `<scope>`，没有隔离标识时使用 `_shared`。目录名可能经过编码，建议直接使用返回的 `<files-root>`。
+
+在本地默认的 `ROOTED` 模式下启用 `USER` 或 `SESSION` 隔离时，可以用 `list_files` 列出当前技能的 `<files-root>`，再把返回的路径直接传给 `read_file`。绝对路径和相对于工作区的路径都可用。文件工具对本次调用已获授权的技能缓存目录只有读取权限。如果技能没有 `<files-root>`，可以用 `load_skill_through_path`，传入技能 ID 和 `docx-js.md` 这样的技能内相对路径。
+
 ### 市场 skill 文件实际落在哪儿
 
-市场 skill 的资源最初只在内存里。要让 shell 能跑它们，harness 在每轮推理前把它们物化到 `<wsRoot>/.skills-cache/<source>/<name>/`：
+市场 skill 的资源最初只在内存里。要让 shell 能跑它们，harness 在每轮推理前把它们物化到 `<wsRoot>/.skills-cache/<scope>/<source>/<name>/`：
 
 - 文件级 SHA-256 去重，只重写变化过的文件
 - 已经下架的 skill（或被从 builder 中移除的整个仓库）留下的孤儿目录，会在同一轮顺手清掉
@@ -347,11 +351,11 @@ agent 感知不到这种差异，`load_skill_through_path` 调起来都一样。
 | 来源 | 进沙箱前住哪儿 | 沙箱里的路径 |
 |------|--------------|-------------|
 | 工作区 skill（Layer 3 `workspace/skills/`、Layer 4 `<userId>/skills/`） | 本来就在工作区目录树里 | `/workspace/skills/<name>` |
-| 市场 skill（Layer 1 项目全局、Layer 2 Git / MySQL / Nacos / classpath） | 资源最初只在内存里 | `/workspace/.skills-cache/<source>/<name>` |
+| 市场 skill（Layer 1 项目全局、Layer 2 Git / MySQL / Nacos / classpath） | 资源最初只在内存里 | `/workspace/.skills-cache/<scope>/<source>/<name>` |
 
 ### 第一步：把市场 skill 物化到宿主
 
-市场 skill 的资源拿到时只是内存里的字节，shell 没法直接执行。每轮推理前，`MarketplaceStager` 把它们写到宿主的 `<wsRoot>/.skills-cache/<source>/<name>/`：
+市场 skill 的资源拿到时只是内存里的字节，shell 没法直接执行。每轮推理前，`MarketplaceStager` 把它们写到宿主的 `<wsRoot>/.skills-cache/<scope>/<source>/<name>/`：
 
 - **文件级 SHA-256 去重** —— 只重写变化过的文件，没变的跳过；
 - **孤儿清理** —— 已下架的 skill、或从 builder 里移除的整个仓库，留下的目录在同一轮顺手删掉；
@@ -383,7 +387,7 @@ AGENTS.md  skills/  subagents/  knowledge/  .skills-cache/
 | skill 类型 | `<files-root>` |
 |-----------|----------------|
 | 工作区 skill | `/workspace/skills/<name>` |
-| 市场 skill | `/workspace/.skills-cache/<source>/<name>` |
+| 市场 skill | `/workspace/.skills-cache/<scope>/<source>/<name>` |
 
 于是 agent 直接发：
 

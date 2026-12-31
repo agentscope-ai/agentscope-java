@@ -23,6 +23,7 @@ import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystemWithShell;
 import io.agentscope.harness.agent.filesystem.remote.store.NamespaceFactory;
 import io.agentscope.harness.agent.filesystem.sandbox.AbstractSandboxFilesystem;
+import io.agentscope.harness.agent.skill.runtime.MarketplaceStager;
 import io.agentscope.harness.agent.workspace.LocalFsMode;
 import io.agentscope.harness.agent.workspace.PathPolicy;
 import java.io.IOException;
@@ -399,6 +400,12 @@ public class LocalFilesystemSpec {
             // The workspace layer owns the subtree, so it cannot hide it; it refuses to walk
             // into it from a project-side ancestor instead.
             upper.refuseTraversal(hiddenRoot);
+        } else if (effectiveNamespaceFactory != null
+                && mode == LocalFsMode.ROOTED
+                && workspaceReal.equals(projectReal)) {
+            // The unscoped project fallback must not re-expose a cache the workspace denied.
+            hiddenRoot = projectRoot.resolve(MarketplaceStager.CACHE_DIR);
+            lower.excludeSubtree(hiddenRoot);
         }
         if (projectWritable) {
             LocalFilesystem projectFs =
