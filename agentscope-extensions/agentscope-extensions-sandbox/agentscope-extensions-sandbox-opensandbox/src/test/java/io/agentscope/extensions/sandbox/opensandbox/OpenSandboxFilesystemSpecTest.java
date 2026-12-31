@@ -71,6 +71,7 @@ class OpenSandboxFilesystemSpecTest {
         assertEquals(600, options.getRenewalExtendSeconds());
         assertEquals(true, options.isUseServerProxy());
         assertSame(workspace, spec.workspaceSpec());
+        assertSame(snapshot, spec.getSnapshotSpecOverride());
         assertSame(snapshot, spec.snapshotSpec());
     }
 

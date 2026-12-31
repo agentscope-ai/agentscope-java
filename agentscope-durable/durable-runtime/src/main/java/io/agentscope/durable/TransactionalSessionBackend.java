@@ -201,6 +201,10 @@ public final class TransactionalSessionBackend implements SessionBackend {
     }
 
     private JsonNode storeContent(SessionKey session, JsonNode value, boolean journalEntry) {
+        return storeContent(session, value, externalContentBytes(value, journalEntry));
+    }
+
+    private byte[] externalContentBytes(JsonNode value, boolean journalEntry) {
         byte[] bytes = DurableJson.value(value).toString().getBytes(StandardCharsets.UTF_8);
         if (bytes.length > ObjectStore.MAX_BYTES)
             throw error(DurableException.Code.INVALID, "Stored content exceeds object limit");
@@ -208,9 +212,15 @@ public final class TransactionalSessionBackend implements SessionBackend {
         return !(objects instanceof RecordObjectStore)
                         && (bytes.length > 16384
                                 || journalEntry && externallyStoredHandoffChunk(value))
-                ? DurableJson.value(
-                        new StoredContent(null, objects.put(objectScope(session), bytes)))
-                : DurableJson.value(new StoredContent(DurableJson.copy(value), null));
+                ? bytes
+                : null;
+    }
+
+    private JsonNode storeContent(SessionKey session, JsonNode value, byte[] externalBytes) {
+        return externalBytes == null
+                ? DurableJson.value(new StoredContent(DurableJson.copy(value), null))
+                : DurableJson.value(
+                        new StoredContent(null, objects.put(objectScope(session), externalBytes)));
     }
 
     private boolean externallyStoredHandoffChunk(JsonNode value) {
@@ -1644,11 +1654,12 @@ public final class TransactionalSessionBackend implements SessionBackend {
     }
 
     private static InvocationRecords invocations(State state, TurnData turn) {
-        return new InvocationRecords(
-                state.threadTx,
-                state.thread.definition.key(),
-                turn,
-                event -> append(state, turn, event));
+        return invocations(state, turn, event -> append(state, turn, event));
+    }
+
+    private static InvocationRecords invocations(
+            State state, TurnData turn, Consumer<EventInput> emit) {
+        return new InvocationRecords(state.threadTx, state.thread.definition.key(), turn, emit);
     }
 
     @Override
@@ -2384,7 +2395,20 @@ public final class TransactionalSessionBackend implements SessionBackend {
                     for (var application : applications)
                         if (!requireTool(r, application.executionId()).applied)
                             effectPositions.add(application.appliedAt());
-                    invocations(s, r)
+                    var suspendedEnd = new ArrayList<EventInput>(1);
+                    invocations(
+                                    s,
+                                    r,
+                                    event -> {
+                                        if ("run.ended".equals(event.type())
+                                                && "suspended"
+                                                        .equals(
+                                                                event.data()
+                                                                        .path("outcome")
+                                                                        .asText()))
+                                            suspendedEnd.add(event);
+                                        else append(s, r, event);
+                                    })
                             .commit(
                                     command.run(),
                                     command.steps(),
@@ -2617,6 +2641,9 @@ public final class TransactionalSessionBackend implements SessionBackend {
                                     "Execution events require structured facts");
                         append(s, r, event);
                     }
+                    // The Run and its requests can arrive in the same native journal batch.
+                    // Publish the suspended end only after those requests have been projected.
+                    for (var event : suspendedEnd) append(s, r, withRunInterrupts(s, r, event));
                     if (previousStatus == TurnStatus.WAITING && next == TurnStatus.RUNNING)
                         append(
                                 s,
@@ -4047,6 +4074,55 @@ public final class TransactionalSessionBackend implements SessionBackend {
 
     private record ResourceReceipt(String digest, JsonNode result) {}
 
+    private static JsonNode resourceReceipt(
+            State state, Lease lease, long now, String receiptKey, String digest) {
+        owned(state, lease, now);
+        var prior = state.threadTx.get(receiptKey);
+        if (prior == null) return null;
+        var receipt = DurableJson.convert(prior, ResourceReceipt.class);
+        equal(receipt.digest(), digest, "Resource operation identity changed");
+        return receipt.result();
+    }
+
+    private record UploadCheck(JsonNode receipt, boolean conflict) {}
+
+    private JsonNode beforeResourceUpload(
+            Lease lease, SessionResources.Request request, String receiptKey, String digest) {
+        var check =
+                inspect(
+                        lease.thread(),
+                        (s, now) -> {
+                            var prior = resourceReceipt(s, lease, now, receiptKey, digest);
+                            return new UploadCheck(
+                                    prior, prior == null && !resourceConditionMatches(s, request));
+                        });
+        if (!check.conflict()) return check.receipt();
+        // The key or the receipt may have changed since the read-only preflight.
+        // Persist a zero receipt only while the condition still fails under the write lock.
+        return store.transaction(
+                lease.thread().storageKey(),
+                tx -> {
+                    var s = threadState(tx, lease.thread());
+                    var prior = resourceReceipt(s, lease, tx.now(), receiptKey, digest);
+                    if (prior != null || resourceConditionMatches(s, request)) return prior;
+                    return recordResourceReceipt(s, receiptKey, digest, 0);
+                });
+    }
+
+    private static boolean resourceConditionMatches(State state, SessionResources.Request request) {
+        if (request.operation() != SessionResources.Operation.CAS) return true;
+        var value = state.threadTx.get(resourceKey(request.namespace(), request.key()));
+        return request.expectedVersion()
+                == (value == null ? 0 : value.required("version").asLong());
+    }
+
+    private static JsonNode recordResourceReceipt(
+            State state, String receiptKey, String digest, long position) {
+        var result = DurableJson.value(new SessionResources.Mutation(position));
+        state.threadTx.put(receiptKey, DurableJson.value(new ResourceReceipt(digest, result)));
+        return result;
+    }
+
     private static String resourceKey(List<String> namespace, String key) {
         return resourcePrefix(namespace) + DurableJson.hash(key);
     }
@@ -4102,31 +4178,30 @@ public final class TransactionalSessionBackend implements SessionBackend {
             return DurableJson.value(values);
         }
         String digest = DurableJson.hash(request);
-        var content =
-                request.operation() == SessionResources.Operation.DELETE
-                        ? DurableJson.value(null)
-                        : storeContent(lease.session(), request.value());
+        String receiptKey =
+                "resource-receipt:"
+                        + DurableJson.hash(List.of(lease.turnId(), request.requestId()));
+        JsonNode content;
+        if (request.operation() == SessionResources.Operation.DELETE) {
+            content = DurableJson.value(null);
+        } else {
+            var externalBytes = externalContentBytes(request.value(), false);
+            if (externalBytes != null) {
+                var prior = beforeResourceUpload(lease, request, receiptKey, digest);
+                if (prior != null) return prior;
+            }
+            content = storeContent(lease.session(), request.value(), externalBytes);
+        }
         return change(
                 lease.thread(),
                 (s, now) -> {
-                    owned(s, lease, now);
+                    // Ownership and the receipt may have changed during the upload.
+                    var prior = resourceReceipt(s, lease, now, receiptKey, digest);
                     s.scheduleUnchanged = true;
-                    String receiptKey =
-                            "resource-receipt:"
-                                    + DurableJson.hash(
-                                            List.of(lease.turnId(), request.requestId()));
-                    var prior = s.threadTx.get(receiptKey);
-                    if (prior != null) {
-                        var receipt = DurableJson.convert(prior, ResourceReceipt.class);
-                        equal(receipt.digest(), digest, "Resource operation identity changed");
-                        return receipt.result();
-                    }
-                    String key = resourceKey(request.namespace(), request.key());
-                    var value = s.threadTx.get(key);
+                    if (prior != null) return prior;
                     long position = 0;
-                    if (request.operation() != SessionResources.Operation.CAS
-                            || request.expectedVersion()
-                                    == (value == null ? 0 : value.path("version").asLong())) {
+                    if (resourceConditionMatches(s, request)) {
+                        String key = resourceKey(request.namespace(), request.key());
                         position = ++s.thread.resourcePosition;
                         var change =
                                 new ResourceChange(
@@ -4139,10 +4214,7 @@ public final class TransactionalSessionBackend implements SessionBackend {
                                         + positionKey(position),
                                 DurableJson.value(change));
                     }
-                    var result = DurableJson.value(new SessionResources.Mutation(position));
-                    s.threadTx.put(
-                            receiptKey, DurableJson.value(new ResourceReceipt(digest, result)));
-                    return result;
+                    return recordResourceReceipt(s, receiptKey, digest, position);
                 });
     }
 
@@ -5347,6 +5419,27 @@ public final class TransactionalSessionBackend implements SessionBackend {
                     save(catalogue);
                     return receipt;
                 });
+    }
+
+    private static EventInput withRunInterrupts(State state, TurnData turn, EventInput end) {
+        if (turn.cancel || turn.status == TurnStatus.PAUSING || turn.status == TurnStatus.PAUSED)
+            return end;
+        var answered =
+                turn.signals.values().stream()
+                        .filter(signal -> !turn.withdrawn.contains(signal.id()))
+                        .map(Signal::key)
+                        .collect(Collectors.toSet());
+        var interrupts =
+                turn.pendingInteractions.stream()
+                        .map(state.interactions::get)
+                        .filter(view -> end.runId().equals(view.path("runId").asText()))
+                        .filter(view -> !view.path("automatic").asBoolean())
+                        .filter(view -> !answered.contains(view.path("key").asText()))
+                        .toList();
+        if (interrupts.isEmpty()) return end;
+        var data = (ObjectNode) end.data().deepCopy();
+        data.set("interrupts", DurableJson.value(interrupts));
+        return new EventInput(end.eventId(), end.type(), data, end.runId(), end.stepId());
     }
 
     private static JsonNode lifecycle(TurnData turn) {

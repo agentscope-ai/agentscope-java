@@ -20,6 +20,7 @@ en_link: /dev/en/integration/overview
 | Kimi | `agentscope-extensions-model-openai` | `kimi:<model>` | `MOONSHOT_API_KEY` / `KIMI_API_KEY` | <a class="reference internal" href="/dev/zh/integration/model/kimi">Kimi</a> |
 | MiniMax | `agentscope-extensions-model-openai` | `minimax:<model>` | `MINIMAX_API_KEY` | <a class="reference internal" href="/dev/zh/integration/model/minimax">MiniMax</a> |
 | SiliconFlow | `agentscope-extensions-model-openai` | `siliconflow:<model>` | `SILICONFLOW_API_KEY` | <a class="reference internal" href="/dev/zh/integration/model/siliconflow">SiliconFlow</a> |
+| OpenRouter | `agentscope-extensions-model-openai` | `openrouter:<model>` | `OPENROUTER_API_KEY` | <a class="reference internal" href="/dev/zh/integration/model/openrouter">OpenRouter</a> |
 | DashScope | `agentscope-extensions-model-dashscope` | `dashscope:<model>` / `qwen*` | `DASHSCOPE_API_KEY` | <a class="reference internal" href="/dev/zh/integration/model/dashscope">DashScope</a> |
 | Gemini | `agentscope-extensions-model-gemini` | `gemini:<model>` | `GEMINI_API_KEY` | <a class="reference internal" href="/dev/zh/integration/model/gemini">Gemini</a> |
 | Anthropic | `agentscope-extensions-model-anthropic` | `anthropic:<model>` | `ANTHROPIC_API_KEY` | <a class="reference internal" href="/dev/zh/integration/model/anthropic">Anthropic</a> |

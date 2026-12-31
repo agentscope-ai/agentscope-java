@@ -32,6 +32,7 @@ import io.agentscope.core.middleware.TaskContextProjection;
 import io.agentscope.core.state.AgentState;
 import io.agentscope.core.state.TaskContextState;
 import io.agentscope.core.util.JsonUtils;
+import io.agentscope.harness.agent.memory.compaction.ConversationCompactor;
 import io.agentscope.harness.agent.middleware.CompactionMiddleware;
 import io.agentscope.harness.agent.middleware.ToolResultEvictionMiddleware;
 import java.nio.charset.StandardCharsets;
@@ -49,6 +50,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.function.Function;
+import java.util.function.ToLongFunction;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import reactor.core.publisher.Mono;
@@ -269,6 +271,9 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
         // instruction, so it needs the same reductions as a reasoning request; without them
         // the final budget check below can only fail on exactly the sessions that ran long.
         boolean reducible = purpose == Purpose.REASONING || purpose == Purpose.SUMMARY;
+        ConversationDateProjection.Session dateProjection =
+                new ConversationDateProjection.Session(
+                        MessageDates.resolveTurnDate(rc), MessageDates.resolveClock(rc).getZone());
         ModelCallInput current = withMaterials(input, selected, history);
         if (reducible && eviction != null) {
             var candidate =
@@ -283,7 +288,8 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
             current = copy(current, candidate.input().messages());
             history = candidate.history();
         }
-        long limit = inputLimit(current);
+        long window = modelWindow(current);
+        long limit = inputLimit(current, window);
         if (purpose == Purpose.REASONING) {
             List<String> order = List.copyOf(selectionPolicy.omissionOrder(List.copyOf(selected)));
             Map<String, ContextItem> byId = new LinkedHashMap<>();
@@ -298,8 +304,12 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
                     throw new IllegalArgumentException("Invalid context omission candidate: " + id);
             }
             for (String id : order) {
-                if (policy.estimator().estimate(project(current, snapshot)).tokens() <= limit)
-                    break;
+                if (policy.estimator()
+                                .estimate(
+                                        withRequestProjections(
+                                                current, snapshot, purpose, dateProjection))
+                                .tokens()
+                        <= limit) break;
                 selected.remove(byId.get(id));
                 transforms.add("omitted_for_budget:" + id);
                 current = withMaterials(current, selected, history);
@@ -327,27 +337,47 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
                         .toList();
         Mono<CompactionMiddleware.Candidate> compiled;
         if (reducible && compaction != null) {
+            long basis = window > 0 ? window : limit;
+            int ratioBudget =
+                    (int)
+                            Math.min(
+                                    Integer.MAX_VALUE,
+                                    policy.maxInputTokens() > 0
+                                            ? Math.min(basis, policy.maxInputTokens())
+                                            : basis);
             MessagePrices prices = new MessagePrices(policy.estimator(), before);
             long fixedMessageTokens = prices.price(fixed);
+            ToLongFunction<List<Msg>> conversationTokens =
+                    messages -> {
+                        List<Msg> assembled = new ArrayList<>(prefix);
+                        assembled.addAll(messages);
+                        ModelCallInput request =
+                                layout(
+                                        withRequestProjections(
+                                                copy(before, assembled),
+                                                snapshot,
+                                                purpose,
+                                                dateProjection),
+                                        canonical);
+                        return Math.max(0, prices.price(request.messages()) - fixedMessageTokens);
+                    };
+            if (policy.estimator() == ContextTokenEstimator.approximate()) {
+                conversationTokens =
+                        ConversationCompactor.withTailLowerBound(
+                                conversationTokens,
+                                HarnessContextBuilder::retainedMessageLowerBound,
+                                fixedMessageTokens);
+            }
             compiled =
-                    compaction.prepareCandidate(
+                    compaction.prepareRequestCandidate(
                             agent,
                             rc,
                             current,
                             conversationBudget,
+                            ratioBudget,
+                            fixedTokens,
                             history,
-                            messages -> {
-                                List<Msg> assembled = new ArrayList<>(prefix);
-                                assembled.addAll(messages);
-                                ModelCallInput request =
-                                        layout(
-                                                withRequestProjections(
-                                                        copy(before, assembled), snapshot, purpose),
-                                                canonical);
-                                // Measure the candidate's messages, charging fixed inputs once.
-                                return Math.max(
-                                        0, prices.price(request.messages()) - fixedMessageTokens);
-                            },
+                            conversationTokens,
                             prices::price);
         } else {
             compiled = Mono.just(new CompactionMiddleware.Candidate(current, history));
@@ -359,10 +389,20 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
                         transforms.add("history_compaction");
                     ModelCallInput prepared =
                             layout(
-                                    withRequestProjections(result, snapshot, purpose),
+                                    withRequestProjections(
+                                            result, snapshot, purpose, dateProjection),
                                     candidate.history());
                     var estimate = policy.estimator().estimate(prepared);
-                    long finalLimit = inputLimit(prepared);
+                    long finalLimit = inputLimit(prepared, window);
+                    if (estimate.tokens() > finalLimit
+                            && ConversationDateProjection.hasAnnotations(prepared.messages())) {
+                        prepared =
+                                layout(
+                                        withRequestProjections(result, snapshot, purpose, null),
+                                        candidate.history());
+                        estimate = policy.estimator().estimate(prepared);
+                        transforms.add("omitted_for_budget:harness:conversation-dates");
+                    }
                     RuntimeException validationError = null;
                     String validation = "passed";
                     try {
@@ -484,6 +524,7 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
                 }
             } else messages.add(msg);
         }
+        messages = new ArrayList<>(ConversationDateProjection.strip(messages));
         messages.removeIf(
                 msg ->
                         synthetic(msg)
@@ -549,13 +590,23 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
     }
 
     /**
-     * Applies task projections the way this request will actually be sent: projections ride
-     * along only on reasoning requests; summaries replay plain history. Candidate measurement
-     * and final assembly must both go through here so they cannot drift apart.
+     * Applies request-only projections the way this request will actually be sent: task and plan
+     * projections ride along only on reasoning requests, while cross-day conversation date anchors
+     * also apply to multi-day summary requests (and stay a no-op on same-day or single-message
+     * calls). Candidate measurement and final assembly must both go through here so they cannot
+     * drift apart.
      */
     private ModelCallInput withRequestProjections(
-            ModelCallInput input, ProjectionSnapshot snapshot, Purpose purpose) {
-        return purpose == Purpose.REASONING ? project(input, snapshot) : input;
+            ModelCallInput input,
+            ProjectionSnapshot snapshot,
+            Purpose purpose,
+            ConversationDateProjection.Session dateProjection) {
+        ModelCallInput projected = purpose == Purpose.REASONING ? project(input, snapshot) : input;
+        if (dateProjection == null) {
+            return projected;
+        }
+        List<Msg> anchored = dateProjection.project(projected.messages());
+        return anchored == projected.messages() ? projected : copy(projected, anchored);
     }
 
     /**
@@ -734,11 +785,13 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
         return copy(input, List.copyOf(rebuilt));
     }
 
-    private long inputLimit(ModelCallInput input) {
-        long window =
-                learnedWindows != null
-                        ? learnedWindows.effectiveWindow(input.model())
-                        : input.model().getContextWindowSize();
+    private long modelWindow(ModelCallInput input) {
+        return learnedWindows != null
+                ? learnedWindows.effectiveWindow(input.model())
+                : input.model().getContextWindowSize();
+    }
+
+    private long inputLimit(ModelCallInput input, long window) {
         long output = policy.reservedOutputTokens();
         if (output == 0) output = window > 0 ? Math.min(4096, Math.max(1, window / 8)) : 4096;
         if (input.options() != null) {
@@ -803,6 +856,20 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
     private static boolean sessionState(Msg msg) {
         return synthetic(msg)
                 && SESSION_STATE.equals(msg.getMetadata().get(Msg.METADATA_REMINDER_KIND));
+    }
+
+    private static long retainedMessageLowerBound(Msg msg) {
+        // Todo results and framework projections may shrink after re-layout; skip those
+        // non-monotonic costs.
+        if (synthetic(msg)
+                || msg.getContent().stream()
+                        .anyMatch(
+                                block ->
+                                        block instanceof ToolResultBlock result
+                                                && "todo_write".equals(result.getName()))) {
+            return 0;
+        }
+        return ApproximateContextTokenEstimator.messageTokens(msg);
     }
 
     private static String escape(String text) {

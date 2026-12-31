@@ -26,6 +26,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
+import java.util.Locale;
 import java.util.UUID;
 import okhttp3.MediaType;
 import okhttp3.OkHttpClient;
@@ -142,7 +143,7 @@ public class StudioClient {
                                             .runId(config.getRunId())
                                             .replyId(messageId)
                                             .name(msg.getName() != null ? msg.getName() : messageId)
-                                            .role(msg.getRole().name().toLowerCase())
+                                            .role(msg.getRole().name().toLowerCase(Locale.ROOT))
                                             .msg(msg)
                                             .build();
 

@@ -33,9 +33,13 @@ import io.agentscope.harness.agent.subagent.task.TaskRepository;
 import io.agentscope.harness.agent.subagent.task.TaskStatus;
 import io.agentscope.spring.boot.admin.audit.AdminAuditLogger;
 import io.agentscope.spring.boot.admin.controller.SubagentTaskController;
+import io.agentscope.spring.boot.admin.dto.SubagentTaskView;
 import io.agentscope.spring.boot.admin.properties.AdminProperties;
 import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.CompletableFuture;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.Isolated;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.ObjectProvider;
@@ -43,6 +47,7 @@ import org.springframework.beans.factory.support.DefaultListableBeanFactory;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import reactor.test.StepVerifier;
 
+@Isolated
 class SubagentTaskOperationsTest {
 
     @Test
@@ -89,6 +94,39 @@ class SubagentTaskOperationsTest {
             mvc.perform(asyncDispatch(pending))
                     .andExpect(status().isOk())
                     .andExpect(content().json("[]"));
+        }
+    }
+
+    @Test
+    void lowercaseRunningFiltersTasksUnderTurkishLocale() {
+        BackgroundTask running =
+                new BackgroundTask("running-task", "worker", new CompletableFuture<>());
+        BackgroundTask completed =
+                new BackgroundTask(
+                        "completed-task", "worker", CompletableFuture.completedFuture("done"));
+        TaskRepository repo = mock(TaskRepository.class);
+        when(repo.listTasks(any(), eq("sess"), eq(TaskStatus.RUNNING)))
+                .thenReturn(List.of(running));
+        when(repo.listTasks(any(), eq("sess"), eq(null))).thenReturn(List.of(running, completed));
+        SubagentTaskOperations ops = new SubagentTaskOperations(provider(repo));
+
+        Locale original = Locale.getDefault();
+        Locale display = Locale.getDefault(Locale.Category.DISPLAY);
+        Locale format = Locale.getDefault(Locale.Category.FORMAT);
+        try {
+            Locale.setDefault(Locale.forLanguageTag("tr-TR"));
+            assertThat(ops.list("sess", " running ").block())
+                    .extracting(SubagentTaskView::taskId)
+                    .containsExactly("running-task");
+            for (String unfiltered : new String[] {null, " ", "all"}) {
+                assertThat(ops.list("sess", unfiltered).block())
+                        .extracting(SubagentTaskView::taskId)
+                        .containsExactly("running-task", "completed-task");
+            }
+        } finally {
+            Locale.setDefault(original);
+            Locale.setDefault(Locale.Category.DISPLAY, display);
+            Locale.setDefault(Locale.Category.FORMAT, format);
         }
     }
 

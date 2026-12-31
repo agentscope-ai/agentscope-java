@@ -93,6 +93,8 @@ Harness 将当前日期（`session_state`）和子代理能力/状态目录合�
 
 稳定指令保留在第一个文本块，易变框架状态放在第二个文本块，`MessageMetadataKeys.SYSTEM_CACHE_PREFIX_BLOCKS = 1` 将第一个块标记为稳定前缀。易变状态更新时，稳定指令仍可参与自动前缀缓存和 Anthropic 显式系统断点缓存（`AnthropicBaseFormatter`）。第二个块的变化也会影响其后所有消息的前缀复用。普通 `ContextBlock.runtime(...)` 数据、参考材料、团队通知和子代理结果继续沿用原有数据通道。输入预算不足时，Harness 可以省略日期。重新编译时会替换旧日期，不向对话历史追加日期。
 
+当会话跨越多个自然日（或在新的一天恢复历史会话）时，Harness 会在请求副本上为历史压缩摘要、每个自然日分组的首条真实用户消息以及跨日工具恢复消息前置不可变的 `<CONVERSATION_DATE>` 日期锚点，不改写持久化历史也不增加额外消息。同日会话保持零改动；单次调用开始时会冻结当轮解析日期，避免跨午夜工具循环破坏前缀缓存；输入预算紧张时日期锚点会在报错前优雅省略。历史压缩摘要也会保留所覆盖消息的时间戳与日期范围。
+
 <span id="模型会看到什么" />
 <span id="请求内容示例" />
 
@@ -114,7 +116,7 @@ Harness 将当前日期（`session_state`）和子代理能力/状态目录合�
 
 稳定的 System 来源合并为一个文本块，来源之间用一个空行分隔；同时存在易变框架状态（当前日期或子代理状态）时，它们放在随后的第二个文本块，使显式系统缓存断点仍停留在稳定前缀上。来源内部的原文保留；重新准备请求时会替换框架材料，不会重复叠加旧内容。
 
-任务与计划状态分别以 `TASK_STATE`、`RUNTIME_STATE` 等标记展示，技能目录、工作区知识、业务材料和其他参考资料放在 `HARNESS_CONTEXT` 中。这些内容只在本轮请求中呈现，不写入持久化对话历史；工作区知识仍属于可选参考材料，受预算淘汰策略约束。应用通过 API 提供内容即可，不需要自行拼接这些标记。
+任务与计划状态分别以 `TASK_STATE`、`RUNTIME_STATE` 等标记展示，技能目录、工作区知识、业务材料和其他参考资料放在 `HARNESS_CONTEXT` 中，跨日会话的日期边界以 `CONVERSATION_DATE` 标明。这些内容只在本轮请求中呈现，不写入持久化对话历史；工作区知识仍属于可选参考材料，受预算淘汰策略约束。应用通过 API 提供内容即可，不需要自行拼接这些标记。
 
 来自框架不等于只在当前请求有效。已持久化的子 Agent 任务通知和空回答提醒仍保留在原来的对话位置，并参与历史压缩；请求级状态投影不会写入工作历史。溢出恢复从最新历史重建，不会把已进入摘要的旧通知重新带回来。
 
@@ -272,11 +274,11 @@ builder.contextPolicy(new ContextPolicy(
 
 ### 保留近期工作，把早期对话整理成摘要
 
-选定材料后，Harness 根据留给历史的空间处理对话。它会先做不需要模型的轻量处理，例如裁剪较旧的大量工具输出；如果仍满足压缩条件，再调用模型将较早的对话整理为摘要，保留近期消息供后续推理使用。即使连续的工具步骤占满了近期保留窗口，内置摘要策略仍会原样保留最新一条真实用户输入，排在保留的工具步骤之前。
+默认情况下，水位以下的压缩流程保留历史工具参数和结果，避免这两类历史改写导致前缀缓存失效。估算输入达到模型窗口或配置的输入上限的 80% 时，Harness 尝试摘要较早的历史，保留近期消息，并保持工具调用与结果配对。即使连续的工具步骤占满了近期保留窗口，内置摘要策略仍会原样保留最新一条真实用户输入，排在保留的工具步骤之前。
 
 默认摘要包含会话目标、用户偏好与纠正、全部真实用户消息、重要结论、文件或其他产物、命令与错误、待办任务、当前工作与可选的下一步；仍然生效的约束（包括安全相关规则）按用户原话保留，历史压缩生成的旧摘要与框架注入的消息不会被视为用户消息。对于修复任务，模型可以据此知道之前定位了什么、修改过哪些文件、还需要验证什么，而不必每轮重新阅读完整的早期日志。摘要之后的近期消息按原文保留，摘要消息会说明切分点之后的近期消息比摘要本身更新（若原样顺延了最新一条用户输入，也会说明它已被纳入摘要）。
 
-默认在对话达到 50 条消息，或达到当前可用的对话 token 预算时触发摘要检查；近期保留范围按对话预算动态计算。若希望更早压缩，并按消息条数保留近期内容，可以这样配置：
+默认关闭条数触发（`triggerMessages = 0`），动态水位使用 `triggerRatio = 0.80`。尾部按同一预算基数的 10% 保留，最多为可用对话预算的一半，可显式设置 `keepTokensMin` 和 `keepTokensMax`。对 1M 等超大窗口，可用 `builder.contextPolicy(ContextPolicy.fromMap(Map.of("maxInputTokens", 128_000)))` 给整份推理请求设估算 token 硬上限。正数 `triggerTokens` 控制开始压缩的历史 token 阈值。下例按消息条数触发并保留近期内容。
 
 ```java
 import io.agentscope.harness.agent.memory.compaction.CompactionConfig;
@@ -294,13 +296,13 @@ builder.compaction(CompactionConfig.builder()
 
 `keepMessages` 仅在 `keepTokens(0)` 时生效。压缩还会维护工具调用与结果的配对，保留范围不能把一次工具交互随意切开。摘要默认使用 Agent 主模型，也可以通过 `CompactionConfig.builder().model(summaryModel)` 指定辅助模型；自定义 `summaryPrompt` 时需保留 `{messages}` 占位符。
 
-摘要只有完整且确实更小时才会替换对话。在供应商 token 上限处被截断、返回工具调用或没有文字的输出会被拒绝；未报告终止原因的输出不会因此被判为失败。完整候选——摘要包装、合并后的既有摘要与保留的尾部——使用与最终请求检查相同的已配置估算器计量，只有确实更小的候选才会替换当前对话。无论保留设置多么激进，最新一条消息始终原样保留，最终请求不会只剩摘要。摘要被拒绝时，对话仅保留已完成的轻量裁剪；模型异常与取消的处理保持不变。
+摘要只有完整且确实更小时才会替换对话。任一批次达到供应商输出上限、明确报告 `incomplete` 或 `content_filter`、返回工具调用或没有文字时，Harness 会拒绝该批摘要并停止后续批次。未报告终止原因的输出不会因此被判为失败。完整候选——摘要包装、合并后的既有摘要与保留的尾部——使用与最终请求检查相同的已配置估算器计量，只有确实更小的候选才会替换当前对话。无论保留设置多么激进，最新一条消息始终原样保留，最终请求不会只剩摘要。如果摘要输入超过摘要模型的本地预算，Harness 在同一模型上分批摘要，并让上一批的摘要随下一批输入传递。摘要被拒绝或分批后仍无法满足本地预算时，Harness 可保留已有摘要和近期尾部，并附上 `thread_history` 回查提示。若待移除的旧消息暂不可读，Harness 会提交当前工作历史的检查点并再次核验。只有通过同一入口能查回所有待移除消息的原文时才会截断。如果 ID 相同但内容不同，Harness 仅保留已完成的轻量处理。供应商报告上下文溢出时沿用现有模型错误处理。
 
 <span id="4-预压缩参数截断-可选" />
 
 <Accordion title="进一步减少旧工具参数和结果的开销">
 
-默认的工具结果裁剪会保护最近约 40,000 token 的工具输出；更早的可裁剪内容累计达到约 20,000 token 时，将旧结果缩为预览。裁剪豁免跟随工具注册处的声明：声明 `@Tool(prunable = false)` 的工具结果不参与裁剪（内置的 `read_file`、`memory_search`、`memory_get` 和 `thread_search` 已声明），`PruneConfig` 的 `excludedTools(...)` 可按名称追加豁免。一条消息包含多个工具结果时，每个结果独立计入这些预算。这与单个大结果写入文件是两种处理：裁剪不会为每条旧结果额外生成可回读文件，需要完整事实时应查询 Thread 日志。
+累计工具结果裁剪（`CompactionConfig.PruneConfig`）默认关闭（`null`），以避免在缓存热期改写历史前缀；若部署在无前缀缓存的推理后端上，可通过 `.prune(CompactionConfig.PruneConfig.defaults())` 或自定义 `PruneConfig` 显式开启。开启后的默认配置会保护最近约 40,000 token 的工具输出；更早的可裁剪内容累计达到约 20,000 token 时，将旧结果缩为预览。裁剪豁免跟随工具注册处的声明：声明 `@Tool(prunable = false)` 的工具结果不参与裁剪（内置的 `read_file`、`memory_search`、`memory_get` 和 `thread_search` 已声明），`PruneConfig` 的 `excludedTools(...)` 可按名称追加豁免。一条消息包含多个工具结果时，每个结果独立计入这些预算。这与单个大结果写入文件是两种处理：裁剪不会为每条旧结果额外生成可回读文件，需要完整事实时应查询 Thread 日志。
 
 这种裁剪同样只缩短文字，非文本块与保留的文字仍按原顺序排列。同一结果的所有文本块共用一份首尾文字额度，调用 ID、工具名、元数据、状态和执行信息均保留。留下的媒体仍计入最终请求预算。
 
@@ -321,6 +323,18 @@ builder.compaction(CompactionConfig.builder()
 参数截断会保留消息 ID、时间戳、元数据和用量，以及工具调用的元数据和执行状态。格式化请求时，会根据截断后的输入重新生成原始参数 JSON。供应商 server tool 调用保持不变，因为其供应商持有的回放元数据可能是权威数据。
 
 </Accordion>
+
+### 在子任务结束时请求压缩
+
+在 `CompactionConfig.builder()` 调用链中加入 `.enableCompactContext(0.2)`，允许模型提前请求摘要。只有显式开启且未禁用压缩时，Harness 才注册 `compact_context`。缓冲比例必须大于 0 且小于 1。仅 token 阈值提前生效。默认关闭按消息条数触发的自动压缩。如果配置了 `.triggerMessages(50)`，即使设置了缓冲比例，也仍需达到 50 条才能按条数触发。
+
+Java 按有效对话 token 阈值的比例降低门槛。例如窗口为 100,000 token、有效阈值为 80,000 时，缓冲比例 0.2 将阈值降至 64,000（80,000 × 0.8）。Python 从触发比例中减去缓冲比例，同例得到 60,000（(0.8 − 0.2) × 100,000）。Java 中正数 `triggerTokens` 受可用对话预算限制，默认值为 0。此时 Harness 先取模型窗口与已配置输入上限中的较小值，乘以 `triggerRatio`（默认 0.80），扣除固定输入开销，并将结果限制在可用对话预算内，再应用缓冲比例。模型未声明窗口且尚未从溢出中获知窗口时，Harness 以 64,000 token 为备用输入预算，再扣除固定输入开销。
+
+例如，`not_long_enough estimated_tokens=11400 threshold_tokens=64000` 显示轻量裁剪后的对话 token 估算值和缓冲后的阈值。达到阈值后仍需安全截断点。调查尚未结束或仍需精确引用早期细节时，建议保留完整上下文。
+
+工具立即返回 `pending: compact_context`。同批工具完成后，Harness 在准备下一次模型请求时合并处理本批压缩请求。原始日志保留待处理回执。通过校验的请求和活跃历史会显示最终结果。压缩成功时返回 `compressed` 和压缩前后的消息数，未达到阈值或没有安全截断点时返回 `not_long_enough`，摘要生成或校验失败时返回 `failed`。提前请求摘要失败不会单独触发历史截断。如果同时达到自动压缩阈值，仍可在验证 `thread_history` 可读后回退到截断流程。如果后续没有准备模型请求，待处理回执不能视为压缩成功。
+
+工具结果之后的 Inbox 后台通知会与工具批次一起保留。若中间件只改动了模型请求，或达到迭代上限后追加了总结指令，主动压缩会返回 `failed`，这些临时改动不会写入活跃历史。自动压缩仍可缩减模型输入。
 
 <span id="3-上下文溢出兜底" />
 
@@ -450,6 +464,43 @@ try (HarnessAgent agent = builder.build()) {
 默认原生 Thread 日志 会把它保存为 `context/build`。通过 `SessionEvent.data()` 解码记录载荷后，清单位于其中的 `event.value.context_manifest`。需要事后排查某个会话时，通过 `agent.threadJournal(ctx)` 读取记录，并结合日志中的会话、turn 和 run 信息定位，具体见[会话操作、事件与恢复](/dev/zh/docs/harness/session-log)。Manifest 只保存元数据，不能用来重放完整提示词或恢复会话；来源 ID 也可能包含文件名，导出诊断记录时应按业务需要控制访问范围。
 
 如果可选材料的默认取舍顺序不适合业务，可以进一步配置 `contextSelectionPolicy`；它只决定可省略材料的顺序，不能移除 System 或 `required` 内容。通常先精简来源返回值、减少无关工具 Schema，再调整这类策略，会更容易理解和维护。
+
+<span id="压缩生命周期事件" />
+
+### 显示压缩进度
+
+会话摘要本身就是一次模型调用，耗时可能不亚于一次推理。`context_build` 要等它结束才会发出，只依赖该事件的界面无法区分"正在长压缩"和"Agent 卡住"。因此每次压缩都会在同一个 `streamEvents` 流中、在触发压缩的那一轮回复之前，通过两个自定义事件告知进度：
+
+- `context_compaction_started`：触发阈值满足后立即发出，早于记忆抽取和摘要调用。字段：`compactionId`、`beforeMsgCount`、`beforeTokenCount`。
+- `context_compaction_finished`：压缩结束时发出。额外包含 `status`：`completed`、`failed`（摘要模型报错）或 `cancelled`（调用被取消）。压缩成功时还会带上 `afterMsgCount` 和 `afterTokenCount`。
+
+```java
+agent.streamEvents(request, ctx)
+        .doOnNext(event -> {
+            if (event instanceof CustomEvent custom) {
+                switch (custom.getName()) {
+                    case "context_compaction_started" ->
+                            view.showStatus("正在压缩上下文…");
+                    case "context_compaction_finished" -> {
+                        Map<String, Object> value = custom.getValue();
+                        if ("completed".equals(value.get("status"))) {
+                            Object after = value.get("afterMsgCount");
+                            view.showStatus(after == null
+                                    ? "已压缩 " + value.get("beforeMsgCount") + " 条消息"
+                                    : "已压缩 " + value.get("beforeMsgCount")
+                                            + " → " + after + " 条消息");
+                        } else {
+                            view.showStatus("压缩" + value.get("status"));
+                        }
+                    }
+                    default -> { }
+                }
+            }
+        })
+        .blockLast();
+```
+
+普通压缩、溢出恢复以及直接经压缩中间件触发的压缩都会发出这两个事件，与是否启用原生日志无关。消息数不含 System 前缀，token 数是扣除固定输入开销后的净值（均按所配置的估算器计算）。压缩完成时若估算器抛错，`afterMsgCount`/`afterTokenCount` 可能缺席。`completed` 只表示压缩计算流程正常走完——事件可能早于 journal 提交对应记录，应视作进度信号而非持久化确认。摘要模型超时记为 `failed`，不是 `cancelled`。`failed` 只表示本次压缩失败；普通摘要失败时，中间件仍可用原输入继续推理。`cancelled` 在取消路径上发出，面向其他订阅者或事后排查——发起取消的客户端自己大概率看不到它。未知事件名应忽略，与其他自定义事件一致。
 
 ## 相关文档
 
