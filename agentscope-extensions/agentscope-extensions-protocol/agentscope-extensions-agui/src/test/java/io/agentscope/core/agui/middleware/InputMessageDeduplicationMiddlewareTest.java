@@ -3321,6 +3321,32 @@ class InputMessageDeduplicationMiddlewareTest {
         }
 
         @Test
+        @DisplayName("a model error after an approved tool runs does not block the next message")
+        void acceptsNewMessageAfterApprovedToolCompletesAndModelFails() {
+            ScriptedModel model =
+                    new ScriptedModel(
+                            List.of(
+                                    () -> Flux.just(callResponse("transfer", "call_1")),
+                                    () -> Flux.error(new IllegalStateException("model failed"))));
+            ReActAgent agent = agent(model, askingToolkit(), true);
+            AguiRequestProcessor processor = processorFor(agent);
+            String interrupt =
+                    firstInterrupt(run(processor, input("run-1", null, user("u1", "hello"))));
+            AguiResume approval = new AguiResume(interrupt, "resolved", Map.of("approved", true));
+
+            List<AguiEvent> failed = run(processor, input("run-2", approval));
+            assertTrue(failed.stream().anyMatch(AguiEvent.ToolCallResult.class::isInstance));
+            assertTrue(failed.stream().anyMatch(AguiEvent.RunError.class::isInstance));
+            assertEquals(List.of("call_1"), toolResultIds(model.rounds.get(1)));
+            assertEquals(List.of("call_1"), toolResultIds(conversationOf(agent)));
+
+            List<AguiEvent> next = run(processor, input("run-3", null, user("u2", "continue")));
+            assertTrue(noError(next), () -> "unexpected error after tool completion: " + next);
+            assertEquals(List.of("hello", "continue"), userTexts(conversationOf(agent)));
+            assertEquals(List.of("call_1"), toolResultIds(conversationOf(agent)));
+        }
+
+        @Test
         @DisplayName("an approval in front of the transcript reaches the agent too")
         void approvalInFrontOfTheTranscript() {
             ScriptedModel model =
