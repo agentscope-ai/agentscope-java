@@ -38,6 +38,7 @@ import io.agentscope.harness.agent.filesystem.spec.RemoteFilesystemSpec;
 import io.agentscope.harness.agent.workspace.WorkspaceManager;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.lang.reflect.Field;
 import java.net.URL;
 import java.net.URLClassLoader;
 import java.nio.file.Files;
@@ -647,6 +648,77 @@ class WorkspaceTaskRepositoryTest {
         assertNotNull(synthetic);
         assertEquals(TaskStatus.COMPLETED, synthetic.getTaskStatus());
         assertEquals("cross-node result", synthetic.getResult());
+    }
+
+    @Test
+    @DisplayName("heartbeat evicts completed tasks from the in-memory overlay maps")
+    void heartbeat_evictsCompletedTasksFromOverlayMaps() throws Exception {
+        String session = "sess-evict";
+        repo.putTask(
+                RuntimeContext.empty(),
+                "task-done",
+                "agent-y",
+                session,
+                new TaskRunSpec.LocalTaskRunSpec(() -> "done result"));
+        CountDownLatch release = new CountDownLatch(1);
+        repo.putTask(
+                RuntimeContext.empty(),
+                "task-running",
+                "agent-y",
+                session,
+                new TaskRunSpec.LocalTaskRunSpec(
+                        () -> {
+                            try {
+                                release.await(5, TimeUnit.SECONDS);
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                            }
+                            return "running result";
+                        }));
+
+        awaitCondition(
+                () -> {
+                    Optional<TaskRecord> r =
+                            workspaceManager.readTaskRecord(
+                                    RuntimeContext.empty(), "test-agent", session, "task-done");
+                    return r.isPresent() && r.get().getStatus().isTerminal();
+                });
+
+        awaitCondition(
+                () -> repo.getTask(RuntimeContext.empty(), session, "task-done").isCompleted());
+        repo.heartbeat();
+
+        // The completed task is gone from all three overlay maps; the running one stays.
+        assertEquals(1, overlayMap("localTasks").size());
+        assertEquals(1, overlayMap("localTaskSessionIds").size());
+        assertEquals(1, overlayMap("localTaskContexts").size());
+
+        // Reads still work through the authoritative workspace record.
+        BackgroundTask done = repo.getTask(RuntimeContext.empty(), session, "task-done");
+        assertNotNull(done);
+        assertEquals(TaskStatus.COMPLETED, done.getTaskStatus());
+        assertEquals("done result", done.getResult());
+
+        release.countDown();
+        awaitCondition(
+                () -> {
+                    Optional<TaskRecord> r =
+                            workspaceManager.readTaskRecord(
+                                    RuntimeContext.empty(), "test-agent", session, "task-running");
+                    return r.isPresent() && r.get().getStatus().isTerminal();
+                });
+        awaitCondition(
+                () -> repo.getTask(RuntimeContext.empty(), session, "task-running").isCompleted());
+        repo.heartbeat();
+        assertEquals(0, overlayMap("localTasks").size());
+        assertEquals(0, overlayMap("localTaskSessionIds").size());
+        assertEquals(0, overlayMap("localTaskContexts").size());
+    }
+
+    private Map<?, ?> overlayMap(String fieldName) throws Exception {
+        Field field = WorkspaceTaskRepository.class.getDeclaredField(fieldName);
+        field.setAccessible(true);
+        return (Map<?, ?>) field.get(repo);
     }
 
     @Test
