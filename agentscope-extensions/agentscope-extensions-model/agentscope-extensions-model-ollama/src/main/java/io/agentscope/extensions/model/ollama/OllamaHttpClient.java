@@ -29,9 +29,11 @@ import io.agentscope.extensions.model.ollama.dto.OllamaRequest;
 import io.agentscope.extensions.model.ollama.dto.OllamaResponse;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import reactor.core.publisher.Flux;
+import reactor.core.publisher.Mono;
 
 /**
  * HTTP client for Ollama API.
@@ -202,6 +204,9 @@ public class OllamaHttpClient {
                             .body(requestBody)
                             .build();
 
+            Mono<OllamaResponse> incompleteStream =
+                    Mono.error(
+                            () -> new OllamaHttpException("Ollama stream ended before done=true"));
             return transport.stream(httpRequest)
                     .map(
                             data -> {
@@ -224,7 +229,24 @@ public class OllamaHttpClient {
                                     return null;
                                 }
                             })
-                    .filter(response -> response != null);
+                    .filter(response -> response != null)
+                    .transformDeferred(
+                            responses -> {
+                                AtomicBoolean sawDone = new AtomicBoolean();
+                                return responses
+                                        .doOnNext(
+                                                response -> {
+                                                    if (Boolean.TRUE.equals(response.getDone())) {
+                                                        sawDone.set(true);
+                                                    }
+                                                })
+                                        .concatWith(
+                                                Mono.defer(
+                                                        () ->
+                                                                sawDone.get()
+                                                                        ? Mono.empty()
+                                                                        : incompleteStream));
+                            });
 
         } catch (JsonException e) {
             return Flux.error(new OllamaHttpException("Failed to serialize request", e));

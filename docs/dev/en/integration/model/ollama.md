@@ -39,6 +39,8 @@ OllamaChatModel model = OllamaChatModel.builder()
     .build();
 ```
 
+In streaming mode, Ollama marks the final response with `done: true`. If the HTTP response ends before that marker arrives, the model stream reports an error even if it has already delivered some text.
+
 ## Spring Boot
 
 Spring Boot applications can use the Ollama starter:
