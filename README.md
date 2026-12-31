@@ -77,7 +77,7 @@ Built for enterprise deployment requirements:
 <dependency>
     <groupId>io.agentscope</groupId>
     <artifactId>agentscope</artifactId>
-    <version>1.0.12</version>
+    <version>1.1.0-RC3</version>
 </dependency>
 ```
 
@@ -98,8 +98,8 @@ System.out.println(response.getTextContent());
 ```
 
 Use `response.getChatUsage()` to inspect [token usage](./docs/en/quickstart/key-concepts.md).
-The DashScope example above uses 1.0.12 and reports input and output totals.
-On the 1.x development branch (`1.1.0-SNAPSHOT`), `OpenAIChatModel` also exposes reasoning
+The DashScope example above reports input and output totals.
+In `1.1.0-RC3`, `OpenAIChatModel` also exposes reasoning
 and prompt cache counts when the provider reports them.
 
 For more examples, see the [documentation](https://java.agentscope.io/).

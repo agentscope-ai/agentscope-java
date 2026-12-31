@@ -31,7 +31,7 @@ class VersionTest {
         Assertions.assertNotNull(Version.VERSION, "VERSION constant should not be null");
         Assertions.assertFalse(Version.VERSION.isEmpty(), "VERSION constant should not be empty");
         Assertions.assertEquals(
-                "1.0.13-SNAPSHOT", Version.VERSION, "VERSION should match current version");
+                "1.1.0-RC3", Version.VERSION, "VERSION should match current version");
     }
 
     @Test

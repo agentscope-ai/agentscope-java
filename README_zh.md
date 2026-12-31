@@ -77,7 +77,7 @@ AgentScope 设计上能够与现有企业基础设施集成，无需大规模改
 <dependency>
     <groupId>io.agentscope</groupId>
     <artifactId>agentscope</artifactId>
-    <version>1.0.12</version>
+    <version>1.1.0-RC3</version>
 </dependency>
 ```
 
@@ -98,8 +98,8 @@ System.out.println(response.getTextContent());
 ```
 
 通过 `response.getChatUsage()` 可查看 [Token 用量](./docs/zh/quickstart/key-concepts.md)。
-上面的 DashScope 示例使用 1.0.12，可读取输入和输出 Token 总数。
-在 1.x 开发版（`1.1.0-SNAPSHOT`）中，使用 `OpenAIChatModel` 还可读取服务提供方上报的推理和提示缓存读写明细。
+上面的 DashScope 示例可读取输入和输出 Token 总数。
+在 `1.1.0-RC3` 中，使用 `OpenAIChatModel` 还可读取服务提供方上报的推理和提示缓存读写明细。
 
 更多示例请参阅[文档](https://java.agentscope.io/zh/intro.html)。
 

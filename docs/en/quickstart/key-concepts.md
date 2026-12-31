@@ -96,8 +96,8 @@ Messages returned by Agent contain additional metadata to help understand execut
 | `getGenerateReason()` | Reason for message generation, used to determine next actions |
 | `getChatUsage()` | Input/output tokens, time, and optional reasoning and prompt cache counts |
 
-The 1.x development version (`1.1.0-SNAPSHOT`) adds three getters to `ChatUsage`.
-They are unavailable in 1.0.12. With `OpenAIChatModel`, they read the following fields
+In `1.1.0-RC3`, `ChatUsage` exposes three token detail getters.
+With `OpenAIChatModel`, they read the following fields
 from OpenAI-compatible Chat Completions responses.
 
 | Method | Field in `usage` |
