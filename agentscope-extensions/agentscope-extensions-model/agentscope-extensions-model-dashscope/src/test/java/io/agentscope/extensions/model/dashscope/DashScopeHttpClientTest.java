@@ -803,12 +803,75 @@ class DashScopeHttpClientTest {
         mockServer.enqueue(
                 new MockResponse()
                         .setResponseCode(200)
-                        .setBody("data: malformed-json\\n\\n")
+                        .setBody(
+                                "data: malformed-json\n\n"
+                                    + "data:"
+                                    + " {\"request_id\":\"t\",\"output\":{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"Hi\"},\"finish_reason\":\"stop\"}]}}\n\n")
                         .setHeader("Content-Type", "text/event-stream"));
 
         DashScopeRequest request = createTestRequest("qwen-plus", "test");
 
-        StepVerifier.create(client.stream(request, null, null, null)).verifyComplete();
+        StepVerifier.create(client.stream(request, null, null, null))
+                .expectNextCount(1)
+                .verifyComplete();
+    }
+
+    @Test
+    void testStreamFailsOnPrematureEofWithoutTerminalSignal() {
+        mockServer.enqueue(
+                new MockResponse()
+                        .setResponseCode(200)
+                        .setBody(
+                                "data:"
+                                    + " {\"request_id\":\"t\",\"output\":{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"partial\"}}]}}\n\n")
+                        .setHeader("Content-Type", "text/event-stream"));
+
+        DashScopeRequest request = createTestRequest("qwen-plus", "test");
+
+        StepVerifier.create(client.stream(request, null, null, null))
+                .expectNextCount(1)
+                .expectErrorMatches(
+                        e ->
+                                e instanceof DashScopeHttpClient.DashScopeHttpException
+                                        && e.getCause() instanceof java.io.EOFException)
+                .verify();
+    }
+
+    @Test
+    void testStreamFailsOnEmptyStream() {
+        mockServer.enqueue(
+                new MockResponse()
+                        .setResponseCode(200)
+                        .setBody("")
+                        .setHeader("Content-Type", "text/event-stream"));
+
+        DashScopeRequest request = createTestRequest("qwen-plus", "test");
+
+        StepVerifier.create(client.stream(request, null, null, null))
+                .expectErrorMatches(
+                        e ->
+                                e instanceof DashScopeHttpClient.DashScopeHttpException
+                                        && e.getCause() instanceof java.io.EOFException)
+                .verify();
+    }
+
+    @Test
+    void testStreamAllowsUsageOnlyChunkAfterFinishReason() {
+        mockServer.enqueue(
+                new MockResponse()
+                        .setResponseCode(200)
+                        .setBody(
+                                "data:"
+                                    + " {\"request_id\":\"t\",\"output\":{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"Hi\"},\"finish_reason\":\"stop\"}]}}\n\n"
+                                    + "data:"
+                                    + " {\"request_id\":\"t\",\"output\":{\"choices\":[]},\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}\n\n")
+                        .setHeader("Content-Type", "text/event-stream"));
+
+        DashScopeRequest request = createTestRequest("qwen-plus", "test");
+
+        StepVerifier.create(client.stream(request, null, null, null))
+                .expectNextCount(2)
+                .verifyComplete();
     }
 
     @Test
@@ -862,7 +925,8 @@ class DashScopeHttpClientTest {
         mockServer.enqueue(
                 new MockResponse()
                         .setResponseCode(200)
-                        .setBody("{\"request_id\":\"test\",\"output\":{\"choices\":[]}}")
+                        .setBody(
+                                "{\"request_id\":\"test\",\"output\":{\"choices\":[],\"finish_reason\":\"stop\"}}")
                         .setHeader("Content-Type", "application/json"));
 
         DashScopeRequest request = createTestRequest("qwen-plus", "test");

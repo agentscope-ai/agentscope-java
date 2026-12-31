@@ -179,7 +179,9 @@ class DashScopeChatModelTest {
         mockServer.enqueue(
                 new MockResponse()
                         .setResponseCode(200)
-                        .setBody("data: {\"request_id\":\"test\",\"output\":{\"choices\":[]}}\n\n")
+                        .setBody(
+                                "data: {\"request_id\":\"test\",\"output\":{\"choices\":[]}}\n\n"
+                                        + "data: [DONE]\n\n")
                         .setHeader("Content-Type", "text/event-stream"));
 
         DashScopeChatModel chatModel =
@@ -238,7 +240,9 @@ class DashScopeChatModelTest {
         server.enqueue(
                 new MockResponse()
                         .setResponseCode(200)
-                        .setBody("data: {\"request_id\":\"test\",\"output\":{\"choices\":[]}}\n\n")
+                        .setBody(
+                                "data: {\"request_id\":\"test\",\"output\":{\"choices\":[]}}\n\n"
+                                        + "data: [DONE]\n\n")
                         .setHeader("Content-Type", "text/event-stream"));
 
         DashScopeChatModel chatModel =
@@ -1074,7 +1078,8 @@ class DashScopeChatModelTest {
                                         {
                                             "request_id": "test",
                                             "output": {
-                                                "choices": []
+                                                "choices": [],
+                                                "finish_reason": "stop"
                                             }
                                         }
                                 """)
