@@ -71,6 +71,43 @@ public class WriteFileTool {
         }
     }
 
+    private static List<String> linesWithEndings(String text) {
+        // Split after LF or a standalone CR, never between CR and LF.
+        return text.isEmpty() ? List.of() : List.of(text.split("(?<=\\n)|(?<=\\r)(?!\\n)"));
+    }
+
+    private static String endingOf(String line) {
+        if (line.endsWith("\r\n")) {
+            return "\r\n";
+        }
+        if (line.endsWith("\n") || line.endsWith("\r")) {
+            return line.substring(line.length() - 1);
+        }
+        return "";
+    }
+
+    // Replace [from, to), or insert when both indices are equal.
+    private static List<String> editLines(List<String> lines, int from, int to, String content) {
+        String separator = lines.isEmpty() ? "" : endingOf(lines.get(0));
+        if (separator.isEmpty()) {
+            separator = "\n";
+        }
+        List<String> result = new ArrayList<>(lines.subList(0, from));
+        String replacement = String.join(separator, content.lines().toList());
+        if (from == to && from < lines.size()) {
+            replacement += separator;
+        } else if (to > 0) {
+            String ending = endingOf(lines.get(to - 1));
+            if (from == to && ending.isEmpty()) {
+                replacement = separator + replacement;
+            }
+            replacement += ending;
+        }
+        result.add(replacement);
+        result.addAll(lines.subList(to, lines.size()));
+        return result;
+    }
+
     /**
      * Insert content at the specified line number in a text file.
      *
@@ -141,28 +178,12 @@ public class WriteFileTool {
 
                             // Read original lines
                             List<String> originalLines =
-                                    Files.readAllLines(path, StandardCharsets.UTF_8);
+                                    linesWithEndings(
+                                            Files.readString(path, StandardCharsets.UTF_8));
                             logger.debug(
                                     "Read {} lines from file: {}", originalLines.size(), filePath);
 
-                            List<String> newLines = new ArrayList<>();
-
-                            // Insert content at the specified line
-                            if (lineNumber == originalLines.size() + 1) {
-                                // Append to the end
-                                logger.debug(
-                                        "Appending content to end of file at line {}", lineNumber);
-                                newLines.addAll(originalLines);
-                                newLines.add(content);
-                            } else if (lineNumber <= originalLines.size()) {
-                                // Insert at the specified position
-                                logger.debug("Inserting content at line {}", lineNumber);
-                                newLines.addAll(originalLines.subList(0, lineNumber - 1));
-                                newLines.add(content);
-                                newLines.addAll(
-                                        originalLines.subList(
-                                                lineNumber - 1, originalLines.size()));
-                            } else {
+                            if (lineNumber > originalLines.size() + 1) {
                                 logger.warn(
                                         "Line number {} out of valid range [1, {}]",
                                         lineNumber,
@@ -175,7 +196,11 @@ public class WriteFileTool {
                             }
 
                             // Write the new content
-                            Files.write(path, newLines, StandardCharsets.UTF_8);
+                            List<String> newLines =
+                                    editLines(
+                                            originalLines, lineNumber - 1, lineNumber - 1, content);
+                            Files.writeString(
+                                    path, String.join("", newLines), StandardCharsets.UTF_8);
                             logger.info(
                                     "Successfully inserted content into '{}' at line {}",
                                     filePath,
@@ -304,11 +329,9 @@ public class WriteFileTool {
                                                 "Create and write %s successfully.", filePath));
                             }
 
-                            // Read the original text once and derive both the line
-                            // list and whether the file ends with a line terminator.
-                            String originalText = Files.readString(path, StandardCharsets.UTF_8);
-                            boolean originalEndsWithNewline = originalText.endsWith("\n");
-                            List<String> originalLines = originalText.lines().toList();
+                            List<String> originalLines =
+                                    linesWithEndings(
+                                            Files.readString(path, StandardCharsets.UTF_8));
                             logger.debug(
                                     "Read {} lines from existing file: {}",
                                     originalLines.size(),
@@ -368,33 +391,13 @@ public class WriteFileTool {
                                                     start, originalLines.size()));
                                 }
 
-                                // Build new content. Strip at most one trailing line
-                                // terminator from the replacement content so it cannot
-                                // survive the join as an unintended blank line; the
-                                // block below is the sole authority on the final
-                                // terminator.
-                                String strippedContent = content;
-                                if (strippedContent.endsWith("\n")) {
-                                    strippedContent =
-                                            strippedContent.substring(
-                                                    0, strippedContent.length() - 1);
-                                }
-                                List<String> newContent = new ArrayList<>();
-                                if (start > 1) {
-                                    newContent.addAll(originalLines.subList(0, start - 1));
-                                }
-                                newContent.add(strippedContent);
-                                if (end < originalLines.size()) {
-                                    newContent.addAll(
-                                            originalLines.subList(end, originalLines.size()));
-                                }
-
-                                // Write the new content, preserving the original file's
-                                // trailing line terminator so line counts stay stable.
-                                String joinedContent = String.join("\n", newContent);
-                                if (originalEndsWithNewline) {
-                                    joinedContent += "\n";
-                                }
+                                List<String> newContent =
+                                        editLines(
+                                                originalLines,
+                                                start - 1,
+                                                Math.min(end, originalLines.size()),
+                                                content);
+                                String joinedContent = String.join("", newContent);
                                 Files.writeString(path, joinedContent, StandardCharsets.UTF_8);
                                 logger.info(
                                         "Successfully replaced lines {}-{} in file: {}",
