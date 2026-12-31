@@ -314,6 +314,15 @@ public class ReasoningContext {
      *
      * @return List of all accumulated ToolUseBlocks
      */
+    /**
+     * Get the finish reason reported by the provider on the last chunk that carried one.
+     *
+     * @return finish reason (e.g. "stop", "length"), or null if never reported
+     */
+    public String getFinishReason() {
+        return finishReason;
+    }
+
     public List<ToolUseBlock> getAllAccumulatedToolCalls() {
         return toolCallsAcc.getAllAccumulatedToolCalls();
     }
