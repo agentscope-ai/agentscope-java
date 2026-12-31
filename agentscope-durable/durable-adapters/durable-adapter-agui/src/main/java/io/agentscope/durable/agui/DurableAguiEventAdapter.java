@@ -41,6 +41,7 @@ public final class DurableAguiEventAdapter {
     private final Map<String, StringBuilder> messageText = new HashMap<>();
     private final Set<String> tools = new HashSet<>();
     private boolean runClosed;
+    private boolean runOpened;
 
     public List<AguiEvent> map(SessionStreamEvent event) {
         Objects.requireNonNull(event);
@@ -81,11 +82,13 @@ public final class DurableAguiEventAdapter {
         if ("run.started".equals(event.type())) {
             var start = new AguiEvent.RunStarted(threadId, require(runId, "runId"));
             runClosed = false;
+            runOpened = true;
             return List.of(start);
         }
         if (runClosed) return List.of();
         return switch (event.type()) {
             case "run.ended" -> runEnded(event);
+            case "run.lost" -> runLost(event);
             case "step.started" ->
                     List.of(
                             new AguiEvent.StepStarted(
@@ -156,6 +159,10 @@ public final class DurableAguiEventAdapter {
 
     private List<AguiEvent> runEnded(PublicEvent event) {
         String runId = require(event.runId(), "runId");
+        if (!runOpened) {
+            closeRun();
+            return List.of();
+        }
         String status = event.data().path("status").asText();
         AguiEvent terminal;
         if ("FAILED".equals(status) || "LOST".equals(status)) {
@@ -179,11 +186,38 @@ public final class DurableAguiEventAdapter {
                                     ? null
                                     : new AguiEvent.RunFinishedInterruptOutcome(interrupts));
         }
+        closeRun();
+        return List.of(terminal);
+    }
+
+    /**
+     * Closes a run whose owner went away.
+     *
+     * <p>A lost run is taken over rather than finished failing - the run that replaces it starts
+     * right after it - and AG-UI treats {@code RUN_ERROR} as absolutely terminal: a client that
+     * receives one refuses every later event, including the next run's {@code RUN_STARTED}. So a
+     * lost run has to be closed with {@code RUN_FINISHED}, or the rest of the thread stops being
+     * renderable at all.
+     */
+    private List<AguiEvent> runLost(PublicEvent event) {
+        if (!runOpened) return List.of();
+        var terminal = new AguiEvent.RunFinished(event.threadId(), require(event.runId(), "runId"));
+        closeRun();
+        return List.of(terminal);
+    }
+
+    /**
+     * Marks the run closed and drops the buffers its events filled.
+     *
+     * <p>A run that was lost before it ever started never opened one, and AG-UI rejects a terminal
+     * frame that no {@code RUN_STARTED} preceded.
+     */
+    private void closeRun() {
         runClosed = true;
+        runOpened = false;
         messages.clear();
         messageText.clear();
         tools.clear();
-        return List.of(terminal);
     }
 
     private static AguiEvent.Interrupt interrupt(JsonNode interaction) {

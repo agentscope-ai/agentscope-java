@@ -26,6 +26,7 @@ import io.agentscope.durable.DurableTypes.SessionKey;
 import io.agentscope.durable.DurableTypes.ToolOutputDelta;
 import io.agentscope.durable.EventStreamOptions.EventDeltaType;
 import io.agentscope.durable.SessionStreamEvent;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
@@ -141,6 +142,57 @@ class DurableAguiEventAdapterTest {
                             .get(0)
                             .getRunId());
         }
+    }
+
+    @Test
+    void aReplayOfALostRunAndItsTakeoverEmitsAWellFormedRunSequence() {
+        var stream = new DurableAguiEventAdapter();
+        var frames = new ArrayList<AguiEvent>();
+        frames.addAll(stream.committed(event("run.started", "run-1", Map.of())));
+        frames.addAll(stream.committed(event("run.lost", "run-1", Map.of("status", "LOST"))));
+        frames.addAll(stream.committed(event("run.started", "run-2", Map.of())));
+        frames.addAll(stream.committed(event("run.ended", "run-2", Map.of("status", "COMPLETED"))));
+
+        assertEquals(
+                List.of(
+                        "RUN_STARTED:run-1",
+                        "RUN_FINISHED:run-1",
+                        "RUN_STARTED:run-2",
+                        "RUN_FINISHED:run-2"),
+                frames.stream().map(f -> f.getType() + ":" + f.getRunId()).toList());
+    }
+
+    @Test
+    void settlementStaysOutOfALostRun() {
+        var stream = new DurableAguiEventAdapter();
+        stream.committed(event("run.started", "run", Map.of()));
+        stream.committed(event("run.lost", "run", Map.of("status", "LOST")));
+
+        for (String tail : List.of("turn.succeeded", "turn.cancelled", "turn.failed"))
+            assertEquals(List.of(), stream.committed(event(tail, null, Map.of())));
+        assertEquals(
+                List.of(),
+                stream.committed(
+                        event(
+                                "tool.call.updated",
+                                "run",
+                                Map.of("callId", "tool", "status", "SUCCEEDED"))));
+    }
+
+    @Test
+    void aRunLostBeforeItStartedClosesNothing() {
+        var stream = new DurableAguiEventAdapter();
+        assertEquals(List.of(), stream.committed(event("run.prepared", "run", Map.of())));
+        assertEquals(
+                List.of(), stream.committed(event("run.lost", "run", Map.of("status", "LOST"))));
+    }
+
+    @Test
+    void aRunThatEndedBeforeItStartedClosesNothing() {
+        var stream = new DurableAguiEventAdapter();
+        assertEquals(
+                List.of(),
+                stream.committed(event("run.ended", "run", Map.of("status", "COMPLETED"))));
     }
 
     @Test
