@@ -226,7 +226,7 @@ HarnessAgent agent = HarnessAgent.builder()
 | `additionalRunArgs(String...)` | Extra `docker run` arguments | none |
 | `snapshotSpec(SandboxSnapshotSpec)` | Snapshot strategy | `NoopSnapshotSpec` (no snapshots) |
 | `workspaceSpec(WorkspaceSpec)` | Workspace mount rules | default |
-| `executionGuard(SandboxExecutionGuard)` | Concurrency guard for AGENT / GLOBAL scope | none |
+| `executionGuard(SandboxExecutionGuard)` | Serialize calls that share an isolation key | Shared `defaultInProcess()` guard with a 30-minute wait limit |
 | `workspaceProjectionEnabled(boolean)` | Enable host → sandbox static asset projection | `true` |
 | `workspaceProjectionRoots(List)` | Root paths included in projection | `AGENTS.md`, `skills`, `subagents`, `knowledge`, `.skills-cache` |
 
@@ -322,7 +322,7 @@ HarnessAgent agent = HarnessAgent.builder()
 | `isolationScope(IsolationScope)` | Isolation dimension | store-specific (defaults to `USER`) |
 | `releasePolicy(SandboxReleasePolicy)` | Post-call release policy (`DELETE` destroys after each call; `RETAIN` keeps live instances across calls on Docker, Kubernetes, E2B, and AgentRun) | `DELETE` |
 | `snapshotSpec(SandboxSnapshotSpec)` | Snapshot strategy | `NoopSnapshotSpec` |
-| `executionGuard(SandboxExecutionGuard)` | Concurrency serialization guard for shared isolation keys, including same-key `RETAIN` calls | none |
+| `executionGuard(SandboxExecutionGuard)` | Serialize calls that share an isolation key | Shared `defaultInProcess()` guard with a 30-minute wait limit |
 | `workspaceProjectionEnabled(boolean)` | Project static assets from host to sandbox | `true` |
 | `workspaceProjectionRoots(List)` | Root paths to include in projection | `AGENTS.md`, `skills`, `subagents`, `knowledge`, `.skills-cache` |
 
@@ -491,7 +491,7 @@ Both mode 1 (shared store) and mode 2 (sandbox) use the same `IsolationScope` co
 
 ### Concurrency in sandbox mode
 
-`IsolationScope` in sandbox mode is **sequential-reuse** sharing, not live-instance sharing. Concurrent calls at the same scope key each get their own running container; at call end, the last-written snapshot wins. Use `executionGuard(SandboxExecutionGuard)` whenever concurrent callers can share a scope key: it is required for same-key `RETAIN`, and useful for `AGENT` / `GLOBAL` state shared across calls.
+Harness serializes calls to the same sandbox slot within one JVM by default. The next call acquires the slot after the previous call finishes cleanup and saves its state. With `RETAIN`, subsequent calls can reuse the running sandbox. Use a distributed guard when multiple JVMs share a slot.
 
 ### Example: scope combinations for different business needs
 

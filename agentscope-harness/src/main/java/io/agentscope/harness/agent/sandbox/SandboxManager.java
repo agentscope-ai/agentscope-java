@@ -19,6 +19,7 @@ import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.harness.agent.sandbox.snapshot.SandboxSnapshotSpec;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -148,16 +149,8 @@ public class SandboxManager {
 
         SandboxLease lease = SandboxLease.noop();
         if (scopeKey.isPresent()) {
-            // The persisted slot key and the guard key differ for USER scope: the slot is
-            // sandbox/user/{agentId}/{userId}, so the guard must discriminate by agent too.
-            // Otherwise a subagent spawned inside its parent's call window would request the
-            // key its parent holds for the whole call and deadlock.
-            SandboxIsolationKey guardKey = scopeKey.get().forExecutionGuard(agentId);
-            log.debug(
-                    "[sandbox] Acquiring execution guard for scope {} (guard key {})",
-                    scopeKey.get(),
-                    guardKey);
-            lease = executionGuard.tryEnter(guardKey);
+            // USER slots are scoped by agent. Reentrancy and acquisition must agree.
+            lease = enterGuard(scopeKey.get().forExecutionGuard(agentId), runtimeContext);
         }
 
         try {
@@ -233,6 +226,40 @@ public class SandboxManager {
             throw e;
         }
     }
+
+    private SandboxLease enterGuard(SandboxIsolationKey key, RuntimeContext ctx)
+            throws InterruptedException {
+        // Custom guards own their lease and reentrancy semantics.
+        if (!(executionGuard instanceof InProcessSandboxExecutionGuard) || ctx == null) {
+            return executionGuard.tryEnter(key);
+        }
+        HeldSlot parent = ctx.get(HeldSlot.class);
+        for (HeldSlot slot = parent; slot != null; slot = slot.parent()) {
+            if (slot.guard() == executionGuard
+                    && slot.key().equals(key)
+                    && !slot.released().get()) {
+                throw new SandboxReentrantExecutionException(key);
+            }
+        }
+        SandboxLease acquired = executionGuard.tryEnter(key);
+        HeldSlot current = new HeldSlot(executionGuard, key, parent, new AtomicBoolean());
+        ctx.put(HeldSlot.class, current);
+        return () -> {
+            if (current.released().compareAndSet(false, true)) {
+                if (ctx.get(HeldSlot.class) == current) {
+                    ctx.put(HeldSlot.class, parent);
+                }
+                acquired.close();
+            }
+        };
+    }
+
+    // Derived contexts inherit ancestors, but each sibling extends only its own chain.
+    private record HeldSlot(
+            SandboxExecutionGuard guard,
+            SandboxIsolationKey key,
+            HeldSlot parent,
+            AtomicBoolean released) {}
 
     /**
      * Keeps workspace continuity when a failed resume falls through to a fresh create: points

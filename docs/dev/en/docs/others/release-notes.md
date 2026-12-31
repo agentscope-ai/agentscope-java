@@ -8,6 +8,12 @@ This page tracks per-version changes for AgentScope Java 2.0. For the overall mi
 
 ---
 
+## Unreleased
+
+- Harness now serializes calls to a shared sandbox slot within one JVM by default. The wait limit is 30 minutes. Configure a distributed guard when replicas share state.
+
+---
+
 ## 2.0.4
 
 > Status: Release draft (prepared on 2026-10-08)
