@@ -405,6 +405,8 @@ task backend inspection follows the actual backend path at each layer; file I/O 
 original filesystem wrappers. Listed paths remain readable through those wrappers whether route
 prefixes include a leading slash or not.
 
+For each subagent task summary, `WorkspaceTaskRepository` reads the session task file once and filters out results already delivered to the parent. Custom repositories can override `TaskRepository.listTaskSummary` to fetch tasks and delivery flags in one read.
+
 Background task state is written by default to `workspace/agents/<parentAgentId>/tasks/<sessionId>.json`. So:
 
 - In shared-store mode (multi-replica) any node can read task state;
