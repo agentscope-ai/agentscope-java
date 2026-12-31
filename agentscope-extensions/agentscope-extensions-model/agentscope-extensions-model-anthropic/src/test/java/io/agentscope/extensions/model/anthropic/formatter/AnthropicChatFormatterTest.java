@@ -750,4 +750,23 @@ class AnthropicChatFormatterTest extends AnthropicFormatterTestBase {
                         .asToolResult()
                         .toolUseId());
     }
+
+    @Test
+    void assistantHintSeparatesNeighboringText() {
+        var message =
+                Msg.builder()
+                        .role(MsgRole.ASSISTANT)
+                        .content(
+                                TextBlock.builder().text("before").build(),
+                                new io.agentscope.core.message.HintBlock("h", "hint"),
+                                TextBlock.builder().text("after").build())
+                        .build();
+        var result = formatter.format(List.of(message));
+        assertEquals(
+                List.of("before", "hint", "after"),
+                result.stream()
+                        .map(m -> m.content().asContentBlockParams().get(0).asText().text())
+                        .toList());
+        assertEquals(3, message.getContent().size());
+    }
 }

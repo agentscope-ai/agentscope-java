@@ -483,3 +483,7 @@ How messages are stored and persisted
 AgentEvent is a typed live event; SessionEvent is an immutable durable fact, not a one-to-one copy. Standard execution exposes agentId/sessionId/turnId/runId through event.getExecution(). runId matches native executionRunId. Forwarded children keep their own identity. Live event IDs, native seq and public SSE cursors remain independent; receiving a live event is not a commit acknowledgment.
 
 A logical turn may span multiple executions. AgentEndEvent only ends the current invocation. See [Session operations, events and recovery](/dev/en/docs/harness/session-log).
+
+## Assistant hints in chat history
+
+OpenAI Chat and Anthropic Chat formatters send each assistant `HintBlock` separately from surrounding text. History stays unchanged. An explicit cache breakpoint follows the last segment only. Messages containing tool calls or results stay intact to preserve tool exchanges.

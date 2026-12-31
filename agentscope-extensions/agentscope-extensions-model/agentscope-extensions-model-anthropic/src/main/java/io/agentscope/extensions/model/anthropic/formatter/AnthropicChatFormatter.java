@@ -42,7 +42,7 @@ public class AnthropicChatFormatter extends AnthropicBaseFormatter {
     @Override
     public List<MessageParam> doFormat(List<Msg> msgs) {
         if (!AnthropicFormatterCacheHooks.usesRequestScopedCacheControl(this)) {
-            return messageConverter.convert(msgs);
+            return messageConverter.convert(splitAssistantHints(msgs));
         }
         return formatWithCacheControl(msgs, null, 0);
     }
@@ -58,7 +58,8 @@ public class AnthropicChatFormatter extends AnthropicBaseFormatter {
     private List<MessageParam> formatWithCacheControl(
             List<Msg> msgs, GenerateOptions options, int reservedMarkers) {
         List<Boolean> cacheDirectives = new ArrayList<>();
-        List<MessageParam> formatted = messageConverter.convert(msgs, cacheDirectives);
+        List<MessageParam> formatted =
+                messageConverter.convert(splitAssistantHints(msgs), cacheDirectives);
         return applyCacheControlPolicy(formatted, cacheDirectives, options, reservedMarkers);
     }
 

@@ -949,4 +949,21 @@ class OpenAIChatFormatterTest {
             assertEquals("call_1", formatted.get(5).getToolCallId());
         }
     }
+
+    @Test
+    void assistantHintSeparatesNeighboringText() {
+        var message =
+                Msg.builder()
+                        .role(MsgRole.ASSISTANT)
+                        .content(
+                                TextBlock.builder().text("before").build(),
+                                new io.agentscope.core.message.HintBlock("h", "hint"),
+                                TextBlock.builder().text("after").build())
+                        .build();
+        var result = formatter.format(List.of(message));
+        assertEquals(
+                List.of("before", "hint", "after"),
+                result.stream().map(m -> m.getContentAsString()).toList());
+        assertEquals(3, message.getContent().size());
+    }
 }
