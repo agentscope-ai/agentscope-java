@@ -43,6 +43,10 @@ import org.slf4j.LoggerFactory;
  * <p>Implements {@link AgentStateStore} with zero inline SQL — every statement is sourced
  * from the dialect via {@link BoundSql}.
  *
+ * <p>State rows are keyed by a slot id of the form {@code <user>:<sessionId>}, and the first
+ * {@code :} is the separator. A {@code :} or {@code %} inside the user id is percent-encoded in
+ * the slot id; a user id without either character keeps the slot id of earlier versions.
+ *
  * @author shanhongyu
  */
 public class JdbcAgentStateStore implements AgentStateStore {
@@ -374,8 +378,8 @@ public class JdbcAgentStateStore implements AgentStateStore {
 
     @Override
     public Set<String> listSessionIds(String userId) {
-        String userSegment = normalizeUser(userId);
-        String prefix = userSegment + ":";
+        String user = userSegment(userId);
+        String prefix = user + ":";
 
         // Escape LIKE wildcards (_ and %) plus the escape char itself so session IDs that
         // merely resemble the user prefix (e.g. a real user "u_anon_x" vs. the anonymous
@@ -559,7 +563,21 @@ public class JdbcAgentStateStore implements AgentStateStore {
         if (sessionId == null || sessionId.isBlank()) {
             throw new IllegalArgumentException("sessionId must not be blank");
         }
-        return normalizeUser(userId) + ":" + sessionId;
+        return userSegment(userId) + ":" + sessionId;
+    }
+
+    /**
+     * Returns the user part of a slot id. The first {@code :} of a slot id separates the user
+     * from the session, so a {@code :} inside the user id is percent-encoded; {@code %} is encoded
+     * as well, which keeps the encoding apart from user ids that merely look encoded. A user id
+     * without either character is used as is.
+     */
+    private static String userSegment(String userId) {
+        String user = normalizeUser(userId);
+        if (user.indexOf('%') < 0 && user.indexOf(':') < 0) {
+            return user;
+        }
+        return user.replace("%", "%25").replace(":", "%3A");
     }
 
     private static void validateSlotId(String slotId) {
