@@ -18,10 +18,12 @@ package io.agentscope.core.tool.mcp;
 import io.agentscope.core.message.AudioBlock;
 import io.agentscope.core.message.Base64Source;
 import io.agentscope.core.message.ContentBlock;
+import io.agentscope.core.message.DataBlock;
 import io.agentscope.core.message.ImageBlock;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.URLSource;
+import io.agentscope.core.message.VideoBlock;
 import io.agentscope.core.util.JsonUtils;
 import io.modelcontextprotocol.spec.McpSchema;
 import java.util.ArrayList;
@@ -68,9 +70,18 @@ public class McpContentConverter {
             return ToolResultBlock.error(errorMsg);
         }
 
-        // Convert successful result: content blocks + structured content (if present)
+        // Convert successful result: content blocks + structured content (if present).
+        // Skip structuredContent when a non-blank TextBlock already carries the
+        // human-readable rendering, otherwise the same payload is duplicated.
         List<ContentBlock> contentBlocks = new ArrayList<>(convertContentList(mcpResult.content()));
-        if (mcpResult.structuredContent() != null) {
+        boolean hasTextBlock =
+                contentBlocks.stream()
+                        .anyMatch(
+                                block ->
+                                        block instanceof TextBlock textBlock
+                                                && textBlock.getText() != null
+                                                && !textBlock.getText().isBlank());
+        if (mcpResult.structuredContent() != null && !hasTextBlock) {
             contentBlocks.add(
                     TextBlock.builder().text(toJson(mcpResult.structuredContent())).build());
         }
@@ -211,12 +222,14 @@ public class McpContentConverter {
         if (resource instanceof McpSchema.TextResourceContents textResource) {
             return TextBlock.builder().text(textResource.text()).build();
         } else if (resource instanceof McpSchema.BlobResourceContents blobResource) {
-            // Convert blob to image if mime type indicates image
-            String mimeType = blobResource.mimeType();
-            if (mimeType != null && mimeType.startsWith("image/")) {
-                Base64Source source = new Base64Source(mimeType, blobResource.blob());
-                return new ImageBlock(source);
-            } else {
+            // Preserve the binary payload for every MIME type instead of
+            // degrading non-image blobs to placeholder text.
+            String mimeType =
+                    blobResource.mimeType() != null
+                            ? blobResource.mimeType()
+                            : "application/octet-stream";
+            String blob = blobResource.blob();
+            if (blob == null || blob.isEmpty()) {
                 return TextBlock.builder()
                         .text(
                                 "[Binary resource: "
@@ -226,6 +239,15 @@ public class McpContentConverter {
                                         + "]")
                         .build();
             }
+            Base64Source source = new Base64Source(mimeType, blob);
+            if (mimeType.startsWith("image/")) {
+                return new ImageBlock(source);
+            } else if (mimeType.startsWith("audio/")) {
+                return new AudioBlock(source);
+            } else if (mimeType.startsWith("video/")) {
+                return new VideoBlock(source);
+            }
+            return DataBlock.builder().source(source).name(blobResource.uri()).build();
         }
 
         return TextBlock.builder().text("[Unknown resource type]").build();
