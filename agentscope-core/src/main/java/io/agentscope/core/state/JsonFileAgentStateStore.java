@@ -66,8 +66,10 @@ import reactor.core.scheduler.Schedulers;
  * </pre>
  *
  * <p>{@code safe(...)} keeps the literal string when it matches
- * {@code ^[a-zA-Z0-9_\-.]+$}; otherwise it is Base64-URL encoded (no padding) so the
- * filesystem accepts it.
+ * {@code ^[a-zA-Z0-9_\-.]+$} and does not end with a dot; otherwise it is Base64-URL encoded (no
+ * padding) so the filesystem accepts it. A segment ending with a dot is never a literal name:
+ * {@code .} and {@code ..} resolve to the current and the parent directory everywhere, and
+ * Windows strips trailing dots from any other name, so {@code abc.} would alias {@code abc}.
  *
  * <p>Features: atomic file operations, UTF-8 encoding, graceful handling of missing
  * sessions, hash-based append-or-rewrite for list state.
@@ -530,7 +532,7 @@ public class JsonFileAgentStateStore implements AgentStateStore {
     }
 
     private static String safeSegment(String value) {
-        if (SAFE_FILENAME_PATTERN.matcher(value).matches()) {
+        if (SAFE_FILENAME_PATTERN.matcher(value).matches() && !value.endsWith(".")) {
             return value;
         }
         return Base64.getUrlEncoder()
