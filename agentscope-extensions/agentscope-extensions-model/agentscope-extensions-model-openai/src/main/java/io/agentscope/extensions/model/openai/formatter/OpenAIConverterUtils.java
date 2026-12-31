@@ -18,6 +18,7 @@ package io.agentscope.extensions.model.openai.formatter;
 import io.agentscope.core.message.Base64Source;
 import io.agentscope.core.message.Source;
 import io.agentscope.core.message.URLSource;
+import java.util.Locale;
 
 /**
  * Utility class for OpenAI message and conversation conversion.
@@ -59,8 +60,12 @@ public final class OpenAIConverterUtils {
         }
     }
 
+    static boolean isAudioMediaType(String mediaType) {
+        return mediaType.regionMatches(true, 0, "audio/", 0, "audio/".length());
+    }
+
     /**
-     * Detect audio format from media type.
+     * Detect audio format from media type, ignoring case.
      *
      * @param mediaType The media type (e.g., "audio/wav")
      * @return The format string (e.g., "wav")
@@ -69,13 +74,14 @@ public final class OpenAIConverterUtils {
         if (mediaType == null) {
             return "mp3";
         }
-        if (mediaType.contains("wav")) {
+        String normalized = mediaType.toLowerCase(Locale.ROOT);
+        if (normalized.contains("wav")) {
             return "wav";
-        } else if (mediaType.contains("mp3")) {
+        } else if (normalized.contains("mp3")) {
             return "mp3";
-        } else if (mediaType.contains("opus")) {
+        } else if (normalized.contains("opus")) {
             return "opus";
-        } else if (mediaType.contains("flac")) {
+        } else if (normalized.contains("flac")) {
             return "flac";
         } else {
             return "mp3";

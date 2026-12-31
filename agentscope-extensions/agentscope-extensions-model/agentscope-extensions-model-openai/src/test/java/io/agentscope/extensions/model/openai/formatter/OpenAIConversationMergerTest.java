@@ -173,7 +173,7 @@ class OpenAIConversationMergerTest {
         List<Msg> messages = new ArrayList<>();
 
         Base64Source audioSource =
-                Base64Source.builder().data("SGVsbG8gV29ybGQ=").mediaType("audio/wav").build();
+                Base64Source.builder().data("SGVsbG8gV29ybGQ=").mediaType("AUDIO/Wav").build();
 
         AudioBlock audioBlock = AudioBlock.builder().source(audioSource).build();
 
@@ -188,9 +188,13 @@ class OpenAIConversationMergerTest {
 
         assertNotNull(result);
         assertEquals("user", result.getRole());
+        assertTrue(result.isMultimodal());
         assertTrue(
-                result.isMultimodal() || result.getContentAsString() != null,
-                "Should handle base64 audio");
+                result.getContentAsList().stream()
+                        .anyMatch(
+                                part ->
+                                        part.getInputAudio() != null
+                                                && "wav".equals(part.getInputAudio().getFormat())));
     }
 
     @Test
