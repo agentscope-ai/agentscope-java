@@ -134,6 +134,8 @@ Both `agent_spawn` and `agent_send` accept the optional boolean `wake_on_complet
 
 When `asyncToolTimeout` offloads a call, a subagent's acceptance or timeout-promotion receipt stays available in the inbox. The subagent's terminal result owns the wakeup. Another tool in the same batch can still wake the session. Custom task repositories using the five-argument completion callback should pass back the task's submission `RuntimeContext`. Repositories restoring tasks can persist the policy and pass it to the six-argument callback.
 
+Before each reasoning step, `InboxMiddleware` reads the workspace inbox, stale tool records and background completions on Reactor’s `boundedElastic` scheduler. The agent waits for these reads before calling the model, leaving the subscribing event loop free to handle other requests.
+
 For Durable execution, list workers with `SubagentDeclaration.async(...)` on a `HarnessAgent.definition(...)` and register the root. The host installs the Job tools and can recover interrupted work. See [Durable Harness](/dev/en/docs/durable/applications/super-agent#detached-jobs).
 
 With a shared workspace bus, upgrade the dispatchers and the Harness processes that read the completion inbox before upgrading the processes that publish completions. Existing wakeup queue entries are still drained during the upgrade.

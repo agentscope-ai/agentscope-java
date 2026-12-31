@@ -132,6 +132,8 @@ HarnessAgent.builder()
 
 当 `asyncToolTimeout` 将调用转入后台时，子 Agent 的受理回执或同步超时转后台回执仍可从收件箱读取，由子任务终态结果决定是否唤醒。同一批次里的其他工具仍可唤醒会话。使用五参数完成回调的自定义仓库应传回任务提交时的 `RuntimeContext`。支持任务恢复的仓库可持久化策略，并通过六参数回调传入。
 
+每次推理前，`InboxMiddleware` 会在 Reactor 的 `boundedElastic` 调度器上读取工作区收件箱、超时工具记录和后台完成记录。Agent 会等待读取完成再调用模型，发起订阅的事件循环可以继续处理其他请求。
+
 在 Durable 模式下，用 `SubagentDeclaration.async(...)` 在 `HarnessAgent.definition(...)` 上声明 Worker，向运行时注册根定义即可安装 Job 工具并支持恢复。参见 [Durable Harness](/dev/zh/docs/durable/applications/super-agent#独立运行的-job)。
 
 使用共享工作区总线时，先升级调度器和读取完成收件箱的 Harness 进程，再升级发布完成结果的进程。升级期间仍会处理旧唤醒队列中的记录。

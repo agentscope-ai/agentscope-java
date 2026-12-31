@@ -173,6 +173,8 @@ public class InboxMiddleware implements HarnessRuntimeMiddleware {
                         staleHints,
                         carriedTaskHints,
                         messageBus.backgroundCompletions(ctx.getUserId(), sessionId, maxDrainCount))
+                // The workspace bus and async tool registry read files on subscription.
+                .subscribeOn(Schedulers.boundedElastic())
                 .flatMapMany(
                         tuple -> {
                             List<Msg> taskHints = tuple.getT3();

@@ -35,8 +35,10 @@ import io.agentscope.core.state.AgentState;
 import io.agentscope.core.state.InMemoryAgentStateStore;
 import io.agentscope.harness.agent.HarnessAgent;
 import io.agentscope.harness.agent.bus.MessageBus;
+import io.agentscope.harness.agent.bus.WorkspaceAsyncToolRegistry;
 import io.agentscope.harness.agent.bus.WorkspaceMessageBus;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -45,6 +47,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import reactor.core.publisher.Flux;
+import reactor.core.scheduler.Schedulers;
 
 class InboxMiddlewareTest {
 
@@ -77,6 +80,39 @@ class InboxMiddlewareTest {
 
         assertNotNull(events);
         assertTrue(events.isEmpty());
+    }
+
+    @Test
+    void workspaceReadsStayOffTheNonBlockingSubscriberThread() {
+        var fs =
+                new LocalFilesystem(tempDir, true, 10) {
+                    @Override
+                    public boolean exists(RuntimeContext context, String path) {
+                        assertFalse(Schedulers.isInNonBlockingThread(), path);
+                        return super.exists(context, path);
+                    }
+                };
+        var workspaceBus = new WorkspaceMessageBus(fs, "/bus");
+        workspaceBus.inboxPush("session-1", Map.of("id", "h1", "hint", "Ready")).block();
+        var inbox =
+                new InboxMiddleware(
+                        workspaceBus,
+                        100,
+                        new WorkspaceAsyncToolRegistry(fs, "/registry"),
+                        Duration.ofMinutes(10));
+
+        var events =
+                inbox.onReasoning(
+                                stubAgent(),
+                                ctx,
+                                new ReasoningInput(List.of(), List.of(), null),
+                                next -> Flux.empty())
+                        .subscribeOn(Schedulers.parallel())
+                        .collectList()
+                        .block(Duration.ofSeconds(10));
+
+        assertEquals(1, events.size());
+        assertEquals("Ready", ((HintBlockEvent) events.get(0)).getHint());
     }
 
     @Test
