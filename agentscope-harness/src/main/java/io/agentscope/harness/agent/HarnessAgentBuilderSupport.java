@@ -340,6 +340,9 @@ final class HarnessAgentBuilderSupport {
         final boolean capturedDisableMemoryHooks = b.disableMemoryHooks;
         final var capturedWebHttpClient = b.webHttpClient;
         final boolean capturedDisableSessionPersistence = b.disableSessionPersistence;
+        final boolean capturedDisableTranscript = b.disableTranscript;
+        final var capturedTranscriptStore = b.transcriptStore;
+        final String capturedTranscriptTenant = b.transcriptTenant;
         final boolean capturedDisableWorkspaceContext = b.disableWorkspaceContext;
         final boolean capturedPlanModeEnabled = b.planModeEnabled;
         final boolean capturedPlanModeAllowShell = b.planModeAllowShell;
@@ -396,6 +399,9 @@ final class HarnessAgentBuilderSupport {
             if (capturedDisableMemoryHooks) sub.disableMemoryHooks();
             if (capturedWebHttpClient != null) sub.webHttpClient(capturedWebHttpClient);
             if (capturedDisableSessionPersistence) sub.disableSessionPersistence();
+            if (capturedDisableTranscript) sub.disableTranscript();
+            if (capturedTranscriptStore != null) sub.transcriptStore(capturedTranscriptStore);
+            if (capturedTranscriptTenant != null) sub.transcriptTenant(capturedTranscriptTenant);
             if (capturedDisableWorkspaceContext) sub.disableWorkspaceContext();
             configurePlanMode(
                     sub, capturedPlanModeEnabled, capturedPlanModeAllowShell, capturedPlanFileDir);
@@ -462,6 +468,9 @@ final class HarnessAgentBuilderSupport {
         final boolean capturedDisableMemoryHooks = b.disableMemoryHooks;
         final var capturedWebHttpClient = b.webHttpClient;
         final boolean capturedDisableSessionPersistence = b.disableSessionPersistence;
+        final boolean capturedDisableTranscript = b.disableTranscript;
+        final var capturedTranscriptStore = b.transcriptStore;
+        final String capturedTranscriptTenant = b.transcriptTenant;
         final boolean capturedPlanModeEnabled = b.planModeEnabled;
         final boolean capturedPlanModeAllowShell = b.planModeAllowShell;
         final String capturedPlanFileDir = b.planFileDir;
@@ -566,6 +575,9 @@ final class HarnessAgentBuilderSupport {
             if (capturedDisableMemoryHooks) sub.disableMemoryHooks();
             if (capturedWebHttpClient != null) sub.webHttpClient(capturedWebHttpClient);
             if (capturedDisableSessionPersistence) sub.disableSessionPersistence();
+            if (capturedDisableTranscript) sub.disableTranscript();
+            if (capturedTranscriptStore != null) sub.transcriptStore(capturedTranscriptStore);
+            if (capturedTranscriptTenant != null) sub.transcriptTenant(capturedTranscriptTenant);
             configurePlanMode(
                     sub, capturedPlanModeEnabled, capturedPlanModeAllowShell, capturedPlanFileDir);
 
