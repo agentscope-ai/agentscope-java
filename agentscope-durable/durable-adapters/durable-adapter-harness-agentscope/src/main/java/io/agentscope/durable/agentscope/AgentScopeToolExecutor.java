@@ -98,7 +98,8 @@ public final class AgentScopeToolExecutor implements Executor {
         if (!(target instanceof ObjectNode object)
                 || object.has("kind") && !"native".equals(object.path("kind").textValue()))
             throw new IllegalArgumentException("Expected native tool target metadata");
-        var nativeTarget = object.deepCopy().put("kind", "native");
+        var nativeTarget =
+                object.deepCopy().put("kind", "native").put("readOnly", tool.isReadOnly());
         return new ToolBinding(tool.getName(), version, executor, schema(tool), nativeTarget);
     }
 
@@ -118,6 +119,13 @@ public final class AgentScopeToolExecutor implements Executor {
             throw new DurableException(
                     DurableException.Code.INCOMPATIBLE,
                     "Native tool schema differs from frozen binding");
+        var target = binding.target();
+        if ("native".equals(target.path("kind").textValue())
+                && tool.getClass() != SchemaOnlyTool.class
+                && tool.isReadOnly() != target.path("readOnly").booleanValue())
+            throw new DurableException(
+                    DurableException.Code.INCOMPATIBLE,
+                    "Native tool read-only declaration differs from frozen binding");
     }
 
     @SuppressWarnings("unchecked")
@@ -132,8 +140,11 @@ public final class AgentScopeToolExecutor implements Executor {
                             && target.has("server")
                             && target.has("tool")
                             && descriptor.isObject();
-            var hint = descriptor.path("annotations").path("readOnlyHint");
-            boolean readOnly = hint.isBoolean() && hint.booleanValue();
+            boolean nativeTool = "native".equals(target.path("kind").textValue());
+            boolean readOnly =
+                    mcp
+                            ? descriptor.path("annotations").path("readOnlyHint").booleanValue()
+                            : nativeTool && target.path("readOnly").booleanValue();
             if (existing != null) {
                 verifySchema(binding, existing);
                 if (existing instanceof RoutedMcpTool
@@ -142,7 +153,8 @@ public final class AgentScopeToolExecutor implements Executor {
                             DurableException.Code.INCOMPATIBLE,
                             "MCP permission hint differs from frozen binding");
                 // Preserve the permission checks of native tools and custom implementations.
-                if (!mcp || existing.getClass() != SchemaOnlyTool.class) continue;
+                if (existing.getClass() != SchemaOnlyTool.class) continue;
+                if (!mcp && (!nativeTool || existing.isReadOnly() == readOnly)) continue;
             }
             var schema = binding.schema();
             var builder =
@@ -156,11 +168,12 @@ public final class AgentScopeToolExecutor implements Executor {
             if (schema.hasNonNull("strict")) builder.strict(schema.get("strict").asBoolean());
             if (schema.hasNonNull("deferLoading"))
                 builder.deferLoading(schema.get("deferLoading").asBoolean());
-            if (mcp) {
-                var tool = new RoutedMcpTool(builder.build(), readOnly);
-                if (existing == null) toolkit.registerAgentTool(tool);
-                else toolkit.replaceAgentTool(tool);
-            } else toolkit.registerSchema(builder.build());
+            var tool =
+                    mcp
+                            ? new RoutedMcpTool(builder.build(), readOnly)
+                            : new SchemaOnlyTool(builder.build(), readOnly);
+            if (existing == null) toolkit.registerAgentTool(tool);
+            else toolkit.replaceAgentTool(tool);
         }
     }
 

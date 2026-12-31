@@ -111,8 +111,13 @@ public class PlanModeMiddleware implements HarnessRuntimeMiddleware {
                     + " (file writes, installs, git commit, rm, mv, network side effects, etc.)"
                     + " until the plan is approved.";
 
+    @FunctionalInterface
+    private interface ReadOnlyResolver {
+        boolean isReadOnly(Agent agent, RuntimeContext ctx, String name);
+    }
+
     private final PlanModeManager manager;
-    private final Predicate<String> readOnlyResolver;
+    private final ReadOnlyResolver readOnlyResolver;
     private final Set<String> additionalAllowed;
 
     /**
@@ -136,8 +141,40 @@ public class PlanModeMiddleware implements HarnessRuntimeMiddleware {
             PlanModeManager manager,
             Predicate<String> readOnlyResolver,
             Set<String> additionalAllowed) {
+        this(
+                manager,
+                (agent, ctx, name) -> readOnlyResolver != null && readOnlyResolver.test(name),
+                additionalAllowed);
+    }
+
+    /**
+     * Resolves tools at call time so plan mode sees late registrations and per-request overrides.
+     *
+     * @param manager shared plan-mode state/file coordinator
+     * @param additionalAllowed extra tool names permitted during plan mode
+     * @return middleware using the acting agent's toolkit
+     */
+    public static PlanModeMiddleware forAgentToolkit(
+            PlanModeManager manager, Set<String> additionalAllowed) {
+        return new PlanModeMiddleware(
+                manager,
+                (agent, ctx, name) -> {
+                    var toolkit = agent.getToolkit();
+                    if (toolkit == null) {
+                        return false;
+                    }
+                    var tool = toolkit.getTool(name, ctx.getToolRequestConfig());
+                    return tool != null && tool.isReadOnly();
+                },
+                additionalAllowed);
+    }
+
+    private PlanModeMiddleware(
+            PlanModeManager manager,
+            ReadOnlyResolver readOnlyResolver,
+            Set<String> additionalAllowed) {
         this.manager = manager;
-        this.readOnlyResolver = readOnlyResolver != null ? readOnlyResolver : name -> false;
+        this.readOnlyResolver = readOnlyResolver;
         this.additionalAllowed =
                 additionalAllowed == null || additionalAllowed.isEmpty()
                         ? Set.of()
@@ -215,7 +252,7 @@ public class PlanModeMiddleware implements HarnessRuntimeMiddleware {
         List<ToolUseBlock> allowed = new ArrayList<>();
         List<ToolUseBlock> denied = new ArrayList<>();
         for (ToolUseBlock call : input.toolCalls()) {
-            if (isPermitted(call.getName())) {
+            if (isPermitted(agent, ctx, call.getName())) {
                 allowed.add(call);
             } else {
                 denied.add(call);
@@ -268,12 +305,12 @@ public class PlanModeMiddleware implements HarnessRuntimeMiddleware {
         return deniedFlux.concatWith(next.apply(new ActingInput(allowed)));
     }
 
-    private boolean isPermitted(String toolName) {
+    private boolean isPermitted(Agent agent, RuntimeContext ctx, String toolName) {
         if (toolName == null) {
             return false;
         }
         return ALWAYS_ALLOWED.contains(toolName)
                 || additionalAllowed.contains(toolName)
-                || readOnlyResolver.test(toolName);
+                || readOnlyResolver.isReadOnly(agent, ctx, toolName);
     }
 }

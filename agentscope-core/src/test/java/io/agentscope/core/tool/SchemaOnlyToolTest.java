@@ -16,6 +16,7 @@
 package io.agentscope.core.tool;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -74,6 +75,15 @@ class SchemaOnlyToolTest {
         assertNotNull(schemaOnlyTool.getParameters());
         assertEquals("object", schemaOnlyTool.getParameters().get("type"));
         assertEquals(Boolean.TRUE, schemaOnlyTool.getStrict());
+    }
+
+    @Test
+    void readOnlyRequiresAnExplicitHostDeclaration() {
+        assertFalse(schemaOnlyTool.isReadOnly());
+        var lookup = new SchemaOnlyTool(testSchema, true);
+        assertTrue(lookup.isReadOnly());
+        assertTrue(lookup.isExternalTool());
+        assertEquals(testSchema.getStrict(), lookup.getStrict());
     }
 
     @Test

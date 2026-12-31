@@ -57,6 +57,7 @@ import io.agentscope.core.message.ToolExecutionDetails;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolResultState;
 import io.agentscope.core.message.ToolUseBlock;
+import io.agentscope.core.middleware.ActingInput;
 import io.agentscope.core.middleware.MiddlewareBase;
 import io.agentscope.core.middleware.ModelCallInput;
 import io.agentscope.core.model.ChatResponse;
@@ -74,8 +75,12 @@ import io.agentscope.core.permission.PermissionRule;
 import io.agentscope.core.state.EvidenceBinding;
 import io.agentscope.core.state.InMemoryAgentStateStore;
 import io.agentscope.core.state.TaskVerification;
+import io.agentscope.core.tool.SchemaOnlyTool;
+import io.agentscope.core.tool.Tool;
 import io.agentscope.core.tool.ToolBase;
 import io.agentscope.core.tool.ToolCallParam;
+import io.agentscope.core.tool.ToolMergeMode;
+import io.agentscope.core.tool.ToolRequestConfig;
 import io.agentscope.core.tool.Toolkit;
 import io.agentscope.core.util.JsonUtils;
 import io.agentscope.durable.DelegatedJobExecutor;
@@ -138,6 +143,7 @@ import io.agentscope.extensions.durable.jdbc.LocalBackend;
 import io.agentscope.harness.agent.HarnessAgent;
 import io.agentscope.harness.agent.filesystem.remote.RemoteFilesystem;
 import io.agentscope.harness.agent.memory.compaction.CompactionConfig;
+import io.agentscope.harness.agent.middleware.PlanModeMiddleware;
 import io.agentscope.harness.agent.subagent.SubagentDeclaration;
 import java.math.BigDecimal;
 import java.math.BigInteger;
@@ -179,6 +185,85 @@ class AgentScopeAdapterTest {
      * turn completes.
      */
     private static final Duration TURN_DEADLINE = Duration.ofSeconds(30);
+
+    static final class NativeTools {
+        @Tool(readOnly = true)
+        public String lookup() {
+            return "value";
+        }
+
+        @Tool
+        public String update() {
+            return "updated";
+        }
+    }
+
+    @Test
+    void planModeUsesFrozenNativeToolFlagsAfterHarnessBuild() {
+        var hands = new Toolkit();
+        hands.registerTool(new NativeTools());
+        var lookup = AgentScopeToolExecutor.onHands(hands, "lookup", "v1", "hands");
+        var update = AgentScopeToolExecutor.onHands(hands, "update", "v1", "hands");
+        try (var harness =
+                HarnessAgent.builder()
+                        .name("planner")
+                        .model(new ScriptedModel(false))
+                        .workspace(directory)
+                        .enablePlanMode()
+                        .build()) {
+            // Durable installs the frozen schemas on the Brain after building the Harness.
+            var brain = harness.getToolkit();
+            AgentScopeToolExecutor.registerSchemas(brain, List.of(lookup, update));
+            assertTrue(brain.isExternalTool("lookup"));
+            assertTrue(brain.getTool("lookup").isReadOnly());
+            assertFalse(brain.getTool("update").isReadOnly());
+
+            var agent = harness.getDelegate();
+            var plan =
+                    agent.getMiddlewares().stream()
+                            .filter(PlanModeMiddleware.class::isInstance)
+                            .map(PlanModeMiddleware.class::cast)
+                            .findFirst()
+                            .orElseThrow();
+            var state = agent.getAgentState("user", "session");
+            state.setReplyId("reply");
+            state.getPlanModeContext().setPlanActive(true);
+            var ctx =
+                    RuntimeContext.builder()
+                            .agentState(state)
+                            .userId("user")
+                            .sessionId("session")
+                            .build();
+            var read = new ToolUseBlock("r", "lookup", Map.of());
+            var write = new ToolUseBlock("w", "update", Map.of());
+            var admitted = new ArrayList<ToolUseBlock>();
+            plan.onActing(
+                            agent,
+                            ctx,
+                            new ActingInput(List.of(read, write)),
+                            allowed -> {
+                                admitted.addAll(allowed.toolCalls());
+                                return Flux.empty();
+                            })
+                    .blockLast();
+            assertEquals(List.of(read), admitted);
+
+            // A request-local replacement must not inherit the backend tool's read-only flag.
+            var replacement = new SchemaOnlyTool("lookup", "External lookup", Map.of());
+            ctx.setToolRequestConfig(
+                    new ToolRequestConfig(
+                            Map.of("lookup", replacement), ToolMergeMode.MERGE_EXTERNAL_PRIORITY));
+            plan.onActing(
+                            agent,
+                            ctx,
+                            new ActingInput(List.of(read)),
+                            allowed -> {
+                                throw new AssertionError(
+                                        "Plan mode admitted an unmarked replacement");
+                            })
+                    .blockLast();
+        }
+    }
 
     static final class ScriptedModel implements Model {
         final List<List<Msg>> inputs = new CopyOnWriteArrayList<>();
