@@ -1569,4 +1569,63 @@ class McpClientManagerTest {
                 registeredTool[0].getTitle(),
                 "a server that sends no title leaves the pre-existing fallback to the name");
     }
+
+    @Test
+    void testRegisterMcpClient_CancelledRefreshDuringPublishRetainsCommittedToolInClaim()
+            throws Exception {
+        ToolRegistry registry = new ToolRegistry();
+        ToolGroupManager groups = new ToolGroupManager();
+        CountDownLatch onSecondTool = new CountDownLatch(1);
+        CountDownLatch releaseSecondTool = new CountDownLatch(1);
+        McpClientManager managerUnderTest =
+                new McpClientManager(
+                        registry,
+                        groups,
+                        (tool, groupName, clientName, presetParams) -> {
+                            if ("second".equals(tool.getName())) {
+                                onSecondTool.countDown();
+                                awaitCallbackRelease(releaseSecondTool);
+                            }
+                            registry.registerTool(
+                                    tool.getName(),
+                                    tool,
+                                    new RegisteredToolFunction(tool, null, clientName));
+                        });
+
+        McpClientWrapper wrapper = mock(McpClientWrapper.class);
+        when(wrapper.getName()).thenReturn("refresh-cancel-client");
+        when(wrapper.initialize()).thenReturn(Mono.empty());
+        McpSchema.Tool searchV1 = remoteToolMock("search");
+        when(wrapper.listTools()).thenReturn(Mono.just(List.of(searchV1)));
+        managerUnderTest.registerMcpClient(wrapper).block();
+        AgentTool initialSearch = registry.getTool("search");
+
+        // Refresh replaces "search" with searchV2, then pauses on "second" while dispose() runs.
+        Sinks.One<List<McpSchema.Tool>> refreshTools = Sinks.one();
+        when(wrapper.listTools()).thenReturn(refreshTools.asMono());
+        Disposable refreshSub = managerUnderTest.registerMcpClient(wrapper).subscribe();
+        McpSchema.Tool searchV2 = remoteToolMock("search");
+        McpSchema.Tool second = remoteToolMock("second");
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        Future<?> publishFuture =
+                executor.submit(() -> refreshTools.tryEmitValue(List.of(searchV2, second)));
+        try {
+            assertTrue(onSecondTool.await(10, TimeUnit.SECONDS));
+            refreshSub.dispose();
+        } finally {
+            releaseSecondTool.countDown();
+            try {
+                publishFuture.get(10, TimeUnit.SECONDS);
+            } finally {
+                executor.shutdownNow();
+            }
+        }
+
+        assertSame(initialSearch, registry.getTool("search"));
+        assertNull(registry.getTool("second"));
+        assertEquals(
+                List.of(initialSearch),
+                retainedClaimTools(managerUnderTest, "refresh-cancel-client"));
+        verify(wrapper, never()).close();
+    }
 }

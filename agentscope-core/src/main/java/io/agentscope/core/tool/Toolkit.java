@@ -35,7 +35,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import java.util.stream.Stream;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -103,12 +106,7 @@ public class Toolkit {
         this.schemaProvider = new ToolSchemaProvider(toolRegistry, groupManager);
         this.metaToolFactory = new MetaToolFactory(groupManager, toolRegistry);
         this.mcpClientManager =
-                new McpClientManager(
-                        toolRegistry,
-                        groupManager,
-                        (tool, groupName, mcpClientName, presetParameters) ->
-                                registerAgentTool(
-                                        tool, groupName, null, mcpClientName, presetParameters));
+                new McpClientManager(toolRegistry, groupManager, this::registerMcpTool);
 
         // Create executor based on configuration
         if (config != null && config.hasCustomExecutor()) {
@@ -242,6 +240,28 @@ public class Toolkit {
         registerAgentTool(tool, groupName, extendedModel, mcpClientName, presetParameters, false);
     }
 
+    private void registerMcpTool(
+            AgentTool tool,
+            String groupName,
+            String mcpClientName,
+            Map<String, Object> presetParameters,
+            BooleanSupplier canPublish,
+            AtomicReference<McpClientManager.DisplacedBinding> displacedOut) {
+        AtomicReference<ToolGroupManager.GroupTransition> groupTransition =
+                new AtomicReference<>(ToolGroupManager.GroupTransition.NONE);
+        RegisteredToolFunction previous =
+                registerAgentTool(
+                        tool,
+                        groupName,
+                        null,
+                        mcpClientName,
+                        presetParameters,
+                        false,
+                        canPublish,
+                        groupTransition::set);
+        displacedOut.set(new McpClientManager.DisplacedBinding(previous, groupTransition.get()));
+    }
+
     /** Shared registration path for annotated tools, direct tools, schemas, MCP and subagents. */
     private void registerAgentTool(
             AgentTool tool,
@@ -250,6 +270,26 @@ public class Toolkit {
             String mcpClientName,
             Map<String, Object> presetParameters,
             boolean allowReplace) {
+        registerAgentTool(
+                tool,
+                groupName,
+                extendedModel,
+                mcpClientName,
+                presetParameters,
+                allowReplace,
+                null,
+                null);
+    }
+
+    private RegisteredToolFunction registerAgentTool(
+            AgentTool tool,
+            String groupName,
+            ExtendedModel extendedModel,
+            String mcpClientName,
+            Map<String, Object> presetParameters,
+            boolean allowReplace,
+            BooleanSupplier canPublish,
+            Consumer<ToolGroupManager.GroupTransition> onGroupTransition) {
         if (tool == null) {
             throw new IllegalArgumentException("AgentTool cannot be null");
         }
@@ -265,16 +305,50 @@ public class Toolkit {
         RegisteredToolFunction registered =
                 new RegisteredToolFunction(tool, extendedModel, mcpClientName, presetParameters);
 
-        toolRegistry.registerTool(
-                toolName,
-                tool,
-                registered,
-                allowReplace,
-                () -> {
-                    if (groupName != null) {
-                        groupManager.addToolToGroup(groupName, toolName);
-                    }
-                });
+        RegisteredToolFunction displaced;
+        synchronized (ToolGroupManager.lockFor(groupManager)) {
+            displaced =
+                    toolRegistry.registerTool(
+                            toolName,
+                            tool,
+                            registered,
+                            allowReplace,
+                            existing -> {
+                                if (canPublish != null && !canPublish.getAsBoolean()) {
+                                    throw new IllegalStateException(
+                                            "MCP client '"
+                                                    + mcpClientName
+                                                    + "' was removed or cancelled while its"
+                                                    + " registration was in flight");
+                                }
+                                boolean replaceMcpGroup =
+                                        !allowReplace
+                                                && mcpClientName != null
+                                                && existing != null
+                                                && mcpClientName.equals(
+                                                        existing.getMcpClientName());
+                                ToolGroupManager.GroupTransition transition =
+                                        groupManager.transitionRegistrationGroup(
+                                                toolName,
+                                                existing == null
+                                                        ? null
+                                                        : existing.getRegistrationGroup(),
+                                                groupName,
+                                                !replaceMcpGroup,
+                                                () -> {
+                                                    if (existing != null) {
+                                                        existing.markRemoved();
+                                                    }
+                                                });
+                                registered.setRegistrationGroup(transition.targetGroup());
+                                if (onGroupTransition != null) {
+                                    onGroupTransition.accept(
+                                            existing == null
+                                                    ? ToolGroupManager.GroupTransition.NONE
+                                                    : transition);
+                                }
+                            });
+        }
 
         // system = exempt from trimming; INFO audit trail, framework and business tools alike.
         if (tool.isSystem()) {
@@ -287,6 +361,7 @@ public class Toolkit {
                 "Registered tool '{}' in group '{}'",
                 toolName,
                 groupName != null ? groupName : "ungrouped");
+        return displaced;
     }
 
     /** Returns current bindings backed by an annotated object of exactly the given class. */
@@ -497,12 +572,8 @@ public class Toolkit {
         Stream<ToolSchema> backend =
                 config.hidesBackend()
                         ? Stream.<ToolSchema>empty()
-                        : schemaProvider.getToolSchemas(activeGroups).stream()
-                                .filter(s -> !config.overrides(s.getName()))
-                                .filter(
-                                        s ->
-                                                surface == null
-                                                        || isToolGranted(s.getName(), surface));
+                        : schemaProvider.getToolSchemas(activeGroups, surface).stream()
+                                .filter(s -> !config.overrides(s.getName()));
         List<ToolSchema> schemas =
                 Stream.concat(
                                 backend,
@@ -510,17 +581,6 @@ public class Toolkit {
                                         .map(Toolkit::externalToolSchema))
                         .toList();
         return surface != null ? rewriteMetaToolSchema(schemas, config, surface) : schemas;
-    }
-
-    /**
-     * @param toolName the backend tool name
-     * @param surface the per-request grant set (non-null)
-     * @return {@code true} when the tool passes the grant layer; a missing registry entry
-     *     counts as denied (trimmed = non-existent)
-     */
-    private boolean isToolGranted(String toolName, CapabilitySurface surface) {
-        AgentTool tool = toolRegistry.getTool(toolName);
-        return tool != null && surface.allowsTool(tool, groupManager.getGroupsOfTool(toolName));
     }
 
     /** Maps an external (schema-only) tool to its composed schema; never grant-trimmed. */
@@ -1174,9 +1234,12 @@ public class Toolkit {
                     "Tool deletion is disabled - ignoring removal of tool groups: {}", groupNames);
             return;
         }
-        Set<String> toolsToRemove = groupManager.removeToolGroups(groupNames);
-        // Remove tools from registry
-        toolRegistry.removeTools(toolsToRemove);
+        synchronized (ToolGroupManager.lockFor(groupManager)) {
+            Set<String> toolsToRemove =
+                    groupManager.removeToolGroups(groupNames, toolRegistry::removeTool);
+            // Remove tools from registry
+            toolRegistry.removeTools(toolsToRemove);
+        }
     }
 
     /**
@@ -1321,14 +1384,24 @@ public class Toolkit {
         Objects.requireNonNull(excludedTools, "excludedTools");
         Toolkit copy = new Toolkit(this.config);
 
-        // Share tool instances (stateless/thread-safe); copy registry metadata into the target.
-        this.toolRegistry.copyTo(copy.toolRegistry);
+        // Deep-copy tool groups and registry metadata under one group snapshot so a binding
+        // retired or rolled back concurrently is never copied without its group memberships.
+        this.groupManager.copyTo(
+                copy.groupManager,
+                () ->
+                        this.toolRegistry.copyTo(
+                                copy.toolRegistry,
+                                sourceGroup ->
+                                        sourceGroup != null
+                                                        && this.groupManager.getToolGroup(
+                                                                        sourceGroup.getName())
+                                                                == sourceGroup
+                                                ? copy.groupManager.getToolGroup(
+                                                        sourceGroup.getName())
+                                                : null));
         for (AgentTool tool : excludedTools) {
             copy.toolRegistry.removeToolIfSame(tool.getName(), tool);
         }
-
-        // Deep-copy tool groups and activation flags for isolated group state.
-        this.groupManager.copyTo(copy.groupManager);
 
         // The framework meta tool captures its owner's group manager; bind it to the copy.
         if (registeredMetaTool != null

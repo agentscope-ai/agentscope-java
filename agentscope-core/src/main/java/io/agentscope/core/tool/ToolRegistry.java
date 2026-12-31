@@ -22,6 +22,10 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
+import java.util.function.UnaryOperator;
 
 /**
  * Stores each tool and its metadata in one registration. Per-name atomic updates prevent
@@ -65,6 +69,16 @@ class ToolRegistry {
             RegisteredToolFunction registered,
             boolean allowReplaceExisting,
             Runnable updateGroups) {
+        registerTool(
+                toolName, tool, registered, allowReplaceExisting, existing -> updateGroups.run());
+    }
+
+    RegisteredToolFunction registerTool(
+            String toolName,
+            AgentTool tool,
+            RegisteredToolFunction registered,
+            boolean allowReplaceExisting,
+            Consumer<RegisteredToolFunction> updateGroups) {
         if (toolName == null || toolName.isBlank()) {
             throw new IllegalArgumentException("Tool name cannot be null or blank");
         }
@@ -75,6 +89,7 @@ class ToolRegistry {
             throw new IllegalArgumentException(
                     "Registration metadata must wrap the tool being registered");
         }
+        AtomicReference<RegisteredToolFunction> displaced = new AtomicReference<>();
         registeredTools.compute(
                 toolName,
                 (name, existingRegistration) -> {
@@ -88,9 +103,11 @@ class ToolRegistry {
                         throw new IllegalStateException(
                                 duplicateRegistrationMessage(toolName, existing, tool, registered));
                     }
-                    updateGroups.run();
+                    updateGroups.accept(existingRegistration);
+                    displaced.set(existingRegistration);
                     return registered;
                 });
+        return displaced.get();
     }
 
     /**
@@ -190,7 +207,7 @@ class ToolRegistry {
             return null;
         }
         RegisteredToolFunction registration = registeredTools.get(name);
-        return registration == null ? null : registration.getTool();
+        return registration == null || registration.isRemoved() ? null : registration.getTool();
     }
 
     /**
@@ -203,7 +220,13 @@ class ToolRegistry {
         if (name == null || name.isBlank()) {
             return null;
         }
-        return registeredTools.get(name);
+        RegisteredToolFunction registration = registeredTools.get(name);
+        return registration == null || registration.isRemoved() ? null : registration;
+    }
+
+    /** Returns {@code true} when {@code expected} is still the live, non-removed registration. */
+    boolean isCurrentRegistration(String name, RegisteredToolFunction expected) {
+        return expected != null && !expected.isRemoved() && getRegisteredTool(name) == expected;
     }
 
     /**
@@ -212,7 +235,14 @@ class ToolRegistry {
      * @return Set of tool names
      */
     Set<String> getToolNames() {
-        return new HashSet<>(registeredTools.keySet());
+        Set<String> names = new HashSet<>();
+        registeredTools.forEach(
+                (name, registration) -> {
+                    if (!registration.isRemoved()) {
+                        names.add(name);
+                    }
+                });
+        return names;
     }
 
     /**
@@ -221,7 +251,14 @@ class ToolRegistry {
      * @return Map of tool name to RegisteredToolFunction
      */
     Map<String, RegisteredToolFunction> getAllRegisteredTools() {
-        return new ConcurrentHashMap<>(registeredTools);
+        Map<String, RegisteredToolFunction> visible = new ConcurrentHashMap<>();
+        registeredTools.forEach(
+                (name, registration) -> {
+                    if (!registration.isRemoved()) {
+                        visible.put(name, registration);
+                    }
+                });
+        return visible;
     }
 
     /**
@@ -234,7 +271,10 @@ class ToolRegistry {
         if (toolName == null || toolName.isBlank()) {
             throw new IllegalArgumentException("Tool name cannot be null or blank");
         }
-        registeredTools.remove(toolName);
+        RegisteredToolFunction removed = registeredTools.remove(toolName);
+        if (removed != null) {
+            removed.markRemoved();
+        }
     }
 
     /**
@@ -252,7 +292,7 @@ class ToolRegistry {
         return removeToolIfSame(toolName, expected, () -> {});
     }
 
-    /** Runs binding cleanup before another registration can reuse the name. */
+    /** Hides the binding before running cleanup so readers never observe it mid-removal. */
     boolean removeToolIfSame(String toolName, AgentTool expected, Runnable cleanup) {
         AtomicBoolean removed = new AtomicBoolean(false);
         registeredTools.computeIfPresent(
@@ -261,11 +301,37 @@ class ToolRegistry {
                     if (registration.getTool() != expected) {
                         return registration;
                     }
+                    registration.markRemoved();
                     cleanup.run();
                     removed.set(true);
                     return null;
                 });
         return removed.get();
+    }
+
+    /**
+     * Atomically hides the current binding and restores {@code replacement} when {@code expected}
+     * is still bound, or unlinks the binding when {@code restoreGroups} declines restoration.
+     */
+    boolean replaceToolIfSame(
+            String toolName,
+            AgentTool expected,
+            RegisteredToolFunction replacement,
+            BooleanSupplier restoreGroups) {
+        Objects.requireNonNull(replacement, "replacement cannot be null");
+        Objects.requireNonNull(replacement.getTool(), "replacement tool cannot be null");
+        AtomicBoolean handled = new AtomicBoolean(false);
+        registeredTools.computeIfPresent(
+                toolName,
+                (name, registration) -> {
+                    if (registration.getTool() != expected) {
+                        return registration;
+                    }
+                    handled.set(true);
+                    registration.markRemoved();
+                    return restoreGroups.getAsBoolean() ? replacement : null;
+                });
+        return handled.get();
     }
 
     /**
@@ -287,16 +353,20 @@ class ToolRegistry {
      * @param target The target registry to copy tools to
      */
     void copyTo(ToolRegistry target) {
+        copyTo(target, UnaryOperator.identity());
+    }
+
+    void copyTo(ToolRegistry target, UnaryOperator<ToolGroup> groupMapper) {
         target.externalExecution.addAll(externalExecution);
         registeredTools.forEach(
-                (toolName, registration) ->
+                (toolName, registration) -> {
+                    if (!registration.isRemoved()) {
                         target.registerTool(
                                 toolName,
                                 registration.getTool(),
-                                new RegisteredToolFunction(
-                                        registration.getTool(),
-                                        registration.getExtendedModel(),
-                                        registration.getMcpClientName(),
-                                        registration.getPresetParameters())));
+                                registration.copy(
+                                        groupMapper.apply(registration.getRegistrationGroup())));
+                    }
+                });
     }
 }

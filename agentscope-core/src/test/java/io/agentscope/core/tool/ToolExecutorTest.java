@@ -670,8 +670,9 @@ class ToolExecutorTest {
     }
 
     @Test
-    @DisplayName("Should execute without preset parameters when registration metadata is absent")
-    void shouldExecuteWhenRegisteredMetadataIsAbsent() {
+    @DisplayName("Should reject backend tool call when registration metadata has disappeared")
+    void shouldRejectWhenRegisteredMetadataIsAbsent() {
+        AtomicInteger invocations = new AtomicInteger();
         AgentTool echoTool =
                 new AgentTool() {
                     @Override
@@ -691,6 +692,7 @@ class ToolExecutorTest {
 
                     @Override
                     public Mono<ToolResultBlock> callAsync(ToolCallParam param) {
+                        invocations.incrementAndGet();
                         return Mono.just(
                                 ToolResultBlock.text("value: " + param.getInput().get("value")));
                     }
@@ -729,7 +731,12 @@ class ToolExecutorTest {
                         .block(TIMEOUT);
 
         assertNotNull(result, "Result should not be null");
-        assertEquals("value: caller_value", extractFirstText(result));
+        assertEquals(ToolResultState.ERROR, result.getState());
+        assertEquals(
+                ToolErrorKind.NOT_FOUND.getValue(),
+                result.getMetadata().get(ToolErrorMetadata.METADATA_ERROR_KIND),
+                "Backend call without current registration metadata must be rejected");
+        assertEquals(0, invocations.get(), "Backend tool must not be invoked without metadata");
     }
 
     @Test

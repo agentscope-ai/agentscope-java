@@ -18,6 +18,7 @@ package io.agentscope.core.tool;
 import java.util.HashSet;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Represents a named group of tools with activation state.
@@ -43,7 +44,7 @@ public class ToolGroup {
 
     private final String name;
     private final String description;
-    private boolean active;
+    private volatile boolean active;
     private final ToolGroupScope scope;
     private final Set<String> tools; // Tool names in this group
 
@@ -96,7 +97,9 @@ public class ToolGroup {
         this.description = description != null ? description : "";
         this.active = active;
         this.scope = scope;
-        this.tools = new HashSet<>(tools);
+        Set<String> concurrentTools = ConcurrentHashMap.newKeySet();
+        concurrentTools.addAll(tools);
+        this.tools = concurrentTools;
         this.system = system;
     }
 

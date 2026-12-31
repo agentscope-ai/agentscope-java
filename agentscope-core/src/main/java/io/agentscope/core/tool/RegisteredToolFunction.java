@@ -30,8 +30,10 @@ class RegisteredToolFunction {
     private final AgentTool tool;
     private final ExtendedModel extendedModel; // null if no extensions
     private final String mcpClientName; // null for non-MCP tools
+    private volatile ToolGroup registrationGroup; // null when registered ungrouped
     private volatile Map<String, Object>
             presetParameters; // preset parameters for context injection
+    private volatile boolean removed;
 
     /**
      * Normalizes preset parameters map to ensure non-null return.
@@ -100,6 +102,33 @@ class RegisteredToolFunction {
      */
     public String getMcpClientName() {
         return mcpClientName;
+    }
+
+    ToolGroup getRegistrationGroup() {
+        return registrationGroup;
+    }
+
+    void setRegistrationGroup(ToolGroup registrationGroup) {
+        this.registrationGroup = registrationGroup;
+    }
+
+    void markRemoved() {
+        this.removed = true;
+    }
+
+    boolean isRemoved() {
+        return removed;
+    }
+
+    RegisteredToolFunction copy() {
+        return copy(registrationGroup);
+    }
+
+    RegisteredToolFunction copy(ToolGroup mappedGroup) {
+        RegisteredToolFunction copied =
+                new RegisteredToolFunction(tool, extendedModel, mcpClientName, presetParameters);
+        copied.setRegistrationGroup(mappedGroup);
+        return copied;
     }
 
     /**
