@@ -69,6 +69,25 @@ class JacksonJsonCodecTest {
         }
     }
 
+    /** Immutable value object: no default constructor, no @JsonCreator (#4813). */
+    static class ImmutableTrip {
+        private final String city;
+        private final int days;
+
+        public ImmutableTrip(String city, int days) {
+            this.city = city;
+            this.days = days;
+        }
+
+        public String getCity() {
+            return city;
+        }
+
+        public int getDays() {
+            return days;
+        }
+    }
+
     @BeforeEach
     void setUp() {
         codec = new JacksonJsonCodec();
@@ -288,5 +307,25 @@ class JacksonJsonCodecTest {
 
         assertEquals(value.length(), deserialized.name.length());
         assertEquals(value, deserialized.name);
+    }
+
+    @Test
+    void convertsImmutableValueObjectFromMap() {
+        // Tool arguments arrive as a Map; an immutable parameter type must bind from it
+        // instead of failing with "argument type mismatch" (#4813).
+        ImmutableTrip trip =
+                codec.convertValue(Map.of("city", "Kyoto", "days", 3), ImmutableTrip.class);
+
+        assertEquals("Kyoto", trip.getCity());
+        assertEquals(3, trip.getDays());
+    }
+
+    @Test
+    void deserializesImmutableValueObjectFromJson() {
+        ImmutableTrip trip =
+                codec.fromJson("{\"city\":\"Kyoto\",\"days\":3}", ImmutableTrip.class);
+
+        assertEquals("Kyoto", trip.getCity());
+        assertEquals(3, trip.getDays());
     }
 }
