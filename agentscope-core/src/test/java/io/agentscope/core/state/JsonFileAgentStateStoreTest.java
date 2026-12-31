@@ -511,6 +511,22 @@ class JsonFileAgentStateStoreTest {
     }
 
     @Test
+    void appendAfterUnterminatedRecordKeepsRecordsSeparate(@TempDir Path tempDir)
+            throws IOException {
+        JsonFileAgentStateStore store = new JsonFileAgentStateStore(tempDir);
+        TestState first = new TestState("first", 1);
+        store.save(null, "session1", "memory_messages", List.of(first));
+        Path listFile = findListFile(tempDir);
+        Files.writeString(listFile, Files.readString(listFile).stripTrailing());
+
+        List<TestState> updated = List.of(first, new TestState("second", 2));
+        store.save(null, "session1", "memory_messages", updated);
+
+        assertEquals(2, Files.readAllLines(listFile).size());
+        assertEquals(updated, store.getList(null, "session1", "memory_messages", TestState.class));
+    }
+
+    @Test
     @DisplayName("Should delete every file of a key and keep the other keys")
     void deleteKeyRemovesStateListAndHash(@TempDir Path tempDir) throws IOException {
         JsonFileAgentStateStore store = new JsonFileAgentStateStore(tempDir);

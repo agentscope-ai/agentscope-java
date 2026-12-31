@@ -17,6 +17,8 @@ en_link: /dev/en/integration/session/overview
 - `sessionId`——非空、非空白，标识一次会话 / session。
 - `userId`——可空。`null` 表示匿名 / 单租户调用方（CLI、测试等）。
 
+`JsonFileAgentStateStore` 以 JSON Lines 格式保存列表，每行一条记录。如果最后一条记录没有换行符，存储器会在追加新记录前补上换行符。
+
 ## AgentStateStore 与 Thread 日志
 
 本页是 `AgentStateStore` 接口参考。启用日志时，`HarnessAgent` 通过
