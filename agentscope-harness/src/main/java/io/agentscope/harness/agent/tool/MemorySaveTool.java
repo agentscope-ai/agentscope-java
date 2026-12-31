@@ -21,6 +21,7 @@ import io.agentscope.core.message.ToolErrorMetadata;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.tool.Tool;
 import io.agentscope.core.tool.ToolParam;
+import io.agentscope.harness.agent.memory.compaction.CompactionConfig;
 import io.agentscope.harness.agent.workspace.WorkspaceConstants;
 import io.agentscope.harness.agent.workspace.WorkspaceManager;
 import java.time.Instant;
@@ -43,9 +44,17 @@ import java.time.format.DateTimeFormatter;
 public class MemorySaveTool {
 
     private final WorkspaceManager workspaceManager;
+    private final CompactionConfig.TruncateArgsConfig truncateArgsConfig;
 
     public MemorySaveTool(WorkspaceManager workspaceManager) {
+        this(workspaceManager, null);
+    }
+
+    public MemorySaveTool(
+            WorkspaceManager workspaceManager,
+            CompactionConfig.TruncateArgsConfig truncateArgsConfig) {
         this.workspaceManager = workspaceManager;
+        this.truncateArgsConfig = truncateArgsConfig;
     }
 
     @Tool(
@@ -74,6 +83,18 @@ public class MemorySaveTool {
                                             + "- [observed] Project deadline is 2026-07-01"
                                             + " (docs/plan.md)")
                     String content) {
+        ToolResultBlock placeholderError =
+                OmittedArgGuard.rejectIfPlaceholder(
+                        content,
+                        truncateArgsConfig,
+                        "memory_save",
+                        "content",
+                        WorkspaceConstants.MEMORY_MD,
+                        "Read the memory file from the workspace or restate the complete memory"
+                                + " content, then reissue memory_save with the full text.");
+        if (placeholderError != null) {
+            return placeholderError;
+        }
         if (content == null || content.isBlank()) {
             return ToolResultBlock.error("content is required")
                     .withMetadata(ToolErrorMetadata.of(ToolErrorKind.INVALID_ARGUMENT));

@@ -21,6 +21,7 @@ import io.agentscope.core.skill.AgentSkill;
 import io.agentscope.core.skill.util.SkillUtil;
 import io.agentscope.core.tool.AgentTool;
 import io.agentscope.core.tool.ToolCallParam;
+import io.agentscope.harness.agent.memory.compaction.CompactionConfig;
 import io.agentscope.harness.agent.skill.WorkspaceSkillRepository;
 import io.agentscope.harness.agent.skill.curator.SkillAuditLog;
 import io.agentscope.harness.agent.skill.curator.SkillSecurityScanner;
@@ -87,6 +88,8 @@ public class SkillManageTool implements AgentTool {
 
     private final SkillManageConfig config;
 
+    private final CompactionConfig.TruncateArgsConfig truncateArgsConfig;
+
     public SkillManageTool(
             WorkspaceSkillRepository mainRepo,
             WorkspaceSkillRepository draftsRepo,
@@ -108,11 +111,22 @@ public class SkillManageTool implements AgentTool {
             SkillManageConfig config,
             SkillUsageStore usageStore,
             SkillAuditLog auditLog) {
+        this(mainRepo, draftsRepo, config, usageStore, auditLog, null);
+    }
+
+    public SkillManageTool(
+            WorkspaceSkillRepository mainRepo,
+            WorkspaceSkillRepository draftsRepo,
+            SkillManageConfig config,
+            SkillUsageStore usageStore,
+            SkillAuditLog auditLog,
+            CompactionConfig.TruncateArgsConfig truncateArgsConfig) {
         this.mainRepo = java.util.Objects.requireNonNull(mainRepo, "mainRepo");
         this.draftsRepo = java.util.Objects.requireNonNull(draftsRepo, "draftsRepo");
         this.config = java.util.Objects.requireNonNull(config, "config");
         this.usageStore = usageStore;
         this.auditLog = auditLog;
+        this.truncateArgsConfig = truncateArgsConfig;
     }
 
     @Override
@@ -254,6 +268,10 @@ public class SkillManageTool implements AgentTool {
         if (nameErr != null) {
             return ToolResultBlock.error(nameErr);
         }
+        ToolResultBlock placeholderError = rejectOmittedArgPlaceholder(action, input, name);
+        if (placeholderError != null) {
+            return placeholderError;
+        }
         switch (action) {
             case "create":
                 return doCreate(name, stringOf(input, "content"), sessionIdOf(ctx), ctx);
@@ -288,6 +306,39 @@ public class SkillManageTool implements AgentTool {
         } catch (Exception e) {
             return null;
         }
+    }
+
+    /**
+     * Rejects write actions whose model-supplied payload echoes a history-compaction omission
+     * placeholder instead of real content. Read-side parameters ({@code old_string}) stay
+     * unguarded so the agent can still locate and repair an already-poisoned file.
+     */
+    private ToolResultBlock rejectOmittedArgPlaceholder(
+            String action, Map<String, Object> input, String name) {
+        String paramName;
+        switch (action) {
+            case "create":
+            case "edit":
+                paramName = "content";
+                break;
+            case "patch":
+                paramName = "new_string";
+                break;
+            case "write_file":
+                paramName = "file_content";
+                break;
+            default:
+                return null;
+        }
+        return OmittedArgGuard.rejectIfPlaceholder(
+                stringOf(input, paramName),
+                truncateArgsConfig,
+                NAME,
+                paramName,
+                name,
+                "Read the skill file from the workspace and reissue "
+                        + action
+                        + " with the complete content, or apply the change in smaller steps.");
     }
 
     // ---------------------------------------------------------------------

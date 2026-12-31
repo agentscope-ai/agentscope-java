@@ -15,16 +15,20 @@
  */
 package io.agentscope.harness.agent.tool;
 
+import static io.agentscope.harness.agent.tool.ToolResultAssertions.assertErrorKind;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.message.ToolErrorKind;
 import io.agentscope.core.message.ToolResultBlock;
+import io.agentscope.core.message.ToolResultState;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.tool.ToolCallParam;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
+import io.agentscope.harness.agent.memory.compaction.CompactionConfig;
 import io.agentscope.harness.agent.skill.WorkspaceSkillRepository;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -514,6 +518,183 @@ class SkillManageToolTest {
                         .block();
         assertFalse(text(r).startsWith("Error:"), text(r));
         assertFalse(Files.exists(workspace.resolve("skills/_drafts/rmf/references/note.md")));
+    }
+
+    // ---- history compaction omission placeholder guard ----
+
+    private static final String OMITTED_PLACEHOLDER =
+            "<<AGENTSCOPE_HISTORY_ARG_OMITTED original_chars=4096>> (history view only;"
+                    + " original tool call already executed)";
+
+    @Test
+    void createRejectsPlaceholderInContent() {
+        String poisoned =
+                validSkillMd("poison", "Echoed placeholder.") + "- " + OMITTED_PLACEHOLDER + "\n";
+        ToolResultBlock r =
+                toolDraftDefault
+                        .callAsync(
+                                paramOf(
+                                        args(
+                                                "action", "create",
+                                                "name", "poison",
+                                                "content", poisoned)))
+                        .block();
+        assertEquals(ToolResultState.ERROR, r.getState(), text(r));
+        assertErrorKind(r, ToolErrorKind.INVALID_ARGUMENT, "poison");
+        assertTrue(text(r).contains("history compaction omission placeholder"), text(r));
+        assertFalse(Files.exists(workspace.resolve("skills/_drafts/poison/SKILL.md")));
+    }
+
+    @Test
+    void editRejectsPlaceholderInContent() {
+        toolDraftDefault
+                .callAsync(
+                        paramOf(
+                                args(
+                                        "action", "create",
+                                        "name", "evolve",
+                                        "content", validSkillMd("evolve", "Initial."))))
+                .block();
+        String poisoned = validSkillMd("evolve", "Updated.") + "- " + OMITTED_PLACEHOLDER + "\n";
+        ToolResultBlock r =
+                toolDraftDefault
+                        .callAsync(
+                                paramOf(
+                                        args(
+                                                "action", "edit",
+                                                "name", "evolve",
+                                                "content", poisoned)))
+                        .block();
+        assertEquals(ToolResultState.ERROR, r.getState(), text(r));
+        assertErrorKind(r, ToolErrorKind.INVALID_ARGUMENT, "evolve");
+        assertTrue(text(r).contains("history compaction omission placeholder"), text(r));
+        var loaded = draftsRepo.getSkill("evolve");
+        assertEquals("Initial.", loaded.getDescription());
+        assertFalse(loaded.getSkillContent().contains("HISTORY_ARG_OMITTED"));
+    }
+
+    @Test
+    void patchRejectsPlaceholderInNewString() {
+        toolDraftDefault
+                .callAsync(
+                        paramOf(
+                                args(
+                                        "action", "create",
+                                        "name", "patchpoison",
+                                        "content", validSkillMd("patchpoison", "Patch target."))))
+                .block();
+        ToolResultBlock r =
+                toolDraftDefault
+                        .callAsync(
+                                paramOf(
+                                        args(
+                                                "action", "patch",
+                                                "name", "patchpoison",
+                                                "old_string", "Body.",
+                                                "new_string", OMITTED_PLACEHOLDER)))
+                        .block();
+        assertEquals(ToolResultState.ERROR, r.getState(), text(r));
+        assertErrorKind(r, ToolErrorKind.INVALID_ARGUMENT, "patchpoison");
+        assertTrue(text(r).contains("history compaction omission placeholder"), text(r));
+        var loaded = draftsRepo.getSkill("patchpoison");
+        assertTrue(loaded.getSkillContent().contains("Body."));
+        assertFalse(loaded.getSkillContent().contains("HISTORY_ARG_OMITTED"));
+    }
+
+    @Test
+    void patchAllowsPlaceholderInOldStringToRepairFile() {
+        String poisoned =
+                "---\nname: repair\ndescription: Repair.\n---\n# repair\n"
+                        + OMITTED_PLACEHOLDER
+                        + "\n";
+        assertTrue(draftsRepo.writeSkillFile("repair", "SKILL.md", poisoned));
+
+        ToolResultBlock r =
+                toolDraftDefault
+                        .callAsync(
+                                paramOf(
+                                        args(
+                                                "action", "patch",
+                                                "name", "repair",
+                                                "old_string", OMITTED_PLACEHOLDER,
+                                                "new_string", "Body.")))
+                        .block();
+        assertFalse(text(r).startsWith("Error:"), text(r));
+        String repaired = draftsRepo.getSkill("repair").getSkillContent();
+        assertTrue(repaired.contains("Body."));
+        assertFalse(repaired.contains("HISTORY_ARG_OMITTED"));
+    }
+
+    @Test
+    void writeFileRejectsPlaceholderInFileContent() {
+        toolDraftDefault
+                .callAsync(
+                        paramOf(
+                                args(
+                                        "action", "create",
+                                        "name", "wfpoison",
+                                        "content", validSkillMd("wfpoison", "Write target."))))
+                .block();
+        ToolResultBlock r =
+                toolDraftDefault
+                        .callAsync(
+                                paramOf(
+                                        args(
+                                                "action", "write_file",
+                                                "name", "wfpoison",
+                                                "file_path", "scripts/run.sh",
+                                                "file_content", OMITTED_PLACEHOLDER)))
+                        .block();
+        assertEquals(ToolResultState.ERROR, r.getState(), text(r));
+        assertErrorKind(r, ToolErrorKind.INVALID_ARGUMENT, "wfpoison");
+        assertTrue(text(r).contains("history compaction omission placeholder"), text(r));
+        assertFalse(Files.exists(workspace.resolve("skills/_drafts/wfpoison/scripts/run.sh")));
+    }
+
+    @Test
+    void rejectsConfiguredCustomTruncationTextButAllowsNormalContent() {
+        CompactionConfig.TruncateArgsConfig customConfig =
+                CompactionConfig.TruncateArgsConfig.builder()
+                        .truncationText("...[custom history omission marker for tests]")
+                        .build();
+        SkillManageTool customTool =
+                new SkillManageTool(
+                        mainRepo,
+                        draftsRepo,
+                        SkillManageConfig.defaults(),
+                        null,
+                        null,
+                        customConfig);
+
+        String poisoned =
+                validSkillMd("custom", "Custom marker.")
+                        + "- [custom history omission marker for tests]\n";
+        ToolResultBlock rejected =
+                customTool
+                        .callAsync(
+                                paramOf(
+                                        args(
+                                                "action", "create",
+                                                "name", "custom",
+                                                "content", poisoned)))
+                        .block();
+        assertEquals(ToolResultState.ERROR, rejected.getState(), text(rejected));
+        assertErrorKind(rejected, ToolErrorKind.INVALID_ARGUMENT, "custom");
+        assertTrue(
+                text(rejected).contains("history compaction omission placeholder"), text(rejected));
+        assertFalse(Files.exists(workspace.resolve("skills/_drafts/custom/SKILL.md")));
+
+        ToolResultBlock allowed =
+                customTool
+                        .callAsync(
+                                paramOf(
+                                        args(
+                                                "action", "create",
+                                                "name", "custom",
+                                                "content", validSkillMd("custom", "Normal."))))
+                        .block();
+        assertFalse(text(allowed).startsWith("Error:"), text(allowed));
+        assertTrue(Files.isRegularFile(workspace.resolve("skills/_drafts/custom/SKILL.md")));
     }
 
     // ---- delete ----
