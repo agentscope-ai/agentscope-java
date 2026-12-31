@@ -100,10 +100,6 @@ public class JdbcAgentStateStore implements AgentStateStore {
         validateSlotId(slotId);
         validateStateKey(key);
 
-        if (values.isEmpty()) {
-            return;
-        }
-
         String hashKey = key + HASH_KEY_SUFFIX;
 
         executeInWriteTransaction(
@@ -122,7 +118,9 @@ public class JdbcAgentStateStore implements AgentStateStore {
                                 existingCount,
                                 values.size());
                         deleteListItems(conn, slotId, key);
-                        insertItems(conn, slotId, key, values, 0);
+                        if (!values.isEmpty()) {
+                            insertItems(conn, slotId, key, values, 0);
+                        }
                         saveHash(conn, slotId, hashKey, currentHash);
                     } else if (values.size() > existingCount) {
                         // Incremental append: the stored hash matched the prefix of the
