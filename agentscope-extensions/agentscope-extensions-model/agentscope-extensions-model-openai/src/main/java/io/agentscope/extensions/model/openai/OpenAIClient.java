@@ -404,8 +404,12 @@ public class OpenAIClient {
                             .includeSseDoneMarker(true)
                             .build();
 
-            Integer choiceCount = request.getN();
-            int expectedChoices = choiceCount != null ? choiceCount : 1;
+            Number choiceCount = request.getN();
+            if (request.getExtraParams() != null
+                    && request.getExtraParams().get("n") instanceof Number extraCount) {
+                choiceCount = extraCount;
+            }
+            int expectedChoices = choiceCount != null ? choiceCount.intValue() : 1;
             return Flux.defer(() -> decodeStream(httpRequest, expectedChoices))
                     .onErrorMap(HttpTransportException.class, this::mapStreamTransportError);
         } catch (JsonException | HttpTransportException e) {
