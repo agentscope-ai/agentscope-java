@@ -25,6 +25,8 @@ import io.agentscope.core.agui.event.AguiEvent;
 import io.agentscope.core.agui.model.AguiTool;
 import io.agentscope.core.agui.model.RunAgentInput;
 import io.agentscope.core.event.AgentEndEvent;
+import io.agentscope.core.event.AgentErrorCode;
+import io.agentscope.core.event.AgentErrorEvent;
 import io.agentscope.core.event.AgentEvent;
 import io.agentscope.core.event.AgentResultEvent;
 import io.agentscope.core.event.AgentStartEvent;
@@ -45,8 +47,8 @@ import java.util.stream.Collectors;
  * Converts AgentScope lifecycle events to AG-UI run lifecycle events.
  *
  * <p>Agent start and end events are the authoritative source for normal AG-UI run lifecycle
- * messages. Suspended tool results collected from agent results are emitted as AG-UI interrupt
- * outcomes on run finish.
+ * messages. {@link AgentErrorEvent} maps to a single {@code RUN_ERROR}. Suspended tool results
+ * collected from agent results are emitted as AG-UI interrupt outcomes on run finish.
  */
 final class AgentLifecycleEventConverter implements AgentEventConverter {
 
@@ -57,12 +59,14 @@ final class AgentLifecycleEventConverter implements AgentEventConverter {
         return Set.of(
                 AgentStartEvent.class,
                 AgentEndEvent.class,
+                AgentErrorEvent.class,
                 AgentResultEvent.class,
                 ModelCallStartEvent.class);
     }
 
     /**
-     * Convert AgentScope lifecycle events into AG-UI run started, run finished, or interrupt state.
+     * Convert AgentScope lifecycle events into AG-UI run started, run finished, run error, or
+     * interrupt state.
      *
      * @param event source lifecycle event
      * @param context stream conversion context
@@ -78,6 +82,8 @@ final class AgentLifecycleEventConverter implements AgentEventConverter {
                             context.getRunInput()));
         } else if (event instanceof AgentResultEvent resultEvent) {
             collectSuspendedToolInterrupts(resultEvent, context);
+        } else if (event instanceof AgentErrorEvent errorEvent) {
+            emitRunError(errorEvent, context);
         } else if (event instanceof AgentEndEvent) {
             for (AguiEvent pendingEvent : context.finishPendingEvents()) {
                 context.emit(pendingEvent);
@@ -90,6 +96,49 @@ final class AgentLifecycleEventConverter implements AgentEventConverter {
             context.emit(
                     new AguiEvent.RunFinished(
                             context.getThreadId(), context.getRunId(), null, outcome));
+        }
+    }
+
+    private static void emitRunError(AgentErrorEvent errorEvent, AguiStreamContext context) {
+        if (context.hasRunErrorEmitted()) {
+            return;
+        }
+        for (AguiEvent pendingEvent : context.finishPendingEvents()) {
+            context.emit(pendingEvent);
+        }
+        String message =
+                errorEvent.getMessage() != null && !errorEvent.getMessage().isBlank()
+                        ? errorEvent.getMessage()
+                        : "Unknown error";
+        context.emit(
+                new AguiEvent.RunError(
+                        context.getThreadId(),
+                        context.getRunId(),
+                        message,
+                        toAguiErrorCode(errorEvent.getCode()),
+                        System.currentTimeMillis(),
+                        null));
+        context.markRunErrorEmitted();
+    }
+
+    private static String toAguiErrorCode(AgentErrorCode code) {
+        if (code == null) {
+            return "INTERNAL_ERROR";
+        }
+        switch (code) {
+            case TIMEOUT:
+                return "TIMEOUT_ERROR";
+            case INTERRUPTED:
+                return "INTERRUPTED_ERROR";
+            case INVALID_INPUT:
+                return "INVALID_INPUT_ERROR";
+            case MODEL_ERROR:
+                return "MODEL_ERROR";
+            case TOOL_ERROR:
+                return "TOOL_ERROR";
+            case INTERNAL:
+            default:
+                return "INTERNAL_ERROR";
         }
     }
 

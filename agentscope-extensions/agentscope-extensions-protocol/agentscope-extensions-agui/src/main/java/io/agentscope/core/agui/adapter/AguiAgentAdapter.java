@@ -164,7 +164,7 @@ public class AguiAgentAdapter {
                                 streamWithRuntimeContext(
                                         msgs, options, effectiveRuntimeContext, input);
                     } catch (Throwable error) {
-                        return errorEvents(threadId, runId, input, error, true);
+                        return errorEvents(threadId, runId, input, error, true, null);
                     }
 
                     AtomicBoolean eventSeen = new AtomicBoolean(false);
@@ -184,7 +184,8 @@ public class AguiAgentAdapter {
                                                     runId,
                                                     input,
                                                     error,
-                                                    !eventSeen.get()));
+                                                    !eventSeen.get(),
+                                                    agentStream.context()));
                 });
     }
 
@@ -204,7 +205,9 @@ public class AguiAgentAdapter {
                     Objects.requireNonNull(
                             reAct.streamEvents(msgs, runtimeContext), "agent stream is null");
             return new AgentStream(
-                    convertAgentEvents(events, context), () -> finishPendingEvents(context));
+                    convertAgentEvents(events, context),
+                    () -> finishPendingEvents(context),
+                    context);
         }
         if (AguiUtil.isHarnessAgent(agent)) {
             AguiStreamContext context =
@@ -215,7 +218,9 @@ public class AguiAgentAdapter {
                             invokeHarnessStreamEvents(agent, msgs, runtimeContext),
                             "agent stream is null");
             return new AgentStream(
-                    convertAgentEvents(events, context), () -> finishPendingEvents(context));
+                    convertAgentEvents(events, context),
+                    () -> finishPendingEvents(context),
+                    context);
         }
 
         // fallback 1.x
@@ -229,7 +234,8 @@ public class AguiAgentAdapter {
                 Flux.concat(
                         Flux.just(new AguiEvent.RunStarted(threadId, runId)),
                         events.concatMapIterable(event -> convertEvent(event, state))),
-                () -> finishRun(state));
+                () -> finishRun(state),
+                null);
     }
 
     private Flux<AguiEvent> convertAgentEvents(Flux<AgentEvent> events, AguiStreamContext context) {
@@ -245,7 +251,8 @@ public class AguiAgentAdapter {
                 agentEventConverterRegistry.enrich(null, context.finishPendingEvents(), context));
     }
 
-    private record AgentStream(Flux<AguiEvent> events, Supplier<Flux<AguiEvent>> finish) {}
+    private record AgentStream(
+            Flux<AguiEvent> events, Supplier<Flux<AguiEvent>> finish, AguiStreamContext context) {}
 
     @SuppressWarnings("unchecked")
     private Flux<AgentEvent> invokeHarnessStreamEvents(
@@ -388,21 +395,29 @@ public class AguiAgentAdapter {
             String runId,
             RunAgentInput input,
             Throwable error,
-            boolean includeRunStarted) {
+            boolean includeRunStarted,
+            AguiStreamContext context) {
         String errorMessage =
                 error.getMessage() != null ? error.getMessage() : error.getClass().getSimpleName();
         List<AguiEvent> events = new ArrayList<>();
         if (includeRunStarted) {
             events.add(new AguiEvent.RunStarted(threadId, runId, null, input));
         }
-        events.add(
-                new AguiEvent.RunError(
-                        threadId,
-                        runId,
-                        errorMessage,
-                        mapErrorCode(error),
-                        System.currentTimeMillis(),
-                        null));
+        // Prefer the typed AgentErrorEvent → RUN_ERROR mapping; only synthesize from the
+        // throwable when the core event was absent for this run.
+        if (context == null || !context.hasRunErrorEmitted()) {
+            events.add(
+                    new AguiEvent.RunError(
+                            threadId,
+                            runId,
+                            errorMessage,
+                            mapErrorCode(error),
+                            System.currentTimeMillis(),
+                            null));
+            if (context != null) {
+                context.markRunErrorEmitted();
+            }
+        }
         if (config.isEmitRunFinishedAfterError()) {
             events.add(new AguiEvent.RunFinished(threadId, runId));
         }

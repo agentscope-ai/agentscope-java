@@ -17,6 +17,7 @@ package io.agentscope.core.agui.adapter.strategy;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -24,6 +25,8 @@ import io.agentscope.core.agui.adapter.AguiAdapterConfig;
 import io.agentscope.core.agui.event.AguiEvent;
 import io.agentscope.core.agui.model.RunAgentInput;
 import io.agentscope.core.event.AgentEndEvent;
+import io.agentscope.core.event.AgentErrorCode;
+import io.agentscope.core.event.AgentErrorEvent;
 import io.agentscope.core.event.AgentResultEvent;
 import io.agentscope.core.message.AssistantMessage;
 import io.agentscope.core.message.ContentBlock;
@@ -126,6 +129,46 @@ class AgentLifecycleEventConverterTest {
         AgentEventConverterRegistry registry = new AgentEventConverterRegistry();
         registry.convert(new AgentResultEvent(result), context);
         registry.convert(new AgentEndEvent("reply-suspended"), context);
+    }
+
+    @Test
+    void agentErrorEventMapsToSingleRunError() {
+        AguiStreamContext context =
+                new AguiStreamContext("thread-1", "run-1", AguiAdapterConfig.defaultConfig());
+        AgentEventConverterRegistry registry = new AgentEventConverterRegistry();
+
+        List<AguiEvent> events =
+                registry.convert(
+                        new AgentErrorEvent(
+                                "reply-1",
+                                AgentErrorCode.TIMEOUT,
+                                "deadline exceeded",
+                                "TimeoutException"),
+                        context);
+
+        assertEquals(1, events.size());
+        AguiEvent.RunError runError = (AguiEvent.RunError) events.get(0);
+        assertEquals("deadline exceeded", runError.message());
+        assertEquals("TIMEOUT_ERROR", runError.code());
+        assertTrue(context.hasRunErrorEmitted());
+    }
+
+    @Test
+    void agentErrorEventDoesNotEmitDuplicateRunError() {
+        AguiStreamContext context =
+                new AguiStreamContext("thread-1", "run-1", AguiAdapterConfig.defaultConfig());
+        AgentEventConverterRegistry registry = new AgentEventConverterRegistry();
+
+        registry.convert(
+                new AgentErrorEvent("reply-1", AgentErrorCode.INTERNAL, "boom", "RuntimeException"),
+                context);
+        List<AguiEvent> second =
+                registry.convert(
+                        new AgentErrorEvent(
+                                "reply-1", AgentErrorCode.INTERNAL, "boom-2", "RuntimeException"),
+                        context);
+
+        assertEquals(0, second.size());
     }
 
     private static void assertInterruptToolCallId(AguiStreamContext context, String toolCallId) {

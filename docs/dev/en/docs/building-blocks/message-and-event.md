@@ -182,6 +182,7 @@ sequenceDiagram
     end
 
     Agent->>Client: AgentEndEvent
+    Note over Client,Agent: On failure the stream emits AgentErrorEvent instead of AgentEndEvent (and still signals Reactor onError). HITL / external waits pause with typed events and still end with AgentEndEvent.
 ```
 
 All events in one reply share the same `replyId`. Within a reply, `blockId` ties text/thinking/data block events together; `toolCallId` ties tool calls and tool results. A `blockId` is scoped to its `replyId` and does not have to be a globally unique generated ID. When a block type can have at most one lifecycle within a reply, an implementation may use a stable type key, such as a fixed key for the text block.
@@ -214,11 +215,24 @@ Events are grouped below; unless noted otherwise, every event also carries `getR
     | `getName()` | `String` | Agent name |
     | `getRole()` | `String` | Agent role (default `"assistant"`) |
 
-    **AgentEndEvent** — agent finishes a reply.
+    **AgentEndEvent** — agent finishes a reply successfully.
 
     | Method | Type | Description |
     |--------|------|-------------|
     | `getReplyId()` | `String` | Reply message ID |
+
+    **AgentErrorEvent** — typed failure terminal for a run/reply. Mutual exclusion with
+    `AgentEndEvent`: success emits `AgentEndEvent` only; failure emits exactly one
+    `AgentErrorEvent` (and still signals Reactor `onError` for compatibility). HITL /
+    external-execution waits are pauses, not failures, and must not emit this event.
+    Payload fields are redacted (no API keys, auth headers, or raw provider bodies).
+
+    | Method | Type | Description |
+    |--------|------|-------------|
+    | `getReplyId()` | `String` | Reply message ID (nullable for very early failures) |
+    | `getCode()` | `AgentErrorCode` | `TIMEOUT` / `INTERRUPTED` / `INVALID_INPUT` / `MODEL_ERROR` / `TOOL_ERROR` / `INTERNAL` |
+    | `getMessage()` | `String` | Short sanitized failure message |
+    | `getCauseType()` | `String` | Optional simple exception class name |
 
     **ExceedMaxItersEvent** — agent hit the max reasoning-acting iteration limit.
 
