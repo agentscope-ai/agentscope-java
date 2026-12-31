@@ -180,9 +180,46 @@ class AgentQuartzJobTest {
         // Setup task to throw exception
         when(mockScheduler.getScheduledAgent(taskName)).thenReturn(mockTask);
         when(mockTask.run()).thenThrow(new RuntimeException("Execution failed"));
+        ScheduleConfig scheduleConfig = mock(ScheduleConfig.class);
+        when(scheduleConfig.getScheduleMode()).thenReturn(ScheduleMode.CRON);
+        when(mockTask.getScheduleConfig()).thenReturn(scheduleConfig);
 
-        // Verify JobExecutionException is thrown
+        // Verify JobExecutionException is thrown and no fixed-delay successor is scheduled
         assertThrows(JobExecutionException.class, () -> agentQuartzJob.execute(mockContext));
+        verify(mockScheduler, never()).rescheduleNextFixedDelay(any(), anyLong());
+    }
+
+    @Test
+    void testExecuteFixedDelayFailureStillReschedules() {
+        // A transient failure must not kill a fixed-delay task: its one-shot trigger is gone
+        // after firing, so the next run has to be scheduled even though this run failed.
+        when(mockScheduler.getScheduledAgent(taskName)).thenReturn(mockTask);
+        when(mockTask.run())
+                .thenReturn(Mono.error(new IllegalStateException("mock transient model failure")));
+        ScheduleConfig scheduleConfig = mock(ScheduleConfig.class);
+        when(scheduleConfig.getScheduleMode()).thenReturn(ScheduleMode.FIXED_DELAY);
+        when(mockTask.getScheduleConfig()).thenReturn(scheduleConfig);
+        long delay = 120_000L;
+        when(mockJobDataMap.getLongValue("fixedDelay")).thenReturn(delay);
+        JobKey jobKey = new JobKey(taskName);
+        when(mockJobDetail.getKey()).thenReturn(jobKey);
+
+        JobExecutionException exception =
+                assertThrows(JobExecutionException.class, () -> agentQuartzJob.execute(mockContext));
+
+        assertTrue(exception.getCause() instanceof IllegalStateException);
+        verify(mockScheduler, times(1)).rescheduleNextFixedDelay(jobKey, delay);
+    }
+
+    @Test
+    void testExecuteFixedDelayCancelledFailureDoesNotReschedule() {
+        when(mockScheduler.getScheduledAgent(taskName)).thenReturn(mockTask);
+        when(mockTask.run()).thenReturn(Mono.error(new IllegalStateException("cancelled")));
+        when(mockTask.isCancelled()).thenReturn(true);
+
+        assertThrows(JobExecutionException.class, () -> agentQuartzJob.execute(mockContext));
+
+        verify(mockScheduler, never()).rescheduleNextFixedDelay(any(), anyLong());
     }
 
     @Test

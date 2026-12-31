@@ -108,14 +108,28 @@ public class AgentQuartzJob implements InterruptableJob {
             }
         } catch (Exception e) {
             logger.error("Error executing scheduled agent task: {}", taskName, e);
-            throw new JobExecutionException(e);
+            JobExecutionException failure = new JobExecutionException(e);
+            try {
+                // A fixed-delay task uses a one-shot trigger: without rescheduling here, a
+                // single transient failure would silently stop the recurring job forever.
+                rescheduleIfFixedDelay(context, scheduler, task);
+            } catch (RuntimeException rescheduleFailure) {
+                failure.addSuppressed(rescheduleFailure);
+            }
+            throw failure;
         }
 
-        if (interrupted) {
+        rescheduleIfFixedDelay(context, scheduler, task);
+    }
+
+    private void rescheduleIfFixedDelay(
+            JobExecutionContext context,
+            QuartzAgentScheduler scheduler,
+            QuartzScheduleAgentTask task) {
+        if (interrupted || task.isCancelled()) {
             return;
         }
-        ScheduleMode mode = task.getScheduleConfig().getScheduleMode();
-        if (mode == ScheduleMode.FIXED_DELAY) {
+        if (task.getScheduleConfig().getScheduleMode() == ScheduleMode.FIXED_DELAY) {
             long delay = context.getJobDetail().getJobDataMap().getLongValue("fixedDelay");
             scheduler.rescheduleNextFixedDelay(context.getJobDetail().getKey(), delay);
         }
