@@ -23,9 +23,7 @@ import io.agentscope.harness.coding.reviewer.ReviewerFindingsService;
 import io.agentscope.harness.coding.store.SqliteBaseStore;
 import io.agentscope.harness.coding.tools.FetchUrlTool;
 import io.agentscope.harness.coding.tools.GitHubApiTool;
-import io.agentscope.harness.coding.tools.HttpRequestTool;
 import io.agentscope.harness.coding.tools.RequestPrReviewTool;
-import io.agentscope.harness.coding.tools.WebSearchTool;
 import io.agentscope.harness.coding.tools.finding.AddFindingTool;
 import io.agentscope.harness.coding.tools.finding.ListFindingsTool;
 import io.agentscope.harness.coding.tools.finding.PublishReviewTool;
@@ -93,11 +91,7 @@ public class CodingAgentApplication {
     public Toolkit codingToolkit(ObjectProvider<RunDispatcher> dispatcherProvider) {
         // RunDispatcher depends on CodingBootstrap, which depends on this toolkit — resolve the
         // dispatcher lazily at tool-invocation time to break the bean-construction cycle.
-        Toolkit tk = new Toolkit();
-        tk.registerTool(new HttpRequestTool());
-        tk.registerTool(new FetchUrlTool());
-        tk.registerTool(new WebSearchTool());
-        tk.registerTool(new GitHubApiTool());
+        Toolkit tk = CodingBootstrap.createCodingToolkit();
         tk.registerTool(
                 new RequestPrReviewTool(
                         prUrl ->
