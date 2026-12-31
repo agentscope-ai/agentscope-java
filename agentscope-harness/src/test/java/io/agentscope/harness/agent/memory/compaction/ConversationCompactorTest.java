@@ -2201,6 +2201,34 @@ class ConversationCompactorTest {
         assertEquals("cancelled", finished.getValue().get("status"));
     }
 
+    /** A cancel while {@code compaction/start} is still being committed also records the end. */
+    @Test
+    void compactIfNeeded_recordsEndWhenCancelledWhileStartIsCommitting() {
+        InMemoryThreadJournalStore store = new InMemoryThreadJournalStore();
+        RuntimeContext runtimeContext =
+                RuntimeContext.builder().userId("user").sessionId("session").build();
+        var log = store.open(new ThreadKey("user", "agent-id", "session", "main"), runtimeContext);
+        InvocationRecorder recorder = new InvocationRecorder(log, "turn");
+        runtimeContext.put(InvocationRecorder.CONTEXT_KEY, recorder);
+
+        new ConversationCompactor(new RecordingModel(), new MemoryFlushManager(null, null))
+                .compactIfNeeded(
+                        runtimeContext, compactableMessages(), config(false), "agent-id", "session")
+                .subscribe()
+                .dispose();
+        recorder.flushNow();
+
+        var facts =
+                log.readAfter(0, 100).stream()
+                        .filter(e -> e.type().startsWith("compaction/"))
+                        .toList();
+        assertEquals(
+                List.of("compaction/start", "compaction/end"),
+                facts.stream().map(e -> e.type()).toList());
+        assertEquals("cancelled", facts.get(1).data().get("status"));
+        recorder.close();
+    }
+
     /**
      * When the compaction already failed, a failed compaction/end record must keep the
      * JournalException so middleware does not mistake it for a plain compaction failure.
