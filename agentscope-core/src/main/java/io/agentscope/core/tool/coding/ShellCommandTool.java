@@ -57,6 +57,12 @@ import reactor.core.scheduler.Schedulers;
  * timeout support (default 300s), platform-specific validation, customizable charset
  * for decoding command output (default UTF-8).
  *
+ * <p><b>Environment Variables:</b> A {@link ShellEnvironment} attached to the per-call
+ * {@link io.agentscope.core.agent.RuntimeContext} maps CLI types to their variables. When a
+ * command contains a CLI type, that CLI's variables are overlaid on the inherited process
+ * environment. Because the variables are set on the shell process ({@code cmd.exe /c} or
+ * {@code sh -c}), every command and child process in that shell invocation inherits them.
+ *
  * <p><b>Charset Support:</b> The tool supports custom charset configuration for decoding
  * command output streams (stdout/stderr). This is particularly useful when working with
  * systems that use non-UTF-8 encodings (e.g., GBK, GB2312 for Chinese Windows systems).
@@ -456,7 +462,34 @@ public class ShellCommandTool implements AgentTool {
             }
         }
 
-        return executeShellCommand(command, timeout, overrideCharset);
+        ShellEnvironment environment = resolveRuntimeEnvironment(param);
+
+        return executeShellCommand(command, timeout, overrideCharset, environment);
+    }
+
+    /**
+     * Resolves the optional {@link ShellEnvironment} attached to the call's runtime context.
+     *
+     * <p>Mirrors the framework's context POJO injection: the runtime context typed layer wins,
+     * falling back to its tool execution context view (e.g. a context registered at agent or
+     * toolkit level).
+     *
+     * @param param the tool call parameters
+     * @return the resolved environment, or null when none is configured
+     */
+    private static ShellEnvironment resolveRuntimeEnvironment(ToolCallParam param) {
+        var runtimeContext = param.getRuntimeContext();
+        if (runtimeContext == null) {
+            return null;
+        }
+        ShellEnvironment environment = runtimeContext.get(ShellEnvironment.class);
+        if (environment != null) {
+            return environment;
+        }
+        var toolExecutionContext = runtimeContext.asToolExecutionContext();
+        return toolExecutionContext != null
+                ? toolExecutionContext.get(ShellEnvironment.class)
+                : null;
     }
 
     // =============================== Execute shell command ===============================
@@ -502,6 +535,27 @@ public class ShellCommandTool implements AgentTool {
      */
     public Mono<ToolResultBlock> executeShellCommand(
             String command, Integer timeout, Charset overrideCharset) {
+        return executeShellCommand(command, timeout, overrideCharset, null);
+    }
+
+    /**
+     * Execute a shell command with optional per-call environment variables.
+     *
+     * <p>The variables are overlaid on top of the inherited process environment in {@link
+     * ProcessBuilder#environment()}; entries with the same name override inherited values. A CLI
+     * type is injected when the command contains it ({@code command.contains(cliType)}).
+     *
+     * @param command The shell command to execute
+     * @param timeout The maximum time (in seconds) allowed for the command to run (default: 300)
+     * @param overrideCharset Optional charset to use for decoding output (null to use default)
+     * @param environment Optional environment variables to inject (null or empty for none)
+     * @return A ToolResultBlock containing the formatted output with returncode, stdout, and stderr
+     */
+    public Mono<ToolResultBlock> executeShellCommand(
+            String command,
+            Integer timeout,
+            Charset overrideCharset,
+            ShellEnvironment environment) {
 
         Charset effectiveCharset = overrideCharset != null ? overrideCharset : charset;
         int actualTimeout = timeout != null && timeout > 0 ? timeout : DEFAULT_TIMEOUT;
@@ -535,7 +589,8 @@ public class ShellCommandTool implements AgentTool {
             logger.info("Command '{}' approved by user, proceeding with execution", command);
         }
 
-        return Mono.fromCallable(() -> executeCommand(command, actualTimeout, effectiveCharset))
+        return Mono.fromCallable(
+                        () -> executeCommand(command, actualTimeout, effectiveCharset, environment))
                 .subscribeOn(Schedulers.boundedElastic())
                 .timeout(Duration.ofSeconds(actualTimeout + 2))
                 .onErrorResume(
@@ -563,10 +618,14 @@ public class ShellCommandTool implements AgentTool {
      * @param command The command to execute
      * @param timeoutSeconds The timeout in seconds
      * @param effectiveCharset The charset to use for decoding output streams
+     * @param environment Optional environment variables overlaid on the inherited environment
      * @return ToolResultBlock with formatted result
      */
     private ToolResultBlock executeCommand(
-            String command, int timeoutSeconds, Charset effectiveCharset) {
+            String command,
+            int timeoutSeconds,
+            Charset effectiveCharset,
+            ShellEnvironment environment) {
         ProcessBuilder processBuilder;
 
         // Determine the shell based on the operating system
@@ -581,6 +640,21 @@ public class ShellCommandTool implements AgentTool {
         if (baseDir != null) {
             processBuilder.directory(baseDir.toFile());
             logger.debug("Setting working directory to: {}", baseDir);
+        }
+
+        // Overlay injected variables for CLI types present in the command
+        if (environment != null && !environment.cliEnvironment().isEmpty()) {
+            for (Map.Entry<String, Map<String, String>> cliEntry :
+                    environment.cliEnvironment().entrySet()) {
+                if (command.contains(cliEntry.getKey())) {
+                    processBuilder.environment().putAll(cliEntry.getValue());
+                    logger.debug(
+                            "Applied {} injected environment variable(s) for CLI '{}' to command"
+                                    + " execution",
+                            cliEntry.getValue().size(),
+                            cliEntry.getKey());
+                }
+            }
         }
 
         Process process = null;

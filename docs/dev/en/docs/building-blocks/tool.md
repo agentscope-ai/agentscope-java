@@ -580,6 +580,40 @@ ReActAgent agent =
 
 - **`HarnessAgent`** — the harness module ships workspace-aware shell and file tools (`execute`, `read_file`, `write_file`, etc.) out of the box; no extra registration needed.
 
+### Per-CLI shell environment variables
+
+`ShellCommandTool` can overlay environment variables for specific CLI commands. Attach a `ShellEnvironment` to the per-call `RuntimeContext`, mapping each CLI type to the variables it should receive:
+
+```java
+import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.tool.coding.ShellEnvironment;
+import java.util.Map;
+
+RuntimeContext context =
+        RuntimeContext.builder()
+                .put(
+                        ShellEnvironment.class,
+                        new ShellEnvironment(
+                                Map.of(
+                                        "git", Map.of("GIT_AUTHOR_NAME", "agent"),
+                                        "npm", Map.of("NPM_CONFIG_REGISTRY", "https://registry.npmjs.org"))))
+                .build();
+
+agent.call("Run the tests", context).block();
+```
+
+Matching rules:
+
+- A CLI type matches when its name appears anywhere in the command text (`command.contains(cliType)`, case-sensitive); every matching CLI type's variables are applied.
+- Matched variables are overlaid on the inherited process environment, overriding entries with the same name; when several CLI types match, they are applied in configuration order, so later entries override earlier ones. CLI types that do not match are not injected.
+- The environment is read from the call's `RuntimeContext` typed layer first, falling back to its legacy `ToolExecutionContext` view.
+
+<Warning>
+
+Injection matches substrings of the command text chosen by the model and is **not a security boundary**: any command containing a CLI type's name triggers that CLI's variables, so a model can read or affect them through arbitrary commands, and overriding variables such as `PATH` affects how the command resolves. Matched variables are set on the shell process that runs the whole command line, so every command and child process in that invocation inherits them. Only attach variables the agent is allowed to use.
+
+</Warning>
+
 ### Skill + ToolGroup: on-demand tool disclosure
 
 `SkillToolGroup` binds a group of tools to a skill name — the group activates automatically when the agent loads that skill, and stays hidden from the model's schema otherwise, reducing context noise.

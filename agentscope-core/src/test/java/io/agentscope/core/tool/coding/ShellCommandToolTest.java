@@ -19,12 +19,17 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolResultBlock;
+import io.agentscope.core.message.ToolUseBlock;
+import io.agentscope.core.tool.ToolCallParam;
+import io.agentscope.core.tool.ToolExecutionContext;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
@@ -169,8 +174,355 @@ class ShellCommandToolTest {
         assertFalse(Files.exists(tempDir.resolve("marker.txt")));
     }
 
+    @Test
+    @EnabledOnOs(OS.WINDOWS)
+    void windowsRuntimeContextEnvironmentIsInjectedIntoCommand() {
+        String result =
+                executeWithEnvironment(
+                        new ShellEnvironment(
+                                Map.of("echo", Map.of("AGENTSCOPE_TEST_ENV", "injected"))),
+                        "echo %AGENTSCOPE_TEST_ENV%");
+
+        assertTrue(result.contains("<returncode>0</returncode>"), result);
+        assertTrue(result.contains("injected"), result);
+    }
+
+    @Test
+    @EnabledOnOs({OS.LINUX, OS.MAC})
+    void unixRuntimeContextEnvironmentIsInjectedIntoCommand() {
+        String result =
+                executeWithEnvironment(
+                        new ShellEnvironment(
+                                Map.of("echo", Map.of("AGENTSCOPE_TEST_ENV", "injected"))),
+                        "echo $AGENTSCOPE_TEST_ENV");
+
+        assertTrue(result.contains("<returncode>0</returncode>"), result);
+        assertTrue(result.contains("injected"), result);
+    }
+
+    @Test
+    @EnabledOnOs(OS.WINDOWS)
+    void windowsRuntimeContextEnvironmentOverridesInheritedVariable() {
+        String inheritedPath = System.getenv("PATH");
+        String marker = "agentscope-injected-path-marker";
+        String result =
+                executeWithEnvironment(
+                        new ShellEnvironment(Map.of("set", Map.of("PATH", marker))), "set PATH");
+
+        assertTrue(result.contains("<returncode>0</returncode>"), result);
+        assertTrue(result.contains(marker), result);
+        if (inheritedPath != null && !inheritedPath.isEmpty()) {
+            assertFalse(result.contains(inheritedPath), result);
+        }
+    }
+
+    @Test
+    @EnabledOnOs({OS.LINUX, OS.MAC})
+    void unixRuntimeContextEnvironmentOverridesInheritedVariable() {
+        String inheritedPath = System.getenv("PATH");
+        String marker = "agentscope-injected-path-marker";
+        String result =
+                executeWithEnvironment(
+                        new ShellEnvironment(Map.of("echo", Map.of("PATH", marker))),
+                        "echo \"$PATH\"");
+
+        assertTrue(result.contains("<returncode>0</returncode>"), result);
+        assertTrue(result.contains(marker), result);
+        if (inheritedPath != null && !inheritedPath.isEmpty()) {
+            assertFalse(result.contains(inheritedPath), result);
+        }
+    }
+
+    @Test
+    @EnabledOnOs(OS.WINDOWS)
+    void windowsRuntimeContextTypedEnvironmentWinsOverToolExecutionContext() {
+        String result =
+                executeWithTypedAndLegacyEnvironment(
+                        new ShellEnvironment(
+                                Map.of("echo", Map.of("AGENTSCOPE_TEST_ENV", "from-typed"))),
+                        new ShellEnvironment(
+                                Map.of("echo", Map.of("AGENTSCOPE_TEST_ENV", "from-legacy"))),
+                        "echo %AGENTSCOPE_TEST_ENV%");
+
+        assertTrue(result.contains("<returncode>0</returncode>"), result);
+        assertTrue(result.contains("from-typed"), result);
+        assertFalse(result.contains("from-legacy"), result);
+    }
+
+    @Test
+    @EnabledOnOs({OS.LINUX, OS.MAC})
+    void unixRuntimeContextTypedEnvironmentWinsOverToolExecutionContext() {
+        String result =
+                executeWithTypedAndLegacyEnvironment(
+                        new ShellEnvironment(
+                                Map.of("echo", Map.of("AGENTSCOPE_TEST_ENV", "from-typed"))),
+                        new ShellEnvironment(
+                                Map.of("echo", Map.of("AGENTSCOPE_TEST_ENV", "from-legacy"))),
+                        "echo $AGENTSCOPE_TEST_ENV");
+
+        assertTrue(result.contains("<returncode>0</returncode>"), result);
+        assertTrue(result.contains("from-typed"), result);
+        assertFalse(result.contains("from-legacy"), result);
+    }
+
+    @Test
+    void runtimeContextEmptyEnvironmentLeavesCommandUnaffected() {
+        ShellCommandTool tool = new ShellCommandTool(null, command -> true);
+        RuntimeContext context =
+                RuntimeContext.builder()
+                        .put(ShellEnvironment.class, new ShellEnvironment(Map.of()))
+                        .build();
+
+        String result = callAsync(tool, "echo marker", context);
+
+        assertTrue(result.contains("<returncode>0</returncode>"), result);
+        assertTrue(result.contains("marker"), result);
+    }
+
+    @Test
+    @EnabledOnOs(OS.WINDOWS)
+    void windowsExecuteShellCommandOverloadAppliesEnvironment() {
+        String text = executeShellCommandWithEnvironment("echo %AGENTSCOPE_TEST_ENV%");
+
+        assertTrue(text.contains("<returncode>0</returncode>"), text);
+        assertTrue(text.contains("direct"), text);
+    }
+
+    @Test
+    @EnabledOnOs({OS.LINUX, OS.MAC})
+    void unixExecuteShellCommandOverloadAppliesEnvironment() {
+        String text = executeShellCommandWithEnvironment("echo $AGENTSCOPE_TEST_ENV");
+
+        assertTrue(text.contains("<returncode>0</returncode>"), text);
+        assertTrue(text.contains("direct"), text);
+    }
+
+    @Test
+    void callAsyncWithoutRuntimeContextExecutesCommand() {
+        ShellCommandTool tool = new ShellCommandTool(null, command -> true);
+
+        String result = callAsync(tool, "echo marker", null);
+
+        assertTrue(result.contains("<returncode>0</returncode>"), result);
+        assertTrue(result.contains("marker"), result);
+    }
+
+    @Test
+    @EnabledOnOs(OS.WINDOWS)
+    void windowsToolExecutionContextEnvironmentIsInjectedIntoCommand() {
+        String result =
+                executeWithLegacyEnvironment(
+                        new ShellEnvironment(
+                                Map.of("echo", Map.of("AGENTSCOPE_TEST_ENV", "fallback"))),
+                        "echo %AGENTSCOPE_TEST_ENV%");
+
+        assertTrue(result.contains("<returncode>0</returncode>"), result);
+        assertTrue(result.contains("fallback"), result);
+    }
+
+    @Test
+    @EnabledOnOs({OS.LINUX, OS.MAC})
+    void unixToolExecutionContextEnvironmentIsInjectedIntoCommand() {
+        String result =
+                executeWithLegacyEnvironment(
+                        new ShellEnvironment(
+                                Map.of("echo", Map.of("AGENTSCOPE_TEST_ENV", "fallback"))),
+                        "echo $AGENTSCOPE_TEST_ENV");
+
+        assertTrue(result.contains("<returncode>0</returncode>"), result);
+        assertTrue(result.contains("fallback"), result);
+    }
+
+    @Test
+    @EnabledOnOs(OS.WINDOWS)
+    void windowsRuntimeContextEnvironmentAppliesOnlyMatchingCliVariables() {
+        String result =
+                executeWithEnvironment(
+                        new ShellEnvironment(
+                                Map.of(
+                                        "echo", Map.of("AGENTSCOPE_TEST_ENV", "echo-env"),
+                                        "git", Map.of("AGENTSCOPE_TEST_ENV", "git-env"))),
+                        "echo %AGENTSCOPE_TEST_ENV%");
+
+        assertTrue(result.contains("<returncode>0</returncode>"), result);
+        assertTrue(result.contains("echo-env"), result);
+        assertFalse(result.contains("git-env"), result);
+    }
+
+    @Test
+    @EnabledOnOs({OS.LINUX, OS.MAC})
+    void unixRuntimeContextEnvironmentAppliesOnlyMatchingCliVariables() {
+        String result =
+                executeWithEnvironment(
+                        new ShellEnvironment(
+                                Map.of(
+                                        "echo", Map.of("AGENTSCOPE_TEST_ENV", "echo-env"),
+                                        "git", Map.of("AGENTSCOPE_TEST_ENV", "git-env"))),
+                        "echo $AGENTSCOPE_TEST_ENV");
+
+        assertTrue(result.contains("<returncode>0</returncode>"), result);
+        assertTrue(result.contains("echo-env"), result);
+        assertFalse(result.contains("git-env"), result);
+    }
+
+    @Test
+    @EnabledOnOs(OS.WINDOWS)
+    void windowsRuntimeContextCliEnvironmentSupportsMultipleVariables() {
+        ShellEnvironment environment =
+                new ShellEnvironment(
+                        Map.of(
+                                "echo",
+                                Map.of(
+                                        "AGENTSCOPE_TEST_ENV_A", "one",
+                                        "AGENTSCOPE_TEST_ENV_B", "two")));
+        String first = executeWithEnvironment(environment, "echo %AGENTSCOPE_TEST_ENV_A%");
+        String second = executeWithEnvironment(environment, "echo %AGENTSCOPE_TEST_ENV_B%");
+
+        assertTrue(first.contains("<returncode>0</returncode>"), first);
+        assertTrue(first.contains("one"), first);
+        assertTrue(second.contains("<returncode>0</returncode>"), second);
+        assertTrue(second.contains("two"), second);
+    }
+
+    @Test
+    @EnabledOnOs({OS.LINUX, OS.MAC})
+    void unixRuntimeContextCliEnvironmentSupportsMultipleVariables() {
+        ShellEnvironment environment =
+                new ShellEnvironment(
+                        Map.of(
+                                "echo",
+                                Map.of(
+                                        "AGENTSCOPE_TEST_ENV_A", "one",
+                                        "AGENTSCOPE_TEST_ENV_B", "two")));
+        String first = executeWithEnvironment(environment, "echo $AGENTSCOPE_TEST_ENV_A");
+        String second = executeWithEnvironment(environment, "echo $AGENTSCOPE_TEST_ENV_B");
+
+        assertTrue(first.contains("<returncode>0</returncode>"), first);
+        assertTrue(first.contains("one"), first);
+        assertTrue(second.contains("<returncode>0</returncode>"), second);
+        assertTrue(second.contains("two"), second);
+    }
+
+    @Test
+    @EnabledOnOs(OS.WINDOWS)
+    void windowsRuntimeContextEnvironmentMatchesCliTypeInArguments() {
+        String result =
+                executeWithEnvironment(
+                        new ShellEnvironment(
+                                Map.of("git", Map.of("AGENTSCOPE_TEST_ENV", "git-arg"))),
+                        "echo git %AGENTSCOPE_TEST_ENV%");
+
+        assertTrue(result.contains("<returncode>0</returncode>"), result);
+        assertTrue(result.contains("git-arg"), result);
+    }
+
+    @Test
+    @EnabledOnOs({OS.LINUX, OS.MAC})
+    void unixRuntimeContextEnvironmentMatchesCliTypeInArguments() {
+        String result =
+                executeWithEnvironment(
+                        new ShellEnvironment(
+                                Map.of("git", Map.of("AGENTSCOPE_TEST_ENV", "git-arg"))),
+                        "echo git $AGENTSCOPE_TEST_ENV");
+
+        assertTrue(result.contains("<returncode>0</returncode>"), result);
+        assertTrue(result.contains("git-arg"), result);
+    }
+
+    @Test
+    @EnabledOnOs(OS.WINDOWS)
+    void windowsRuntimeContextEnvironmentMatchesCliTypeCaseSensitively() {
+        String result =
+                executeWithEnvironment(
+                        new ShellEnvironment(
+                                Map.of("ECHO", Map.of("AGENTSCOPE_TEST_ENV", "upper-miss"))),
+                        "echo %AGENTSCOPE_TEST_ENV%");
+
+        assertTrue(result.contains("<returncode>0</returncode>"), result);
+        assertFalse(result.contains("upper-miss"), result);
+    }
+
+    @Test
+    @EnabledOnOs({OS.LINUX, OS.MAC})
+    void unixRuntimeContextEnvironmentMatchesCliTypeCaseSensitively() {
+        String result =
+                executeWithEnvironment(
+                        new ShellEnvironment(
+                                Map.of("ECHO", Map.of("AGENTSCOPE_TEST_ENV", "upper-miss"))),
+                        "echo $AGENTSCOPE_TEST_ENV");
+
+        assertTrue(result.contains("<returncode>0</returncode>"), result);
+        assertFalse(result.contains("upper-miss"), result);
+    }
+
     private static String execute(ShellCommandTool tool, String command) {
         ToolResultBlock result = tool.executeShellCommand(command, 5).block(Duration.ofSeconds(10));
+        return ((TextBlock) result.getOutput().get(0)).getText();
+    }
+
+    private static String callAsync(
+            ShellCommandTool tool, String command, RuntimeContext runtimeContext) {
+        Map<String, Object> input = Map.of("command", command);
+        ToolCallParam.Builder builder =
+                ToolCallParam.builder()
+                        .toolUseBlock(
+                                ToolUseBlock.builder()
+                                        .id("env-test-call")
+                                        .name(tool.getName())
+                                        .input(input)
+                                        .build())
+                        .input(input);
+        if (runtimeContext != null) {
+            builder.runtimeContext(runtimeContext);
+        }
+        ToolResultBlock result = tool.callAsync(builder.build()).block(Duration.ofSeconds(10));
+        return ((TextBlock) result.getOutput().get(0)).getText();
+    }
+
+    private static String executeWithEnvironment(ShellEnvironment environment, String command) {
+        ShellCommandTool tool = new ShellCommandTool(null, ignored -> true);
+        RuntimeContext context =
+                RuntimeContext.builder().put(ShellEnvironment.class, environment).build();
+        return callAsync(tool, command, context);
+    }
+
+    @SuppressWarnings("deprecation")
+    private static String executeWithLegacyEnvironment(
+            ShellEnvironment environment, String command) {
+        ShellCommandTool tool = new ShellCommandTool(null, ignored -> true);
+        RuntimeContext context =
+                RuntimeContext.builder()
+                        .toolExecutionContext(
+                                ToolExecutionContext.builder()
+                                        .register(ShellEnvironment.class, environment)
+                                        .build())
+                        .build();
+        return callAsync(tool, command, context);
+    }
+
+    @SuppressWarnings("deprecation")
+    private static String executeWithTypedAndLegacyEnvironment(
+            ShellEnvironment typed, ShellEnvironment legacy, String command) {
+        ShellCommandTool tool = new ShellCommandTool(null, ignored -> true);
+        RuntimeContext context =
+                RuntimeContext.builder()
+                        .put(ShellEnvironment.class, typed)
+                        .toolExecutionContext(
+                                ToolExecutionContext.builder()
+                                        .register(ShellEnvironment.class, legacy)
+                                        .build())
+                        .build();
+        return callAsync(tool, command, context);
+    }
+
+    private static String executeShellCommandWithEnvironment(String command) {
+        ShellCommandTool tool = new ShellCommandTool(null, ignored -> true);
+        ShellEnvironment environment =
+                new ShellEnvironment(Map.of("echo", Map.of("AGENTSCOPE_TEST_ENV", "direct")));
+
+        ToolResultBlock result =
+                tool.executeShellCommand(command, 5, null, environment)
+                        .block(Duration.ofSeconds(10));
         return ((TextBlock) result.getOutput().get(0)).getText();
     }
 }
