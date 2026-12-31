@@ -16,6 +16,7 @@
 package io.agentscope.harness.agent.gateway;
 
 import io.agentscope.core.agent.Agent;
+import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.harness.agent.gateway.channel.OutboundAddress;
 
 /**
@@ -47,4 +48,37 @@ public interface SubagentGatewayBridge {
      * @return the expose result containing the subagentId handle
      */
     ExposeResult expose(String agentId, String sessionId, Agent agent, OutboundAddress replyTo);
+
+    /** Uses the trusted parent invocation context. Legacy bridges can keep the original method. */
+    default ExposeResult expose(
+            String agentId,
+            String sessionId,
+            Agent agent,
+            OutboundAddress replyTo,
+            RuntimeContext context) {
+        return expose(agentId, sessionId, agent, replyTo);
+    }
+
+    /** Adapts the gateway for both direct channel bindings and GatewayBootstrap. */
+    static SubagentGatewayBridge forGateway(HarnessGateway gateway) {
+        return new SubagentGatewayBridge() {
+            @Override
+            public ExposeResult expose(
+                    String agentId, String sessionId, Agent agent, OutboundAddress replyTo) {
+                return expose(agentId, sessionId, agent, replyTo, null);
+            }
+
+            @Override
+            public ExposeResult expose(
+                    String agentId,
+                    String sessionId,
+                    Agent agent,
+                    OutboundAddress replyTo,
+                    RuntimeContext context) {
+                String userId = context != null ? context.getUserId() : null;
+                return new ExposeResult(
+                        gateway.exposeSubagent(agentId, sessionId, agent, replyTo, userId));
+            }
+        };
+    }
 }

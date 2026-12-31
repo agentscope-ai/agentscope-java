@@ -306,6 +306,8 @@ expose_to_user: true
 
 ### 跨重启与多副本
 
+内置 Gateway 暴露子 agent 时会记录父调用的 `userId`。后续普通调用、流式调用和重启恢复都使用该用户和子 agent 的 `sessionId`。没有用户信息的旧句柄继续按匿名会话处理。需要绑定用户时，请先核实归属，再以该身份重新暴露子会话。框架不会自动迁移历史记录。
+
 默认情况下，暴露只存在于创建它的进程里：`subagentId` 只在那个节点有效，重启即失效。要让暴露的子 agent 在**任意副本**、**重启之后**都能解析，给 agent 配上 `distributedStore(...)` 即可——和配 state、filesystem 是同一行：
 
 ```java

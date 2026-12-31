@@ -308,6 +308,8 @@ This lets you force or forbid exposure regardless of what the model decides, whi
 
 ### Across restarts and multiple replicas
 
+The built-in gateway records the parent invocation’s `userId` when exposing a subagent. Both streaming and regular follow-ups use that user and the child’s `sessionId`, including after recovery. Existing handles without an owner stay anonymous. To bind an old handle to a user, verify ownership and expose the child session again with that identity. No history is moved automatically.
+
 By default the exposure is in-process: the `subagentId` is only valid on the node that created it and is lost on restart. To make an exposed subagent resolvable on **any replica** and **across restarts**, build the agent with a `distributedStore(...)` — the same one-liner used for state and filesystem:
 
 ```java

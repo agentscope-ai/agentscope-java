@@ -670,11 +670,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
         HarnessGateway gw = HarnessGateway.create();
         gw.bindMainAgent(this);
 
-        SubagentGatewayBridge bridge =
-                (agentId, sessionId, agent, replyTo) -> {
-                    String subagentId = gw.exposeSubagent(agentId, sessionId, agent, replyTo);
-                    return new SubagentGatewayBridge.ExposeResult(subagentId);
-                };
+        SubagentGatewayBridge bridge = SubagentGatewayBridge.forGateway(gw);
         io.agentscope.harness.agent.subagent.DefaultAgentManager agentManager = null;
         if (subagentMiddleware instanceof SubagentsMiddleware sm) {
             sm.setGatewayBridge(bridge);
