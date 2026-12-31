@@ -781,6 +781,18 @@ public class SkillBox {
                         .map(this::getSkill)
                         .anyMatch(skill -> skill.getOriginDir().isEmpty());
         if (!hasSkillWithoutOriginDir) {
+            // A custom code-execution template still takes precedence over the per-skill
+            // <files-root> template and substitutes %s with the upload path, so retain the
+            // path initialisation (without creating the directory) in that case.
+            if (skillPromptProvider.customInstructionNeedsUploadDir()) {
+                if (uploadDir == null) {
+                    uploadDir =
+                            workDir != null
+                                    ? workDir.resolve("skills")
+                                    : ensureWorkDirExists().resolve("skills");
+                }
+                skillPromptProvider.setUploadDir(uploadDir);
+            }
             logger.debug(
                     "All skills are filesystem-backed (originDir present); skipping upload"
                             + " directory creation");

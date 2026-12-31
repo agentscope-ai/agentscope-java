@@ -307,6 +307,39 @@ class SkillBoxTest {
 
         @Test
         @DisplayName(
+                "Should substitute the upload path into a custom template when every skill has"
+                        + " an originDir")
+        void testCustomTemplateStillGetsUploadPathWhenAllSkillsHaveOriginDir() throws IOException {
+            // Regression test for the #5327 review: the early return must not skip
+            // setUploadDir when a custom code-execution template depends on %s, otherwise the
+            // prompt keeps the literal placeholder. No manual setUploadDir call here.
+            Path originDir = Files.createDirectories(tempDir.resolve("skills-on-disk"));
+            Path work = tempDir.resolve("work");
+            skillBox.setWorkDir(work);
+            skillBox.registerSkill(
+                    new AgentSkill(
+                            Map.of("name", "fs-skill", "description", "Filesystem skill"),
+                            "# Content",
+                            Map.of("scripts/run.sh", "echo hi"),
+                            "filesystem",
+                            originDir));
+            var provider = skillBox.getSkillPromptProvider();
+            provider.setCodeExecutionEnable(true);
+            provider.setCodeExecutionInstruction("Run from %s");
+
+            skillBox.uploadSkillFiles();
+
+            assertTrue(
+                    skillBox.getSkillPrompt()
+                            .contains("Run from " + work.resolve("skills").toAbsolutePath()),
+                    "custom template %s should be substituted with the upload path");
+            assertFalse(
+                    Files.exists(work),
+                    "resolving the upload path must not create the upload/work directory");
+        }
+
+        @Test
+        @DisplayName(
                 "Should materialize valid resources under the skill id and block escaping ones")
         void testMaterializesValidResourcesUnderSkillIdAndBlocksEscapingOnes() throws IOException {
             skillBox.setWorkDir(tempDir);
