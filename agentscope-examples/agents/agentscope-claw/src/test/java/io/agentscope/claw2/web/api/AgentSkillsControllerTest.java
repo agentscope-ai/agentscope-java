@@ -101,6 +101,7 @@ class AgentSkillsControllerTest {
                 controller.listWorkspaceSkills(AGENT_ID).block();
         assertNotNull(list);
         assertTrue(list.isEmpty());
+        assertFalse(Files.exists(workspace.resolve(".index/workspace.db")));
     }
 
     @Test
