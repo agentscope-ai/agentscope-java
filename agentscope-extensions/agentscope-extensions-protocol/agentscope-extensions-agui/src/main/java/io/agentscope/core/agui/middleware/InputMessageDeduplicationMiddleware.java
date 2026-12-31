@@ -56,7 +56,6 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.function.Function;
-import java.util.function.Predicate;
 import java.util.regex.Pattern;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -322,12 +321,10 @@ public class InputMessageDeduplicationMiddleware implements MiddlewareBase {
                             anchor);
             if (waiting) {
                 delta.addAll(0, awaitedInFront(input, anchor, pending, asking));
-                delta = withoutToolResults(delta, pending::contains);
-                if (recoversPendingCalls) {
-                    delta = withCancelledCalls(delta, calls, asking, agentName);
-                }
-            } else {
-                delta = withoutToolResults(delta, id -> false);
+            }
+            delta = withoutReplayedToolBlocks(delta, context, pending);
+            if (waiting && recoversPendingCalls) {
+                delta = withCancelledCalls(delta, calls, asking, agentName);
             }
             if (anchor != null && delta.isEmpty() && !waiting && agentWroteLast(conversation)) {
                 restoreLastUserPrompt(conversation, delta);
@@ -641,26 +638,35 @@ public class InputMessageDeduplicationMiddleware implements MiddlewareBase {
                     && (message.getRole() == MsgRole.TOOL || isConfirmation(message));
         }
 
-        /** Returns the delta without the tool results {@code awaited} rejects. A message left
-         * without content is dropped. */
-        private static List<Msg> withoutToolResults(List<Msg> delta, Predicate<String> awaited) {
+        /** A client can resend a tool call after the matched text in a separate message. */
+        private static List<Msg> withoutReplayedToolBlocks(
+                List<Msg> delta, List<MessageFingerprint> context, Set<String> pending) {
+            Set<String> knownCalls = new HashSet<>();
+            for (MessageFingerprint message : context) {
+                if (message != null) {
+                    knownCalls.addAll(message.toolCallIds());
+                }
+            }
             List<Msg> kept = new ArrayList<>(delta.size());
             for (Msg message : delta) {
                 if (message == null) {
                     kept.add(message);
                     continue;
                 }
-                List<ToolResultBlock> unawaited =
-                        message.getContentBlocks(ToolResultBlock.class).stream()
-                                .filter(result -> !awaited.test(result.getId()))
-                                .toList();
-                if (unawaited.isEmpty()) {
-                    kept.add(message);
-                    continue;
-                }
                 List<ContentBlock> remaining = new ArrayList<>(message.getContent());
-                remaining.removeIf(unawaited::contains);
-                if (!remaining.isEmpty()) {
+                boolean removed =
+                        remaining.removeIf(
+                                block -> {
+                                    if (block instanceof ToolUseBlock call) {
+                                        return knownCalls.contains(call.getId());
+                                    }
+                                    return block instanceof ToolResultBlock result
+                                            && (result.getId() == null
+                                                    || !pending.contains(result.getId()));
+                                });
+                if (!removed) {
+                    kept.add(message);
+                } else if (!remaining.isEmpty()) {
                     kept.add(message.withContent(List.copyOf(remaining)));
                 }
             }
