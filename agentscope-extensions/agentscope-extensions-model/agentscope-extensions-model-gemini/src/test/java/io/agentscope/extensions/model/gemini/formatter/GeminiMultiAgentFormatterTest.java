@@ -20,12 +20,17 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.google.genai.types.Content;
+import com.google.genai.types.Part;
 import io.agentscope.core.message.Base64Source;
 import io.agentscope.core.message.DocumentBlock;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.message.ToolResultBlock;
+import io.agentscope.core.message.ToolResultState;
+import io.agentscope.core.message.ToolUseBlock;
 import java.util.List;
+import java.util.Map;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -142,5 +147,94 @@ class GeminiMultiAgentFormatterTest {
                                                                         .mimeType()
                                                                         .orElse("")));
         assertTrue(hasInlinePdf, "Document must survive merging as inline data");
+    }
+
+    @Test
+    void testFormatToolSequencePreservesOutputAndErrorKeys() {
+        // Verify multi-agent conversation history transitions cleanly into TOOL_SEQUENCE while
+        // preserving per-call "error" and "output" FunctionResponse keys.
+        Msg userMsg =
+                Msg.builder()
+                        .name("Alice")
+                        .role(MsgRole.USER)
+                        .content(List.of(TextBlock.builder().text("Check status").build()))
+                        .build();
+        Msg assistantMsg =
+                Msg.builder()
+                        .name("Assistant")
+                        .role(MsgRole.ASSISTANT)
+                        .content(
+                                List.of(
+                                        ToolUseBlock.builder()
+                                                .id("call_err")
+                                                .name("query_db")
+                                                .input(Map.of())
+                                                .build(),
+                                        ToolUseBlock.builder()
+                                                .id("call_ok")
+                                                .name("health")
+                                                .input(Map.of())
+                                                .build()))
+                        .build();
+        Msg errorResult =
+                Msg.builder()
+                        .role(MsgRole.TOOL)
+                        .content(
+                                List.of(
+                                        ToolResultBlock.builder()
+                                                .id("call_err")
+                                                .name("query_db")
+                                                .state(ToolResultState.ERROR)
+                                                .output(
+                                                        List.of(
+                                                                TextBlock.builder()
+                                                                        .text("Timeout")
+                                                                        .build()))
+                                                .build()))
+                        .build();
+        Msg okResult =
+                Msg.builder()
+                        .role(MsgRole.TOOL)
+                        .content(
+                                List.of(
+                                        ToolResultBlock.builder()
+                                                .id("call_ok")
+                                                .name("health")
+                                                .state(ToolResultState.SUCCESS)
+                                                .output(
+                                                        List.of(
+                                                                TextBlock.builder()
+                                                                        .text("healthy")
+                                                                        .build()))
+                                                .build()))
+                        .build();
+
+        List<Content> contents =
+                formatter.format(List.of(userMsg, assistantMsg, errorResult, okResult));
+
+        assertEquals(3, contents.size());
+        assertTrue(
+                contents.get(0)
+                        .parts()
+                        .orElseThrow()
+                        .get(0)
+                        .text()
+                        .orElse("")
+                        .contains("<history>"));
+        assertEquals("model", contents.get(1).role().orElseThrow());
+        assertEquals("user", contents.get(2).role().orElseThrow());
+
+        List<Part> responseParts = contents.get(2).parts().orElseThrow();
+        assertEquals(2, responseParts.size());
+
+        var first = responseParts.get(0).functionResponse().orElseThrow();
+        assertEquals("call_err", first.id().orElseThrow());
+        assertEquals("query_db", first.name().orElseThrow());
+        assertEquals(Map.of("error", "Timeout"), first.response().orElseThrow());
+
+        var second = responseParts.get(1).functionResponse().orElseThrow();
+        assertEquals("call_ok", second.id().orElseThrow());
+        assertEquals("health", second.name().orElseThrow());
+        assertEquals(Map.of("output", "healthy"), second.response().orElseThrow());
     }
 }
