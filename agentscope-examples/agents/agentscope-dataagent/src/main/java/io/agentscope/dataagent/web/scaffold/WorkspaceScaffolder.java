@@ -119,6 +119,11 @@ public final class WorkspaceScaffolder {
 
     private static String exampleSkillMd() {
         return """
+        ---
+        name: example-skill
+        description: Starter skill template. Replace the body with your own playbook before relying on it; this stub exists only to teach the workspace layout.
+        ---
+
         # Example Skill
 
         A skill is a named playbook the agent can invoke by referring to this file. The
