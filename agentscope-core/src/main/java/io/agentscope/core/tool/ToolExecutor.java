@@ -309,6 +309,40 @@ class ToolExecutor {
             String errorMsg =
                     String.format(
                             "Unauthorized tool call: '%s' is not available", toolCall.getName());
+            AgentTool metaTool = toolkit.getTool("reset_equipped_tools");
+            RuntimeContext runtimeContext = param.getRuntimeContext();
+            CapabilitySurface surface =
+                    runtimeContext == null ? null : runtimeContext.get(CapabilitySurface.class);
+            if (surface == null) {
+                surface = CapabilitySurface.ALLOW_ALL;
+            }
+            if (metaTool != null
+                    && !requestConfig.overrides("reset_equipped_tools")
+                    && surface.allowsTool(
+                            metaTool, groupManager.getGroupsOfTool(metaTool.getName()))) {
+                CapabilitySurface finalSurface = surface;
+                List<String> activatable =
+                        groupManager.getGroupsOfTool(toolCall.getName()).stream()
+                                .filter(groupManager.getMetaGroupNames()::contains)
+                                .filter(
+                                        name -> {
+                                            ToolGroup group = groupManager.getToolGroup(name);
+                                            return group != null
+                                                    && (group.isSystem()
+                                                            || finalSurface
+                                                                    .allowsToolGroupActivation(
+                                                                            name,
+                                                                            groupManager
+                                                                                    ::getGroupsOfTool));
+                                        })
+                                .sorted()
+                                .toList();
+                if (!activatable.isEmpty()) {
+                    errorMsg +=
+                            ". Activate a group using reset_equipped_tools: "
+                                    + String.join(", ", activatable);
+                }
+            }
             logger.warn(errorMsg);
             return Mono.just(
                     ToolResultBlock.error(errorMsg)
