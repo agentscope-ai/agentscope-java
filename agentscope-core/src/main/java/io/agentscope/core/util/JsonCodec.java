@@ -17,7 +17,10 @@
 package io.agentscope.core.util;
 
 import com.fasterxml.jackson.core.type.TypeReference;
+import java.io.IOException;
+import java.io.OutputStream;
 import java.lang.reflect.Type;
+import java.nio.charset.StandardCharsets;
 
 /**
  * Interface for JSON serialization and deserialization operations.
@@ -63,6 +66,23 @@ public interface JsonCodec {
      * @throws JsonException if serialization fails
      */
     String toPrettyJson(Object obj);
+
+    /**
+     * Writes an object as UTF-8 JSON directly to the given stream, without closing the stream.
+     *
+     * <p>The caller owns the stream; implementations must leave it open. The default
+     * implementation delegates to {@link #toJson(Object)} and encodes the result as UTF-8.
+     * Implementations that can stream JSON without building the whole string should override
+     * this method.
+     *
+     * @param out the output stream to write UTF-8 JSON to; never closed by this method
+     * @param obj the object to serialize
+     * @throws IOException if writing to the stream fails
+     * @throws JsonException if serialization fails
+     */
+    default void writeTo(OutputStream out, Object obj) throws IOException {
+        out.write(toJson(obj).getBytes(StandardCharsets.UTF_8));
+    }
 
     /**
      * Deserialize a JSON string to an object of the specified type.

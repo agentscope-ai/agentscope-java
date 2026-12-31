@@ -17,13 +17,17 @@
 package io.agentscope.core.util;
 
 import com.fasterxml.jackson.core.JsonFactory;
+import com.fasterxml.jackson.core.JsonGenerator;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.StreamReadConstraints;
+import com.fasterxml.jackson.core.json.JsonWriteFeature;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JavaType;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import java.io.IOException;
+import java.io.OutputStream;
 import java.lang.reflect.Type;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -119,6 +123,24 @@ public class JacksonJsonCodec implements JsonCodec {
         } catch (JsonProcessingException e) {
             log.error("Failed to serialize object to pretty JSON: {}", e.getMessage(), e);
             throw new JsonException("Failed to serialize object to pretty JSON", e);
+        }
+    }
+
+    @Override
+    public void writeTo(OutputStream out, Object obj) throws IOException {
+        try {
+            // Per-call writer options: leave the caller-owned stream open, and emit supplementary
+            // characters as raw UTF-8 so the bytes match toJson(obj).getBytes(UTF_8) (the
+            // streaming generator escapes surrogate pairs by default). The shared ObjectMapper
+            // configuration itself is left untouched.
+            objectMapper
+                    .writer()
+                    .without(JsonGenerator.Feature.AUTO_CLOSE_TARGET)
+                    .with(JsonWriteFeature.COMBINE_UNICODE_SURROGATES_IN_UTF8)
+                    .writeValue(out, obj);
+        } catch (JsonProcessingException e) {
+            log.error("Failed to serialize object to JSON: {}", e.getMessage(), e);
+            throw new JsonException("Failed to serialize object to JSON", e);
         }
     }
 

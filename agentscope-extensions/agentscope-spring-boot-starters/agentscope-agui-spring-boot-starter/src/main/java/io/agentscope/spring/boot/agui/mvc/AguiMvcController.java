@@ -35,9 +35,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.function.BooleanSupplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.MediaType;
+import org.springframework.http.converter.HttpMessageConversionException;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 import reactor.core.Disposable;
 import reactor.core.publisher.BaseSubscriber;
@@ -77,6 +79,7 @@ public class AguiMvcController {
     private final String agentIdHeader;
     private final long sseTimeout;
     private final boolean interruptOnDisconnect;
+    private final BooleanSupplier streamToolCallResultJson;
     private final ExecutorService executorService;
 
     private AguiMvcController(Builder builder) {
@@ -102,6 +105,10 @@ public class AguiMvcController {
                 builder.agentIdHeader != null ? builder.agentIdHeader : DEFAULT_AGENT_ID_HEADER;
         this.sseTimeout = builder.sseTimeout > 0 ? builder.sseTimeout : 600000L;
         this.interruptOnDisconnect = builder.interruptOnDisconnect;
+        this.streamToolCallResultJson =
+                builder.streamToolCallResultJson != null
+                        ? builder.streamToolCallResultJson
+                        : () -> false;
         this.executorService = Executors.newCachedThreadPool();
     }
 
@@ -171,6 +178,8 @@ public class AguiMvcController {
         executorService.submit(
                 () -> {
                     try {
+                        final boolean streamRawToolCallResultJson =
+                                streamToolCallResultJson.getAsBoolean();
                         // Process request - returns both agent and event stream
                         AguiRequestProcessor.ProcessResult result =
                                 processor.process(
@@ -180,7 +189,28 @@ public class AguiMvcController {
                                 new BaseSubscriber<>() {
                                     @Override
                                     protected void hookOnNext(AguiEvent event) {
-                                        if (sendEvent(emitter, event) || !interruptOnDisconnect) {
+                                        final boolean sent;
+                                        try {
+                                            sent =
+                                                    sendEvent(
+                                                            emitter,
+                                                            event,
+                                                            streamRawToolCallResultJson);
+                                        } catch (RuntimeException encodingFailure) {
+                                            logger.error(
+                                                    "Failed to encode AG-UI event for run {}: {}",
+                                                    runId,
+                                                    encodingFailure.getMessage(),
+                                                    encodingFailure);
+                                            completeWithEncodingFailure(
+                                                    emitter,
+                                                    result,
+                                                    threadId,
+                                                    this,
+                                                    encodingFailure);
+                                            return;
+                                        }
+                                        if (sent || !interruptOnDisconnect) {
                                             return;
                                         }
                                         logger.info(
@@ -272,6 +302,21 @@ public class AguiMvcController {
         }
     }
 
+    private static void completeWithEncodingFailure(
+            SseEmitter emitter,
+            AguiRequestProcessor.ProcessResult result,
+            String threadId,
+            Disposable subscription,
+            RuntimeException failure) {
+        // A streamed frame may already hold partial bytes, so appending error/RUN_FINISHED frames
+        // would corrupt the SSE stream; fail the emitter instead.
+        try {
+            emitter.completeWithError(failure);
+        } finally {
+            interruptAndCancel(result, threadId, subscription);
+        }
+    }
+
     private AguiRuntimeContextRequest<HttpServletRequest> runtimeContextRequest(
             RunAgentInput input,
             String headerAgentId,
@@ -310,15 +355,47 @@ public class AguiMvcController {
         return queryParams;
     }
 
-    private boolean sendEvent(SseEmitter emitter, AguiEvent event) {
-        String jsonData = encoder.encodeToJson(event);
+    private boolean sendEvent(
+            SseEmitter emitter, AguiEvent event, boolean streamRawToolCallResultJson) {
         try {
-            emitter.send(SseEmitter.event().data(jsonData, MediaType.APPLICATION_JSON));
+            // TOOL_CALL_RESULT can carry a whole tool output; stream it straight into the
+            // response instead of materializing intermediate JSON strings and byte arrays.
+            Object data =
+                    streamRawToolCallResultJson && event instanceof AguiEvent.ToolCallResult
+                            ? new RawSseJson(event)
+                            : encoder.encodeToJson(event);
+            emitter.send(SseEmitter.event().data(data, MediaType.APPLICATION_JSON));
             return true;
-        } catch (IOException | IllegalStateException e) {
+        } catch (IOException e) {
             logger.debug("Failed to send SSE event: {}", e.getMessage());
             return false;
+        } catch (RuntimeException e) {
+            // Spring wraps converter failures in IllegalStateException (or lets an encoding
+            // exception escape); report them like encoder failures rather than as a disconnect.
+            if (isEncodingFailure(e)) {
+                if (e instanceof AguiException.EncodingException) {
+                    throw (AguiException.EncodingException) e;
+                }
+                throw new AguiException.EncodingException(
+                        "Failed to encode AG-UI event to JSON", e);
+            }
+            if (e instanceof IllegalStateException) {
+                logger.debug("Failed to send SSE event: {}", e.getMessage());
+                return false;
+            }
+            throw e;
         }
+    }
+
+    private static boolean isEncodingFailure(Throwable error) {
+        for (Throwable current = error; current != null; current = current.getCause()) {
+            if (current instanceof HttpMessageConversionException
+                    || current instanceof AguiException.EncodingException
+                    || current instanceof UnsupportedOperationException) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private void sendErrorAndComplete(
@@ -376,6 +453,7 @@ public class AguiMvcController {
         private String agentIdHeader;
         private long sseTimeout = 600000L;
         private boolean interruptOnDisconnect = true;
+        private BooleanSupplier streamToolCallResultJson;
         private AguiRuntimeContextResolver runtimeContextResolver;
         private AguiAgentAdapterFactory adapterFactory;
         private AguiRequestProcessor requestProcessor;
@@ -470,6 +548,26 @@ public class AguiMvcController {
          */
         public Builder interruptOnDisconnect(boolean interruptOnDisconnect) {
             this.interruptOnDisconnect = interruptOnDisconnect;
+            return this;
+        }
+
+        /**
+         * Stream {@code TOOL_CALL_RESULT} events through the raw SSE JSON converter instead of
+         * pre-serializing them. Requires {@link RawSseJsonHttpMessageConverter} to be registered
+         * with Spring MVC; the AG-UI MVC auto-configuration enables this together with the
+         * converter.
+         */
+        Builder streamToolCallResultJson(boolean streamToolCallResultJson) {
+            this.streamToolCallResultJson = () -> streamToolCallResultJson;
+            return this;
+        }
+
+        /**
+         * Enable streaming {@code TOOL_CALL_RESULT} JSON when {@code availability} reports that
+         * the raw SSE JSON converter is installed in Spring MVC; checked per request.
+         */
+        Builder streamToolCallResultJson(BooleanSupplier availability) {
+            this.streamToolCallResultJson = availability != null ? availability : () -> false;
             return this;
         }
 
