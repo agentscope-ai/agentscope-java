@@ -16,11 +16,18 @@
 package io.agentscope.extensions.model.openai.formatter;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.core.message.Base64Source;
 import io.agentscope.core.message.URLSource;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Base64;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 /**
  * Tests for OpenAIConverterUtils.
@@ -112,5 +119,74 @@ class OpenAIConverterUtilsTest {
     void testDetectAudioFormatWithoutPrefix() {
         String result = OpenAIConverterUtils.detectAudioFormat("mp3");
         assertEquals("mp3", result);
+    }
+
+    @Test
+    void testResolveOpenAiInputAudioFormatWavAndMp3() {
+        assertEquals("wav", OpenAIConverterUtils.resolveOpenAiInputAudioFormat("audio/wav"));
+        assertEquals("wav", OpenAIConverterUtils.resolveOpenAiInputAudioFormat("audio/x-wav"));
+        assertEquals("wav", OpenAIConverterUtils.resolveOpenAiInputAudioFormat("audio/wave"));
+        assertEquals("wav", OpenAIConverterUtils.resolveOpenAiInputAudioFormat("WAV"));
+        assertEquals("mp3", OpenAIConverterUtils.resolveOpenAiInputAudioFormat("audio/mp3"));
+        assertEquals("mp3", OpenAIConverterUtils.resolveOpenAiInputAudioFormat("audio/mpeg"));
+        assertEquals(
+                "mp3",
+                OpenAIConverterUtils.resolveOpenAiInputAudioFormat("audio/mpeg; codecs=mp3"));
+    }
+
+    @Test
+    void testResolveOpenAiInputAudioFormatUnsupportedOrBlank() {
+        assertNull(OpenAIConverterUtils.resolveOpenAiInputAudioFormat("audio/flac"));
+        assertNull(OpenAIConverterUtils.resolveOpenAiInputAudioFormat("audio/opus"));
+        assertNull(OpenAIConverterUtils.resolveOpenAiInputAudioFormat("audio/wavpack"));
+        assertNull(OpenAIConverterUtils.resolveOpenAiInputAudioFormat("video/mpeg"));
+        assertNull(OpenAIConverterUtils.resolveOpenAiInputAudioFormat(null));
+        assertNull(OpenAIConverterUtils.resolveOpenAiInputAudioFormat("   "));
+    }
+
+    @Test
+    void testLoadUrlToBase64LocalPathAndFileUri(@TempDir Path tempDir) throws Exception {
+        Path wav = tempDir.resolve("clip.wav");
+        byte[] bytes = "RIFF-fake-wav".getBytes(StandardCharsets.UTF_8);
+        Files.write(wav, bytes);
+        String expected = Base64.getEncoder().encodeToString(bytes);
+
+        assertEquals(expected, OpenAIConverterUtils.loadUrlToBase64(wav.toString()));
+        assertEquals(expected, OpenAIConverterUtils.loadUrlToBase64(wav.toUri().toString()));
+    }
+
+    @Test
+    void testLoadUrlToBase64RejectsBlankAndUnsupportedScheme() {
+        assertThrows(
+                IllegalArgumentException.class, () -> OpenAIConverterUtils.loadUrlToBase64(""));
+        IllegalArgumentException error =
+                assertThrows(
+                        IllegalArgumentException.class,
+                        () -> OpenAIConverterUtils.loadUrlToBase64("ftp://example.com/a.wav"));
+        assertTrue(error.getMessage().contains("HTTP(S)"));
+    }
+
+    @Test
+    void testLoadUrlToBase64MissingLocalFile(@TempDir Path tempDir) {
+        Path missing = tempDir.resolve("missing.wav");
+        assertThrows(
+                java.io.IOException.class,
+                () -> OpenAIConverterUtils.loadUrlToBase64(missing.toString()));
+    }
+
+    @Test
+    void testLoadUrlToBase64RoutesUppercaseHttpsAsRemoteNotLocalPath() {
+        // Uppercase HTTPS must not be treated as a local filesystem path (MediaUtils.isLocalFile
+        // only recognizes lowercase http(s) prefixes). Expect a download/network failure, not
+        // "File does not exist: HTTPS://...".
+        java.io.IOException error =
+                assertThrows(
+                        java.io.IOException.class,
+                        () ->
+                                OpenAIConverterUtils.loadUrlToBase64(
+                                        "HTTPS://127.0.0.1:1/audio.wav"));
+        assertTrue(
+                error.getMessage() == null || !error.getMessage().startsWith("File does not exist"),
+                () -> "Expected remote download failure, got: " + error.getMessage());
     }
 }

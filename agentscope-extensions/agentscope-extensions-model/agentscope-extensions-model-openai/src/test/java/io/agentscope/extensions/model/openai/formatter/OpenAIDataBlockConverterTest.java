@@ -17,6 +17,7 @@ package io.agentscope.extensions.model.openai.formatter;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -30,11 +31,16 @@ import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.URLSource;
 import io.agentscope.extensions.model.openai.dto.OpenAIContentPart;
 import io.agentscope.extensions.model.openai.dto.OpenAIMessage;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Base64;
 import java.util.List;
 import java.util.function.Function;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 class OpenAIDataBlockConverterTest {
 
@@ -140,9 +146,14 @@ class OpenAIDataBlockConverterTest {
     }
 
     @Test
-    @DisplayName("DataBlock with audio URL should produce text fallback")
-    void testDataBlockAudioUrlFallback() {
-        URLSource source = URLSource.builder().url("https://example.com/sound.mp3").build();
+    @DisplayName("DataBlock with local mp3 URL should produce inputAudio content part")
+    void testDataBlockAudioUrlLocalMp3(@TempDir Path tempDir) throws Exception {
+        Path mp3 = tempDir.resolve("sound.mp3");
+        byte[] bytes = "ID3local-mp3".getBytes(StandardCharsets.UTF_8);
+        Files.write(mp3, bytes);
+        String expected = Base64.getEncoder().encodeToString(bytes);
+
+        URLSource source = URLSource.builder().url(mp3.toString()).build();
         DataBlock dataBlock = DataBlock.builder().source(source).build();
 
         Msg msg = Msg.builder().role(MsgRole.USER).content(List.of(dataBlock)).build();
@@ -150,6 +161,111 @@ class OpenAIDataBlockConverterTest {
         OpenAIMessage result = converter.convertToMessage(msg, true);
 
         assertNotNull(result);
+        @SuppressWarnings("unchecked")
+        List<OpenAIContentPart> parts = (List<OpenAIContentPart>) result.getContent();
+        assertEquals(1, parts.size());
+        assertNotNull(parts.get(0).getInputAudio());
+        assertEquals(expected, parts.get(0).getInputAudio().getData());
+        assertEquals("mp3", parts.get(0).getInputAudio().getFormat());
+    }
+
+    @Test
+    @DisplayName("DataBlock with local wav file:// URL should produce inputAudio content part")
+    void testDataBlockAudioUrlFileUriWav(@TempDir Path tempDir) throws Exception {
+        Path wav = tempDir.resolve("sound.wav");
+        byte[] bytes = "RIFF-local-wav".getBytes(StandardCharsets.UTF_8);
+        Files.write(wav, bytes);
+        String expected = Base64.getEncoder().encodeToString(bytes);
+
+        URLSource source = URLSource.builder().url(wav.toUri().toString()).build();
+        DataBlock dataBlock = DataBlock.builder().source(source).build();
+
+        Msg msg = Msg.builder().role(MsgRole.USER).content(List.of(dataBlock)).build();
+
+        OpenAIMessage result = converter.convertToMessage(msg, true);
+
+        @SuppressWarnings("unchecked")
+        List<OpenAIContentPart> parts = (List<OpenAIContentPart>) result.getContent();
+        assertEquals(1, parts.size());
+        assertNotNull(parts.get(0).getInputAudio());
+        assertEquals(expected, parts.get(0).getInputAudio().getData());
+        assertEquals("wav", parts.get(0).getInputAudio().getFormat());
+    }
+
+    @Test
+    @DisplayName("DataBlock with unsupported audio URL format should produce text fallback")
+    void testDataBlockAudioUrlUnsupportedFormatFallback(@TempDir Path tempDir) throws Exception {
+        Path flac = tempDir.resolve("sound.flac");
+        Files.writeString(flac, "fLaC");
+
+        URLSource source = URLSource.builder().url(flac.toString()).build();
+        DataBlock dataBlock = DataBlock.builder().source(source).build();
+
+        Msg msg = Msg.builder().role(MsgRole.USER).content(List.of(dataBlock)).build();
+
+        OpenAIMessage result = converter.convertToMessage(msg, true);
+
+        assertNotNull(result);
+        @SuppressWarnings("unchecked")
+        List<OpenAIContentPart> parts = (List<OpenAIContentPart>) result.getContent();
+        assertEquals(1, parts.size());
+        assertTrue(parts.get(0).getText().contains("Audio URL:"));
+    }
+
+    @Test
+    @DisplayName("DataBlock with unreadable audio URL should produce text fallback")
+    void testDataBlockAudioUrlReadFailureFallback(@TempDir Path tempDir) {
+        Path missing = tempDir.resolve("missing.mp3");
+        URLSource source = URLSource.builder().url(missing.toString()).build();
+        DataBlock dataBlock = DataBlock.builder().source(source).build();
+
+        Msg msg = Msg.builder().role(MsgRole.USER).content(List.of(dataBlock)).build();
+
+        OpenAIMessage result = converter.convertToMessage(msg, true);
+
+        @SuppressWarnings("unchecked")
+        List<OpenAIContentPart> parts = (List<OpenAIContentPart>) result.getContent();
+        assertEquals(1, parts.size());
+        assertTrue(parts.get(0).getText().contains("Audio URL:"));
+    }
+
+    @Test
+    @DisplayName("DataBlock with oversized audio URL should produce text fallback")
+    void testDataBlockAudioUrlOversizedFallback(@TempDir Path tempDir) throws Exception {
+        Path oversized = tempDir.resolve("huge.wav");
+        try (java.io.RandomAccessFile file =
+                new java.io.RandomAccessFile(oversized.toFile(), "rw")) {
+            file.setLength(50L * 1024 * 1024 + 1);
+        }
+
+        URLSource source = URLSource.builder().url(oversized.toString()).build();
+        DataBlock dataBlock = DataBlock.builder().source(source).build();
+
+        Msg msg = Msg.builder().role(MsgRole.USER).content(List.of(dataBlock)).build();
+
+        OpenAIMessage result = converter.convertToMessage(msg, true);
+
+        @SuppressWarnings("unchecked")
+        List<OpenAIContentPart> parts = (List<OpenAIContentPart>) result.getContent();
+        assertEquals(1, parts.size());
+        assertNull(parts.get(0).getInputAudio());
+        assertTrue(parts.get(0).getText().contains("Audio URL:"));
+    }
+
+    @Test
+    @DisplayName("DataBlock with extension-less audio URL and unsupported mime hint falls back")
+    void testDataBlockAudioUrlMimeHintUnsupportedFallback() {
+        URLSource source =
+                URLSource.builder()
+                        .url("https://cdn.example.com/media/abc123")
+                        .mimeType("audio/flac")
+                        .build();
+        DataBlock dataBlock = DataBlock.builder().source(source).build();
+
+        Msg msg = Msg.builder().role(MsgRole.USER).content(List.of(dataBlock)).build();
+
+        OpenAIMessage result = converter.convertToMessage(msg, true);
+
         @SuppressWarnings("unchecked")
         List<OpenAIContentPart> parts = (List<OpenAIContentPart>) result.getContent();
         assertEquals(1, parts.size());
