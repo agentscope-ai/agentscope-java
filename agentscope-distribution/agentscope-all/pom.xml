@@ -608,6 +608,12 @@
                             <artifactId>spring-webflux</artifactId>
                             <version>7.0.7</version>
                         </additionalDependency>
+                        <!-- RocketMQ is optional on the extension, but required to resolve its aggregated sources. -->
+                        <additionalDependency>
+                            <groupId>org.apache.rocketmq</groupId>
+                            <artifactId>rocketmq-client-java</artifactId>
+                            <version>5.2.2</version>
+                        </additionalDependency>
                     </additionalDependencies>
                     <show>public</show>
                     <charset>UTF-8</charset>

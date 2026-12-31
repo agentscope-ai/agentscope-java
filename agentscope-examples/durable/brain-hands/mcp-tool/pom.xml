@@ -27,6 +27,9 @@
     <artifactId>agentscope-durable-example-mcp-tool</artifactId>
     <name>AgentScope Durable - Brain Hands MCP Tool Example</name>
     <description>Brain calls a service directory MCP server through RocketMQ Hands</description>
+    <properties>
+        <rocketmq-client-java.version>5.2.2</rocketmq-client-java.version>
+    </properties>
     <dependencies>
         <dependency>
             <groupId>io.agentscope</groupId>
@@ -42,6 +45,11 @@
             <groupId>io.agentscope</groupId>
             <artifactId>agentscope-extensions-durable-rocketmq</artifactId>
             <version>${revision}</version>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.rocketmq</groupId>
+            <artifactId>rocketmq-client-java</artifactId>
+            <version>${rocketmq-client-java.version}</version>
         </dependency>
         <dependency>
             <groupId>org.springframework.boot</groupId>
