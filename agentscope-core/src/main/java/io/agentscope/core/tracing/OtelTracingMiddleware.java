@@ -20,6 +20,7 @@ import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.event.AgentEvent;
 import io.agentscope.core.event.AgentStartEvent;
 import io.agentscope.core.event.ModelCallEndEvent;
+import io.agentscope.core.event.ModelCallStartEvent;
 import io.agentscope.core.event.ToolResultEndEvent;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.middleware.ActingInput;
@@ -35,6 +36,7 @@ import io.opentelemetry.api.trace.Tracer;
 import io.opentelemetry.context.Context;
 import io.opentelemetry.instrumentation.reactor.v3_1.ContextPropagationOperator;
 import java.util.EnumSet;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -95,6 +97,14 @@ public class OtelTracingMiddleware implements MiddlewareBase {
             "gen_ai.usage.reasoning.output_tokens";
     private static final String AGENTSCOPE_USAGE_TOOL_USE_PROMPT_TOKENS =
             "agentscope.usage.tool_use_prompt_tokens";
+
+    /**
+     * Reactor Context key carrying the active OTEL {@link Context} of the surrounding model call.
+     * Auxiliary model calls issued inside the pipeline (e.g. a SUMMARY request during request
+     * preparation) read it to parent their own spans on the trace without crossing a thread
+     * boundary (#4269).
+     */
+    public static final String OTEL_REACTOR_CONTEXT_KEY = "agentscope.otel.context";
 
     private static volatile boolean hookRegistered = false;
 
@@ -264,6 +274,9 @@ public class OtelTracingMiddleware implements MiddlewareBase {
                                                 if (event instanceof ModelCallEndEvent mce) {
                                                     setModelResponseAttributes(span, mce);
                                                 }
+                                                if (event instanceof ModelCallStartEvent mcs) {
+                                                    setPreparedContextAttributes(span, mcs);
+                                                }
                                             })
                                     .doOnComplete(
                                             () -> {
@@ -287,7 +300,8 @@ public class OtelTracingMiddleware implements MiddlewareBase {
                                                     span.setStatus(StatusCode.ERROR, "cancelled");
                                                     span.end();
                                                 }
-                                            }),
+                                            })
+                                    .contextWrite(c -> c.put(OTEL_REACTOR_CONTEXT_KEY, otelCtx)),
                             otelCtx);
                 });
     }
@@ -396,6 +410,31 @@ public class OtelTracingMiddleware implements MiddlewareBase {
     private void setToolCallIds(Span span, Set<String> callIds) {
         if (!callIds.isEmpty()) {
             span.setAttribute("gen_ai.tool.call.id", String.join(",", callIds));
+        }
+    }
+
+    /**
+     * Surfaces the prepared-context digest carried on {@link ModelCallStartEvent}: the token
+     * estimate, applied transforms (e.g. {@code history_compaction}), and the validation status
+     * describe the post-preparation view the provider actually receives — the hook-entry message
+     * list is only the pre-prepare snapshot (#4269).
+     */
+    private void setPreparedContextAttributes(Span span, ModelCallStartEvent event) {
+        Map<String, Object> metadata = event.getMetadata();
+        if (metadata == null) {
+            return;
+        }
+        Object tokens = metadata.get("contextTokens");
+        if (tokens instanceof Number n) {
+            span.setAttribute("agentscope.context.estimated_input_tokens", n.longValue());
+        }
+        Object transforms = metadata.get("contextTransforms");
+        if (transforms != null && !String.valueOf(transforms).isBlank()) {
+            span.setAttribute("agentscope.context.transforms", String.valueOf(transforms));
+        }
+        Object validation = metadata.get("contextValidation");
+        if (validation != null && !String.valueOf(validation).isBlank()) {
+            span.setAttribute("agentscope.context.validation", String.valueOf(validation));
         }
     }
 

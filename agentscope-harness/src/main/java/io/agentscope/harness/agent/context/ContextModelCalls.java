@@ -23,8 +23,15 @@ import io.agentscope.core.middleware.ModelCallInput;
 import io.agentscope.core.middleware.ModelRequestPreparer;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.Model;
+import io.agentscope.core.tracing.OtelTracingMiddleware;
+import io.opentelemetry.api.GlobalOpenTelemetry;
+import io.opentelemetry.api.trace.Span;
+import io.opentelemetry.api.trace.StatusCode;
+import io.opentelemetry.api.trace.Tracer;
+import io.opentelemetry.context.Context;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 import reactor.core.publisher.Flux;
 
 /** Budget-only auxiliary call boundary: never recursively compacts or injects task state. */
@@ -42,16 +49,94 @@ public final class ContextModelCalls {
                                         UUID.randomUUID().toString(),
                                         ModelRequestPreparer.Purpose.SUMMARY)
                                 .flatMapMany(
-                                        input ->
-                                                RecordedModels.wrap(
-                                                        input.model(),
-                                                        subscriber.getOrDefault(
-                                                                AgentBase.RUNTIME_CONTEXT_KEY,
-                                                                RuntimeContext.empty()),
-                                                        "SUMMARY")
-                                                        .stream(
-                                                                input.messages(),
-                                                                input.tools(),
-                                                                input.options())));
+                                        input -> {
+                                            Flux<ChatResponse> stream =
+                                                    RecordedModels.wrap(
+                                                            input.model(),
+                                                            subscriber.getOrDefault(
+                                                                    AgentBase.RUNTIME_CONTEXT_KEY,
+                                                                    RuntimeContext.empty()),
+                                                            "SUMMARY")
+                                                            .stream(
+                                                                    input.messages(),
+                                                                    input.tools(),
+                                                                    input.options());
+                                            return withObservabilitySpan(
+                                                    model, input, stream, subscriber);
+                                        }));
+    }
+
+    /**
+     * Opens a child {@code chat} span for the auxiliary call when a trace is active. These calls
+     * never cross the {@code ON_MODEL_CALL} middleware seam — they would otherwise be invisible
+     * to tracing entirely (#4269). The parent OTEL context is read from the Reactor Context (set
+     * by {@link OtelTracingMiddleware#onModelCall}); without an active trace this is a no-op, so
+     * untraced deployments keep their previous behavior.
+     */
+    private static Flux<ChatResponse> withObservabilitySpan(
+            Model model,
+            ModelCallInput input,
+            Flux<ChatResponse> stream,
+            reactor.util.context.ContextView subscriber) {
+        Context parent =
+                subscriber.getOrDefault(OtelTracingMiddleware.OTEL_REACTOR_CONTEXT_KEY, null);
+        if (parent == null) {
+            // Fall back to the thread-local scope for pipelines wired with the OTEL Reactor
+            // integration instead of the middleware.
+            parent = Context.current();
+        }
+        if (!Span.fromContext(parent).getSpanContext().isValid()) {
+            return stream;
+        }
+        String modelName = model != null ? model.getModelName() : "unknown";
+        Tracer tracer = GlobalOpenTelemetry.get().getTracer("io.agentscope.harness");
+        Span span =
+                tracer.spanBuilder("chat " + modelName)
+                        .setParent(parent)
+                        .setAttribute("gen_ai.operation.name", "chat")
+                        .setAttribute("gen_ai.request.model", modelName)
+                        .setAttribute(
+                                "gen_ai.request.messages.count", (long) input.messages().size())
+                        .setAttribute("agentscope.call.purpose", "SUMMARY")
+                        .startSpan();
+        AtomicBoolean ended = new AtomicBoolean(false);
+        return stream.doOnNext(
+                        response -> {
+                            var usage = response.getUsage();
+                            if (usage != null) {
+                                if (usage.getInputTokens() >= 0) {
+                                    span.setAttribute(
+                                            "gen_ai.usage.input_tokens",
+                                            (long) usage.getInputTokens());
+                                }
+                                if (usage.getOutputTokens() >= 0) {
+                                    span.setAttribute(
+                                            "gen_ai.usage.output_tokens",
+                                            (long) usage.getOutputTokens());
+                                }
+                            }
+                        })
+                .doOnComplete(
+                        () -> {
+                            if (ended.compareAndSet(false, true)) {
+                                span.setStatus(StatusCode.OK);
+                                span.end();
+                            }
+                        })
+                .doOnError(
+                        error -> {
+                            if (ended.compareAndSet(false, true)) {
+                                span.setStatus(StatusCode.ERROR, error.getMessage());
+                                span.recordException(error);
+                                span.end();
+                            }
+                        })
+                .doOnCancel(
+                        () -> {
+                            if (ended.compareAndSet(false, true)) {
+                                span.setStatus(StatusCode.ERROR, "cancelled");
+                                span.end();
+                            }
+                        });
     }
 }
