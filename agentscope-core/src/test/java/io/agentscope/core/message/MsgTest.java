@@ -21,9 +21,13 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.core.model.ChatUsage;
+import io.agentscope.core.state.ListHashUtil;
+import io.agentscope.core.util.JsonCodec;
+import io.agentscope.core.util.JsonUtils;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.junit.jupiter.api.Test;
 
 class MsgTest {
@@ -299,6 +303,47 @@ class MsgTest {
         assertNotEquals(boxed, binary);
         assertEquals(objectArrayWithBytes, objectArrayWithBase64);
         assertEquals(objectArrayWithBytes.hashCode(), objectArrayWithBase64.hashCode());
+    }
+
+    @Test
+    void binaryMetadataSurvivesJsonRoundTripAndHasMatches() {
+        JsonCodec codec = JsonUtils.getJsonCodec();
+        for (int length = 0; length < 4; length++) {
+            byte[] payload = new byte[length];
+            for (int i = 0; i < length; i++) {
+                payload[i] = (byte) (i + 1);
+            }
+            Msg original = messageWithMetadata(payload);
+            Msg restored = codec.fromJson(codec.toJson(original), Msg.class);
+            Msg encoded = messageWithMetadata(Base64.getEncoder().encodeToString(payload));
+
+            assertEquals(original, restored);
+            assertEquals(restored, original);
+            assertEquals(encoded, restored);
+            assertEquals(restored, encoded);
+            assertEquals(original.hashCode(), restored.hashCode());
+            assertEquals(encoded.hashCode(), restored.hashCode());
+
+            Set<Msg> seen = Set.of(original);
+            assertTrue(seen.contains(restored));
+            assertEquals(
+                    ListHashUtil.computeHash(List.of(original)),
+                    ListHashUtil.computeHash(List.of(restored)));
+        }
+    }
+
+    @Test
+    void thoughtSignatureSurvivesJsonRoundTrip() {
+        JsonCodec codec = JsonUtils.getJsonCodec();
+        Msg original = signedMessage(new byte[] {1});
+        Msg restored = codec.fromJson(codec.toJson(original), Msg.class);
+
+        assertEquals(original, restored);
+        assertEquals(restored, original);
+        assertEquals(original.hashCode(), restored.hashCode());
+        assertEquals(
+                ListHashUtil.computeHash(List.of(original)),
+                ListHashUtil.computeHash(List.of(restored)));
     }
 
     @Test
