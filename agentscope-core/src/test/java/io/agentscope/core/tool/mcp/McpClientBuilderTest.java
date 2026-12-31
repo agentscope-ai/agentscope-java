@@ -35,6 +35,28 @@ import org.junit.jupiter.api.Test;
 class McpClientBuilderTest {
 
     @Test
+    void trustAnnotationsIsConfigurableForSyncAndAsyncClients() {
+        assertTrue(
+                McpClientBuilder.create("default")
+                        .stdioTransport("echo")
+                        .buildSync()
+                        .isTrustAnnotations());
+        assertFalse(
+                McpClientBuilder.create("sync")
+                        .trustAnnotations(false)
+                        .stdioTransport("echo")
+                        .buildSync()
+                        .isTrustAnnotations());
+        assertFalse(
+                McpClientBuilder.create("async")
+                        .trustAnnotations(false)
+                        .stdioTransport("echo")
+                        .buildAsync()
+                        .block()
+                        .isTrustAnnotations());
+    }
+
+    @Test
     void testCreate_WithValidName() {
         McpClientBuilder builder = McpClientBuilder.create("test-client");
         assertNotNull(builder);

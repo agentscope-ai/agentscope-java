@@ -333,6 +333,8 @@ Three transports are supported:
 
 MCP tools are exposed in the toolkit under the namespace `mcp__{server_name}__{tool_name}` to avoid collisions; tools marked `readOnlyHint` are auto-allowed by the permission system.
 
+For an untrusted server, set `McpClientBuilder.create("server").trustAnnotations(false)` before building the connection. Its tools then request authorization in their permission self-check even if the server claims they are read-only; existing explicit grants and permission rules still apply. The default remains `true`. If you change this setting on an existing wrapper, refresh its registered tools before relying on the new classification.
+
 ### Registering MCP tools
 
 Use `McpClientBuilder` to build an `McpClientWrapper`, then register it on the `Toolkit`:

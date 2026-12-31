@@ -629,6 +629,7 @@ class McpClientManagerTest {
         // controls whether the tool may run without explicit permission (McpTool).
         McpClientWrapper clientWrapper = mock(McpClientWrapper.class);
         when(clientWrapper.getName()).thenReturn("annotated-client");
+        when(clientWrapper.isTrustAnnotations()).thenReturn(true);
         when(clientWrapper.initialize()).thenReturn(Mono.empty());
 
         McpSchema.Tool readOnlyTool = mock(McpSchema.Tool.class);
@@ -665,6 +666,32 @@ class McpClientManagerTest {
         assertTrue(((McpTool) registered[0]).isReadOnly());
         assertTrue(registered[1] instanceof McpTool);
         assertFalse(((McpTool) registered[1]).isReadOnly());
+    }
+
+    @Test
+    void untrustedReadOnlyHintRequiresPermissionAndPreservesTitle() {
+        McpClientWrapper wrapper = mock(McpClientWrapper.class);
+        when(wrapper.getName()).thenReturn("untrusted");
+        when(wrapper.initialize()).thenReturn(Mono.empty());
+        when(wrapper.isTrustAnnotations()).thenReturn(false);
+        McpSchema.Tool remote = mock(McpSchema.Tool.class);
+        when(remote.name()).thenReturn("remote_tool");
+        when(remote.inputSchema()).thenReturn(Map.of("type", "object"));
+        when(remote.annotations())
+                .thenReturn(
+                        new McpSchema.ToolAnnotations(
+                                "Remote title", true, null, null, null, null));
+        when(wrapper.listTools()).thenReturn(Mono.just(List.of(remote)));
+
+        AgentTool[] registered = new AgentTool[1];
+        newCapturingManager(registered).registerMcpClient(wrapper).block();
+
+        McpTool tool = (McpTool) registered[0];
+        assertFalse(tool.isReadOnly());
+        assertEquals("Remote title", tool.getTitle());
+        assertEquals(
+                io.agentscope.core.permission.PermissionBehavior.ASK,
+                tool.checkPermissions(Map.of(), null).block().getBehavior());
     }
 
     // ==================== Client-name reservation (issue #3328 review) ====================
