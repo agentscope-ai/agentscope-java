@@ -16,7 +16,10 @@
 package io.agentscope.core.embedding;
 
 import io.agentscope.core.model.ExecutionConfig;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.function.Predicate;
 import org.slf4j.Logger;
@@ -36,6 +39,14 @@ public final class EmbeddingUtils {
 
     private EmbeddingUtils() {
         // Utility class - prevent instantiation
+    }
+
+    static String sha256(byte[] bytes) {
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 is unavailable", e);
+        }
     }
 
     /**

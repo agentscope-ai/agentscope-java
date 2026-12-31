@@ -17,10 +17,12 @@ package io.agentscope.core.embedding.openai;
 
 import com.openai.client.OpenAIClient;
 import com.openai.client.okhttp.OpenAIOkHttpClient;
+import com.openai.core.ClientOptions;
 import com.openai.models.embeddings.CreateEmbeddingResponse;
 import com.openai.models.embeddings.Embedding;
 import com.openai.models.embeddings.EmbeddingCreateParams;
 import io.agentscope.core.Version;
+import io.agentscope.core.embedding.EmbeddingCacheIdentity;
 import io.agentscope.core.embedding.EmbeddingException;
 import io.agentscope.core.embedding.EmbeddingModel;
 import io.agentscope.core.embedding.EmbeddingResponse;
@@ -32,6 +34,7 @@ import io.agentscope.core.model.ExecutionConfig;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -51,7 +54,7 @@ import reactor.core.publisher.Mono;
  * <p>Reuses one lazily initialized SDK client per model, including concurrent calls and retries.
  * Close the model when it is no longer needed, after all embedding operations have completed.
  */
-public class OpenAITextEmbedding implements EmbeddingModel, AutoCloseable {
+public class OpenAITextEmbedding implements EmbeddingModel, EmbeddingCacheIdentity, AutoCloseable {
 
     private static final Logger log = LoggerFactory.getLogger(OpenAITextEmbedding.class);
 
@@ -294,6 +297,12 @@ public class OpenAITextEmbedding implements EmbeddingModel, AutoCloseable {
     @Override
     public int getDimensions() {
         return dimensions;
+    }
+
+    @Override
+    public Map<String, String> cacheParameters() {
+        String endpoint = baseUrl != null ? baseUrl : ClientOptions.PRODUCTION_URL;
+        return EmbeddingCacheIdentity.forEndpoint(endpoint);
     }
 
     /**

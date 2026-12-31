@@ -15,6 +15,8 @@
  */
 package io.agentscope.core.embedding;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
+
 /**
  * Represents an embedding response from an embedding model.
  *
@@ -54,6 +56,17 @@ public class EmbeddingResponse {
      */
     public EmbeddingUsage getUsage() {
         return usage;
+    }
+
+    /**
+     * Indicates whether this response came from the embedding cache.
+     *
+     * @return true if the usage identifies a cache hit, false for provider responses including
+     *     those without usage
+     */
+    @JsonIgnore
+    public boolean isCacheHit() {
+        return usage != null && usage.isCacheHit();
     }
 
     /**
