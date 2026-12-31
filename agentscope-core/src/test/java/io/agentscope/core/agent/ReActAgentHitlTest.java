@@ -283,6 +283,14 @@ class ReActAgentHitlTest {
                 .build();
     }
 
+    private static Msg userTextMsg(String text) {
+        return Msg.builder()
+                .name("user")
+                .role(MsgRole.USER)
+                .content(TextBlock.builder().text(text).build())
+                .build();
+    }
+
     private static String toolResultText(ToolResultBlock tr) {
         return tr.getOutput().stream()
                 .filter(b -> b instanceof TextBlock)
@@ -371,6 +379,64 @@ class ReActAgentHitlTest {
 
         RequestStopEvent stop = (RequestStopEvent) events.get(iStop);
         assertEquals(GenerateReason.PERMISSION_ASKING, stop.getGenerateReason());
+    }
+
+    @Test
+    void orphanedAskingToolIsCancelledByANewUserMessage() {
+        // #3135: an interrupted run can persist ASKING tool calls. The next call with a plain
+        // user message (no ConfirmResult) must cancel the abandoned calls — denied results in
+        // context, warning events — and re-reason on the user's message instead of throwing
+        // the resume error on every later turn.
+        ChatModelBase model =
+                new ScriptedModel(
+                        List.of(
+                                () -> Flux.just(toolUseResponse("tc1", "ask", "ping")),
+                                () -> Flux.just(textResponse("after-cancel"))));
+        ReActAgent agent = buildAgent(model, toolkitWith(new AskingTool("ask")));
+
+        Msg firstResult = agent.call(List.of()).block();
+        assertNotNull(firstResult);
+        assertEquals(GenerateReason.PERMISSION_ASKING, firstResult.getGenerateReason());
+
+        Msg secondResult = agent.call(List.of(userTextMsg("just continue, skip the plan"))).block();
+        assertNotNull(secondResult);
+        assertEquals("after-cancel", secondResult.getTextContent());
+
+        List<ToolResultBlock> denied =
+                agent.getAgentState().getContext().stream()
+                        .flatMap(m -> m.getContentBlocks(ToolResultBlock.class).stream())
+                        .filter(tr -> "tc1".equals(tr.getId()))
+                        .toList();
+        assertEquals(1, denied.size(), "the abandoned call gets exactly one result");
+        assertEquals(ToolResultState.DENIED, denied.get(0).getState());
+        assertTrue(
+                toolResultText(denied.get(0)).contains("ASKING"),
+                "the result must explain the cancellation");
+
+        // The model must have seen the user's fresh instruction alongside the cancellation.
+        assertTrue(
+                agent.getAgentState().getContext().stream()
+                        .anyMatch(
+                                m ->
+                                        m.getRole() == MsgRole.USER
+                                                && "just continue, skip the plan"
+                                                        .equals(m.getTextContent())),
+                "the caller's message must reach the context");
+    }
+
+    @Test
+    void emptyResumeWhileAskingStillFailsWithTheResumeGuidance() {
+        // An empty submission is ambiguous (it does not say "cancel"), so the resume contract
+        // with its guidance stays: only a plain user message cancels orphaned ASKING calls.
+        ChatModelBase model =
+                new ScriptedModel(List.of(() -> Flux.just(toolUseResponse("tc1", "ask", "ping"))));
+        ReActAgent agent = buildAgent(model, toolkitWith(new AskingTool("ask")));
+
+        Msg firstResult = agent.call(List.of()).block();
+        assertNotNull(firstResult);
+        assertEquals(GenerateReason.PERMISSION_ASKING, firstResult.getGenerateReason());
+
+        assertThrows(IllegalStateException.class, () -> agent.call(List.of()).block());
     }
 
     @Test
@@ -831,49 +897,69 @@ class ReActAgentHitlTest {
     }
 
     @Test
-    void pendingToolRecoveryDoesNotSilentlySkipAskingToolForRegularPrompt() {
+    void pendingToolRecoveryCancelsAskingToolForRegularPrompt() {
+        // #3135: a regular prompt (no ConfirmResult) cancels the orphaned ASKING call with a
+        // denied result and proceeds, instead of wedging the session on the resume error.
         ChatModelBase model =
-                new ScriptedModel(List.of(() -> Flux.just(toolUseResponse("tc1", "ask", "ping"))));
+                new ScriptedModel(
+                        List.of(
+                                () -> Flux.just(toolUseResponse("tc1", "ask", "ping")),
+                                () -> Flux.just(textResponse("after-cancel"))));
         ReActAgent agent =
                 buildAgentWithPendingToolRecovery(model, toolkitWith(new AskingTool("ask")));
 
         agent.call(List.of()).block();
 
-        assertThrows(
-                Throwable.class,
-                () ->
-                        agent.call(
-                                        List.of(
-                                                Msg.builder()
-                                                        .name("user")
-                                                        .role(MsgRole.USER)
-                                                        .textContent("new prompt")
-                                                        .build()))
-                                .block(),
-                "regular input must not bypass an ASKING tool call");
+        Msg result =
+                agent.call(
+                                List.of(
+                                        Msg.builder()
+                                                .name("user")
+                                                .role(MsgRole.USER)
+                                                .textContent("new prompt")
+                                                .build()))
+                        .block();
+        assertNotNull(result, "the run must proceed past the orphaned ASKING call");
+
+        List<ToolResultBlock> denied =
+                agent.getAgentState().getContext().stream()
+                        .flatMap(m -> m.getContentBlocks(ToolResultBlock.class).stream())
+                        .filter(tr -> "tc1".equals(tr.getId()))
+                        .toList();
+        assertEquals(1, denied.size(), "the abandoned call gets exactly one denied result");
+        assertEquals(ToolResultState.DENIED, denied.get(0).getState());
     }
 
     @Test
-    void askingToolWithoutConfirmResultOnResumeThrows() {
+    void askingToolWithoutConfirmResultOnResumeIsCancelled() {
+        // #3135: a plain message cancels the orphaned ASKING call instead of failing the run.
         ChatModelBase model =
-                new ScriptedModel(List.of(() -> Flux.just(toolUseResponse("tc1", "ask", "x"))));
+                new ScriptedModel(
+                        List.of(
+                                () -> Flux.just(toolUseResponse("tc1", "ask", "x")),
+                                () -> Flux.just(textResponse("after-cancel"))));
         ReActAgent agent = buildAgent(model, toolkitWith(new AskingTool("ask")));
 
         agent.call(List.of()).block(); // pause
 
-        // Calling again without ConfirmResult must fail explicitly
-        assertThrows(
-                Throwable.class,
-                () ->
-                        agent.call(
-                                        List.of(
-                                                Msg.builder()
-                                                        .name("user")
-                                                        .role(MsgRole.USER)
-                                                        .textContent("hi")
-                                                        .build()))
-                                .block(),
-                "expected explicit failure when no ConfirmResult is supplied");
+        Msg result =
+                agent.call(
+                                List.of(
+                                        Msg.builder()
+                                                .name("user")
+                                                .role(MsgRole.USER)
+                                                .textContent("hi")
+                                                .build()))
+                        .block();
+        assertNotNull(result, "the run must proceed past the orphaned ASKING call");
+
+        List<ToolResultBlock> denied =
+                agent.getAgentState().getContext().stream()
+                        .flatMap(m -> m.getContentBlocks(ToolResultBlock.class).stream())
+                        .filter(tr -> "tc1".equals(tr.getId()))
+                        .toList();
+        assertEquals(1, denied.size(), "the abandoned call gets exactly one denied result");
+        assertEquals(ToolResultState.DENIED, denied.get(0).getState());
     }
 
     @Test
