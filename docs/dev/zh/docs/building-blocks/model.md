@@ -37,6 +37,8 @@ CredentialBase/
 | Anthropic | `agentscope-extensions-model-anthropic` | `io.agentscope.extensions.model.anthropic` |
 | Ollama | `agentscope-extensions-model-ollama` | `io.agentscope.extensions.model.ollama` |
 
+OpenAI 扩展内置了 `openai`（Chat Completions）、`deepseek`、`glm`、`kimi`、`minimax`、`volcengine` 和 `xai` 的模型目录。使用 Responses API 时，请安装 OpenAI Official 扩展并查询 `openai-official`。Anthropic、DashScope、Gemini 和 Ollama 扩展分别提供各自的目录。目录条目只描述模型，不能保证已安装对应的适配器或当前账号有访问权限。
+
 ### 迁移步骤
 
 1. 增加对应模型提供商扩展模块依赖。以 DashScope 为例：

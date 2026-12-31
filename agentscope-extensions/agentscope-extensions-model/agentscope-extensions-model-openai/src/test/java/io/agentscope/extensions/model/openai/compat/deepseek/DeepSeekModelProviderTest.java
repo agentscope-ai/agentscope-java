@@ -165,12 +165,12 @@ class DeepSeekModelProviderTest {
     }
 
     @Test
-    @DisplayName("Reports a context window of 0 for a model id the table does not key")
+    @DisplayName("Reports a context window of 0 for a model absent from the catalog and table")
     void createReportsZeroContextWindowForUnknownModelId() {
         ModelCreationContext context =
                 ModelCreationContext.builder().apiKey("test-deepseek-key").build();
 
-        Model model = new DeepSeekModelProvider().create("deepseek:deepseek-chat", context);
+        Model model = new DeepSeekModelProvider().create("deepseek:unknown-model", context);
 
         assertEquals(0, model.getContextWindowSize());
     }
