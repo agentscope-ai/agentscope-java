@@ -15,6 +15,8 @@
  */
 package io.agentscope.core.agent;
 
+import io.agentscope.core.event.AgentEvent;
+import io.agentscope.core.event.RequireUserConfirmEvent;
 import io.agentscope.core.hook.ActingChunkEvent;
 import io.agentscope.core.hook.Hook;
 import io.agentscope.core.hook.HookEvent;
@@ -24,8 +26,10 @@ import io.agentscope.core.hook.PostSummaryEvent;
 import io.agentscope.core.hook.ReasoningChunkEvent;
 import io.agentscope.core.hook.SummaryChunkEvent;
 import io.agentscope.core.message.ContentBlock;
+import io.agentscope.core.message.GenerateReason;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
+import io.agentscope.core.message.ToolCallState;
 import io.agentscope.core.message.ToolResultBlock;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -124,6 +128,30 @@ public class StreamingHook implements Hook {
             return Mono.just(event);
         }
         return Mono.just(event);
+    }
+
+    /** Projects the native request after the runtime has persisted the ASKING state. */
+    void onAgentEvent(AgentEvent event) {
+        if (!(event instanceof RequireUserConfirmEvent request)
+                || !options.shouldStream(EventType.REQUIRE_USER_CONFIRM)
+                || (event.getSource() != null && !event.getSource().isBlank())) {
+            return;
+        }
+        Msg.Builder message =
+                Msg.builder()
+                        .role(MsgRole.ASSISTANT)
+                        .content(
+                                request.getToolCalls().stream()
+                                        .<ContentBlock>map(
+                                                call -> call.withState(ToolCallState.ASKING))
+                                        .toList());
+        if (request.getReplyId() != null) {
+            message.metadata(Map.of(Msg.METADATA_CONFIRM_REQUEST_REPLY_ID, request.getReplyId()));
+        }
+        emitEvent(
+                EventType.REQUIRE_USER_CONFIRM,
+                message.generateReason(GenerateReason.PERMISSION_ASKING).build(),
+                true);
     }
 
     // ========== Helper Methods ==========

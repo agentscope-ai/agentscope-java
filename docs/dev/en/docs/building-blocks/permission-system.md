@@ -416,6 +416,14 @@ If the resume is sent with `streamEvents(List.of(resumeMsg))`, the stream includ
 the accepted results with the earlier `RequireUserConfirmEvent`; the event contains only
 the confirmations included in that resume call.
 
+For existing integrations using the deprecated `stream(..., StreamOptions)` API, the legacy
+`EventType.REQUIRE_USER_CONFIRM` is emitted for the local agent when selected by
+`StreamOptions` (including `ALL`). Its message carries the pending tool calls in
+`ASKING` state, `PERMISSION_ASKING`, and the request reply ID in metadata under
+`Msg.METADATA_CONFIRM_REQUEST_REPLY_ID`, when available. An SSE adapter can forward this
+control event unchanged before stream completion; do not interpret it as a tool result or
+execute a tool before confirmation. New integrations should use `streamEvents()`.
+
 Comparison of the two modes:
 
 | | Blocking `call()` | Streaming `streamEvents()` |

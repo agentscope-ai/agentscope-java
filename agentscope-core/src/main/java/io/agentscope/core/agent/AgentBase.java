@@ -16,6 +16,7 @@
 package io.agentscope.core.agent;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import io.agentscope.core.event.AgentEvent;
 import io.agentscope.core.hook.ErrorEvent;
 import io.agentscope.core.hook.Hook;
 import io.agentscope.core.hook.PostCallEvent;
@@ -95,6 +96,8 @@ import reactor.core.publisher.Sinks;
 @SuppressWarnings("deprecation")
 public abstract class AgentBase implements Agent {
 
+    // A per-agent key, whose value exists only for a single legacy stream subscription.
+    private final Object legacyStreamKey = new Object();
     private final String agentId;
     private final String name;
     private final String description;
@@ -1171,6 +1174,15 @@ public abstract class AgentBase implements Agent {
         return createEventStream(options, () -> call(msgs, schema));
     }
 
+    /** Forward typed permission events to the owning legacy stream, if this call has one. */
+    protected final Flux<AgentEvent> forwardLegacyPermissionEvents(Flux<AgentEvent> events) {
+        return events.transformDeferredContextual(
+                (source, context) -> {
+                    StreamingHook hook = context.getOrDefault(legacyStreamKey, null);
+                    return hook == null ? source : source.doOnNext(hook::onAgentEvent);
+                });
+    }
+
     /**
      * Helper method to create an event stream with proper hook lifecycle management.
      *
@@ -1213,8 +1225,10 @@ public abstract class AgentBase implements Agent {
                                                                                             SubagentEventBus
                                                                                                     .CONTEXT_KEY,
                                                                                             bus)
-                                                                                    .putAll(
-                                                                                            ctxView))
+                                                                                    .putAll(ctxView)
+                                                                                    .put(
+                                                                                            legacyStreamKey,
+                                                                                            streamingHook))
                                                             .doFinally(
                                                                     signalType -> {
                                                                         // Remove temporary hook

@@ -415,6 +415,14 @@ agent.call(List.of(resumeMsg)).block();
 `UserConfirmResultEvent`。使用它的 `replyId` 将本次接受的确认结果关联到之前的
 `RequireUserConfirmEvent`；该事件只包含本次恢复消息携带的确认结果。
 
+对于仍使用已弃用的 `stream(..., StreamOptions)` API 的现有集成，当
+`StreamOptions` 选择 `EventType.REQUIRE_USER_CONFIRM`（包括 `ALL`）时，
+本地 Agent 会发出该控制事件。其消息携带状态为 `ASKING` 的待确认工具、
+`PERMISSION_ASKING` 以及 metadata 中的请求 reply ID（如存在，键为
+`Msg.METADATA_CONFIRM_REQUEST_REPLY_ID`）。SSE 适配器可在流结束前直接转发
+此事件；不要将它视为工具结果，也不要在确认前执行工具。新的集成推荐使用
+`streamEvents()`。
+
 两种模式的区别：
 
 | | Blocking `call()` | Streaming `streamEvents()` |

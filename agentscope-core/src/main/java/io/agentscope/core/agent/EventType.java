@@ -95,5 +95,14 @@ public enum EventType {
      *
      * <p>Use this in {@link StreamOptions} to receive all events without filtering.
      */
-    ALL
+    ALL,
+
+    /**
+     * Permission confirmation is required before the listed tool calls may execute.
+     *
+     * <p>The message contains pending ToolUseBlocks in ASKING state, their reply identity in
+     * {@link io.agentscope.core.message.Msg#METADATA_CONFIRM_REQUEST_REPLY_ID}, when available,
+     * and the PERMISSION_ASKING generate reason. This is a control event, not a tool result.
+     */
+    REQUIRE_USER_CONFIRM
 }
