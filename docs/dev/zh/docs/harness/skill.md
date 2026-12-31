@@ -4,57 +4,46 @@ description: 四层技能合成、技能市场、自学习闭环
 en_link: /dev/en/docs/harness/skill
 ---
 
-一个 skill 就是一份写好的能力包：一个目录里放一份 `SKILL.md`（说明用途、给 agent 看的指令），可以再带一些参考文档、脚本或样例。写好后丢给 agent，它会在合适的时候自己用。
+Harness 先把技能名称和用途放入模型可见的目录，模型选中技能后再读取 `SKILL.md` 中的指令。参考资料和脚本留在技能目录里，只有任务用到时才读取，避免每次请求都带上所有技能的全文。
 
-Harness 让你从两个地方装 skill：
+要从空目录创建技能、运行脚本并检查加载结果，请看[教程：第一个技能](/dev/zh/docs/harness/skill-tutorial)。
 
-- **技能市场** —— Git 仓库、Nacos、MySQL、classpath、自定义后端
-- **工作区** —— `workspace/skills/` 下大家共用；`<userId>/skills/` 下按用户隔离
+## 配置技能来源
 
-两类来源同时生效，不需要二选一。除此之外，还可以打开**自学习闭环**：agent 自己起草 skill → 审核 → 后台周期性整理。
-
-一个 skill 目录长这样：
-
-```
-code-reviewer/
-├── SKILL.md           # 必需，YAML frontmatter（name + description）+ 给 agent 看的指令
-├── references/        # 可选，长篇参考资料，agent 按需读取
-│   └── style-guide.md
-└── scripts/           # 可选，agent 可以通过 shell 调用的脚本
-    └── run-checks.sh
-```
-
-`SKILL.md` 使用 UTF-8 编码，支持在开头的 `---` 前带有字节顺序标记（BOM）。
-
-SKILL.md 写法：
-
-```markdown
----
-name: code-reviewer
-description: 当用户需要代码评审、风格反馈或 PR 审核时使用。
----
-
-# Code Reviewer
-
-步骤：
-1. 读 `references/style-guide.md` 获取项目规范
-2. 跑 `scripts/run-checks.sh <目标路径>`，把结果汇总给用户
-```
-
-## 一个例子
-
-把团队的 skill 仓库接进来，agent 立刻就能用：
+在 `HarnessAgent` 的 Builder 上指定项目目录或注册技能仓库。两者可以同时使用。
 
 ```java
-HarnessAgent agent = HarnessAgent.builder()
-        .name("assistant")
-        .model(model)
-        .workspace(workspace)
-        .skillRepository(new GitSkillRepository("https://github.com/your-org/team-skills.git"))
-        .build();
+builder.projectGlobalSkillsDir(Path.of("shared-skills"))
+       .skillRepository(new GitSkillRepository("https://github.com/your-org/team-skills.git"));
 ```
 
-后续推理时 agent 看得到这个仓库里的 skill，需要哪个就调 `load_skill_through_path` 加载详情。
+## 同名技能的优先级
+
+四个来源都可能给出同名 skill。优先级从低到高：
+
+| 优先级 | 来源 | 怎么配 |
+|--------|------|--------|
+| 1（最低） | 项目全局目录 | `projectGlobalSkillsDir(Path)`，如 `~/.agentscope/skills/` |
+| 2 | 市场 | `skillRepository(...)`，后注册的覆盖先注册的 |
+| 3 | 工作区共用 | `workspace/skills/` |
+| 4（最高） | 用户隔离 | `<userId>/skills/` |
+
+下层独有的 skill 仍然保留，只在重名时被上层覆盖。
+
+举例：团队 Git 上有通用 `code-reviewer`，项目 `workspace/skills/code-reviewer/` 写了项目专属版本，那 agent 看到的就是项目版；Alice 又在自己目录覆盖了一份，那 Alice 调用时拿到的是她自己的版本，其他用户还是项目版。
+
+## 常用 Builder 选项
+
+| 方法 | 说明 |
+|------|------|
+| `skillRepository(repo)` | 追加一个市场；可重复调用 |
+| `skillRepositories(list)` | 一次性替换所有市场 |
+| `projectGlobalSkillsDir(path)` | 启用项目全局目录；目录不存在则跳过 |
+| `disableDynamicSkills()` | 关掉"每次推理前重新合并"，改成 build 时合并一次 |
+
+子 agent 自动继承父的市场列表和项目全局目录，不用重复配。
+
+什么时候用 `disableDynamicSkills()`：单次任务，跑完就退出；或市场后端慢、不想每轮拉。平时不用动这个开关。
 
 ## 接技能市场
 
@@ -180,34 +169,6 @@ workspace/
 - **沙箱（sandbox filesystem）** —— 宿主侧的用户目录在沙箱启动时通过 workspace projection 注入容器的 `/workspace`，agent 在沙箱里读到的是同一份。
 
 不管跑在哪种模式，`<userId>/skills/` 都按同样的优先级覆盖共用版。各模式下的隔离键、物理表现以及 `userId` 的作用，详见[文件系统](/dev/zh/docs/harness/filesystem#多用户隔离怎么实现)。
-
-## 同名冲突谁说了算
-
-四个来源都可能给出同名 skill。优先级从低到高：
-
-| 优先级 | 来源 | 怎么配 |
-|--------|------|--------|
-| 1（最低） | 项目全局目录 | `projectGlobalSkillsDir(Path)`，如 `~/.agentscope/skills/` |
-| 2 | 市场 | `skillRepository(...)`，后注册的覆盖先注册的 |
-| 3 | 工作区共用 | `workspace/skills/` |
-| 4（最高） | 用户隔离 | `<userId>/skills/` |
-
-下层独有的 skill 仍然保留，只在重名时被上层覆盖。
-
-举例：团队 Git 上有通用 `code-reviewer`，项目 `workspace/skills/code-reviewer/` 写了项目专属版本，那 agent 看到的就是项目版；Alice 又在自己目录覆盖了一份，那 Alice 调用时拿到的是她自己的版本，其他用户还是项目版。
-
-## 常用 Builder 选项
-
-| 方法 | 说明 |
-|------|------|
-| `skillRepository(repo)` | 追加一个市场；可重复调用 |
-| `skillRepositories(list)` | 一次性替换所有市场 |
-| `projectGlobalSkillsDir(path)` | 启用项目全局目录；目录不存在则跳过 |
-| `disableDynamicSkills()` | 关掉"每次推理前重新合并"，改成 build 时合并一次 |
-
-子 agent 自动继承父的市场列表和项目全局目录，不用重复配。
-
-什么时候用 `disableDynamicSkills()`：单次任务，跑完就退出；或市场后端慢、不想每轮拉。平时不用动这个开关。
 
 ## 自学习闭环（可选）
 

@@ -6,6 +6,12 @@ en_link: /dev/en/docs/durable/index
 
 AgentScope Durable 为 Harness 提供持久执行能力。应用提交的请求一经受理，就成为可独立查询和控制的任务（**Turn**）。Durable 保存任务的执行进度、等待条件和已收到的结果。客户端可以断开后重新观察任务，兼容的执行实例可以在原进程退出后接手任务。
 
+## 按任务查找
+
+- [第一次运行](/dev/zh/docs/durable/quickstart)介绍如何提交任务并查看执行结果。
+- 客户端断线后，按[会话事件](/dev/zh/docs/durable/features/session-events)中的游标规则恢复订阅。执行进程退出后，按[中断与恢复](/dev/zh/docs/durable/features/interruption-recovery)检查任务状态。
+- 需要把工具放到独立环境执行时，查看 [Brain 与 Hands 分离部署](/dev/zh/docs/durable/deployment/brain-and-hands)。
+
 ## 总体架构
 
 `DurableRuntime` 作为 Java 组件嵌入应用进程，与 Harness 一起运行。`HarnessAgent` 负责模型推理、工具选择和权限检查。Runtime 受理和调度 Turn，通过 `SessionBackend` 保存执行记录。`AgentScopeAdapter` 将两者连接起来，根据 Thread 绑定的 Agent 定义构建 HarnessAgent，并接入原生执行日志，使 Agent 能从已提交的位置继续。
