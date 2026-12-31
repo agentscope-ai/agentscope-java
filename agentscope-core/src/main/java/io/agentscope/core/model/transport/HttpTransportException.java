@@ -151,12 +151,7 @@ public class HttpTransportException extends RuntimeException {
     public String getMessage() {
         String baseMessage = super.getMessage();
         if (responseBody != null && !responseBody.isEmpty()) {
-            // Truncate very long response bodies (max 1000 chars) to avoid log overflow
-            String truncatedBody =
-                    responseBody.length() > 1000
-                            ? responseBody.substring(0, 1000) + "...(truncated)"
-                            : responseBody;
-            return baseMessage + " | Response body: " + truncatedBody;
+            return baseMessage + " | Response body: " + responsePreview(1000);
         }
         return baseMessage;
     }
@@ -175,13 +170,19 @@ public class HttpTransportException extends RuntimeException {
         }
         sb.append(super.getMessage());
         if (responseBody != null && !responseBody.isEmpty()) {
-            // Truncate very long response bodies
-            String truncatedBody =
-                    responseBody.length() > 500
-                            ? responseBody.substring(0, 500) + "...(truncated)"
-                            : responseBody;
-            sb.append("\nResponse body: ").append(truncatedBody);
+            sb.append("\nResponse body: ").append(responsePreview(500));
         }
         return sb.toString();
+    }
+
+    private String responsePreview(int limit) {
+        if (responseBody.length() <= limit) {
+            return responseBody;
+        }
+        int end = limit;
+        if (Character.isSurrogatePair(responseBody.charAt(end - 1), responseBody.charAt(end))) {
+            end--;
+        }
+        return responseBody.substring(0, end) + "...(truncated)";
     }
 }
