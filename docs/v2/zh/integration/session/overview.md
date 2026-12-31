@@ -29,6 +29,10 @@ en_link: /v2/en/integration/session/overview
 | `MysqlAgentStateStore` | `agentscope-extensions-mysql` | [已有数据库的场景](/v2/zh/integration/distributed/mysql) |
 | `OssAgentStateStore` | `agentscope-extensions-oss` | [阿里云生态](/v2/zh/integration/distributed/oss) |
 
+## 替换已保存的列表
+
+`AgentStateStore.save(userId, sessionId, key, values)` 接收完整列表。在 MySQL 和 PostgreSQL 中，传入空列表会清空该键下的列表项。若要保留原列表，请跳过这次调用。
+
 ## 文件存储并发
 
 `JsonFileAgentStateStore` 使用唯一临时同级文件并清理残留，同时使用有界的 256 个 JVM 级锁条带，按规范化绝对会话目录的哈希选择；不同存储实例和根目录别名共享这些锁条带。同会话的读取、保存和删除会串行执行，不同会话也可能因哈希碰撞而串行执行。这不是跨进程锁：每个会话必须由单个进程负责；多进程共享会话请使用数据库后端。
