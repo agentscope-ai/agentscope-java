@@ -21,10 +21,31 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 
 import io.agentscope.core.model.ChatUsage;
 import io.agentscope.core.util.JsonUtils;
+import java.util.HashMap;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
 
 class MsgUsageSerializationTest {
+
+    @Test
+    void legacyMetadataMapPreservesUsageMetadata() {
+        Msg msg =
+                Msg.builder()
+                        .name("assistant")
+                        .role(MsgRole.ASSISTANT)
+                        .textContent("hello")
+                        .metadata(
+                                new HashMap<>(
+                                        Map.of(
+                                                MessageMetadataKeys.CHAT_USAGE,
+                                                Map.of(
+                                                        "inputTokens",
+                                                        4,
+                                                        "metadata",
+                                                        Map.of("tier", "priority")))))
+                        .build();
+        assertEquals("priority", msg.getChatUsage().getMetadata().get("tier"));
+    }
 
     @Test
     void usageFieldRoundTripsViaJson() {

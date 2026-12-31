@@ -21,11 +21,30 @@ import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.ChatUsage;
 import java.util.List;
+import java.util.Map;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 @DisplayName("StreamChatResponseAggregator Tests")
 class StreamChatResponseAggregatorTest {
+
+    @Test
+    void retainsProviderUsageMetadataAcrossChunks() {
+        StreamChatResponseAggregator agg = StreamChatResponseAggregator.create();
+        agg.append(
+                ChatResponse.builder()
+                        .usage(
+                                ChatUsage.builder()
+                                        .metadata(Map.of("tier", "standard", "first", 1))
+                                        .build())
+                        .build());
+        agg.append(
+                ChatResponse.builder()
+                        .usage(ChatUsage.builder().metadata(Map.of("tier", "priority")).build())
+                        .build());
+        assertEquals(
+                Map.of("tier", "priority", "first", 1), agg.getResponse().getUsage().getMetadata());
+    }
 
     @Test
     @DisplayName("Cumulative usage should take max, not sum")

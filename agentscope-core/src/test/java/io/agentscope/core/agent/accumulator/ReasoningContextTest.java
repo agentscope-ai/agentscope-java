@@ -50,6 +50,29 @@ class ReasoningContextTest {
     }
 
     @Test
+    void usageMetadataSurvivesStreamingAndLaterValuesWin() {
+        context.processChunk(
+                ChatResponse.builder()
+                        .id("msg-1")
+                        .content(List.of(TextBlock.builder().text("Hello").build()))
+                        .usage(
+                                ChatUsage.builder()
+                                        .metadata(Map.of("tier", "standard", "first", 1))
+                                        .build())
+                        .build());
+        context.processChunk(
+                ChatResponse.builder()
+                        .id("msg-1")
+                        .content(List.of())
+                        .usage(ChatUsage.builder().metadata(Map.of("tier", "priority")).build())
+                        .build());
+        assertEquals(Map.of("tier", "priority", "first", 1), context.getChatUsage().getMetadata());
+        assertEquals(
+                context.getChatUsage().getMetadata(),
+                context.buildFinalMessage().getChatUsage().getMetadata());
+    }
+
+    @Test
     @DisplayName("Should accumulate ChatUsage from single chunk")
     void testSingleChunkUsage() {
         ChatUsage usage = ChatUsage.builder().inputTokens(100).outputTokens(50).time(1.5).build();

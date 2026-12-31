@@ -63,6 +63,7 @@ public class ReasoningContext {
     private int reasoningTokens = 0;
     private int toolUsePromptTokens = 0;
     private double time = 0;
+    private final Map<String, Object> usageMetadata = new HashMap<>();
 
     // Provider-specific response metadata to propagate to the final message
     private final Map<String, Object> responseMetadata = new HashMap<>();
@@ -101,6 +102,7 @@ public class ReasoningContext {
             reasoningTokens = usage.getReasoningTokens();
             toolUsePromptTokens = usage.getToolUsePromptTokens();
             time = usage.getTime();
+            usageMetadata.putAll(usage.getMetadata());
         }
 
         // Propagate provider-specific metadata
@@ -198,7 +200,7 @@ public class ReasoningContext {
             metadata.put(MessageMetadataKeys.OUTPUT_LIMIT_REACHED, true);
         }
         ChatUsage chatUsage = null;
-        if (inputTokens > 0 || outputTokens > 0 || time > 0) {
+        if (inputTokens > 0 || outputTokens > 0 || time > 0 || !usageMetadata.isEmpty()) {
             chatUsage =
                     ChatUsage.builder()
                             .inputTokens(inputTokens)
@@ -208,6 +210,7 @@ public class ReasoningContext {
                             .reasoningTokens(reasoningTokens)
                             .toolUsePromptTokens(toolUsePromptTokens)
                             .time(time)
+                            .metadata(usageMetadata)
                             .build();
             metadata.put(MessageMetadataKeys.CHAT_USAGE, chatUsage);
         }
@@ -324,7 +327,7 @@ public class ReasoningContext {
      * @return ChatUsage with accumulated tokens, or null if no usage data
      */
     public ChatUsage getChatUsage() {
-        if (inputTokens > 0 || outputTokens > 0 || time > 0) {
+        if (inputTokens > 0 || outputTokens > 0 || time > 0 || !usageMetadata.isEmpty()) {
             return ChatUsage.builder()
                     .inputTokens(inputTokens)
                     .outputTokens(outputTokens)
@@ -333,6 +336,7 @@ public class ReasoningContext {
                     .reasoningTokens(reasoningTokens)
                     .toolUsePromptTokens(toolUsePromptTokens)
                     .time(time)
+                    .metadata(usageMetadata)
                     .build();
         }
         return null;
