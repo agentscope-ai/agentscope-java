@@ -663,4 +663,119 @@ class ReasoningContextTest {
         assertTrue(emitted.isEmpty());
         assertNull(context.buildFinalMessage());
     }
+
+    @Test
+    @DisplayName("Should resolve tool identity across streamed fragments")
+    void testGetToolCallIdentityAcrossFragments() {
+        context.processChunk(
+                ChatResponse.builder()
+                        .id("msg-1")
+                        .content(
+                                List.of(
+                                        ToolUseBlock.builder()
+                                                .id("call_1")
+                                                .name("weather")
+                                                .content("{\"city\":")
+                                                .build()))
+                        .build());
+        context.processChunk(
+                ChatResponse.builder()
+                        .id("msg-1")
+                        .content(
+                                List.of(
+                                        ToolUseBlock.builder()
+                                                .id("call_1")
+                                                .name("__fragment__")
+                                                .content("\"Beijing\"}")
+                                                .build()))
+                        .build());
+
+        ToolCallsAccumulator.ToolCallIdentity identity = context.getToolCallIdentity("call_1");
+        assertNotNull(identity);
+        assertEquals("call_1", identity.id());
+        assertEquals("weather", identity.name());
+
+        List<ToolUseBlock> finals =
+                context.buildFinalMessage().getContentBlocks(ToolUseBlock.class);
+        assertEquals(1, finals.size());
+        assertEquals("{\"city\":\"Beijing\"}", finals.get(0).getContent());
+    }
+
+    @Test
+    @DisplayName("Should resolve parallel tool identities without cross-talk")
+    void testGetToolCallIdentityParallelCalls() {
+        context.processChunk(
+                ChatResponse.builder()
+                        .id("msg-1")
+                        .content(
+                                List.of(
+                                        ToolUseBlock.builder()
+                                                .id("call_a")
+                                                .name("weather")
+                                                .content("{\"city\":")
+                                                .build()))
+                        .build());
+        context.processChunk(
+                ChatResponse.builder()
+                        .id("msg-1")
+                        .content(
+                                List.of(
+                                        ToolUseBlock.builder()
+                                                .id("call_b")
+                                                .name("calculator")
+                                                .content("{\"expr\":")
+                                                .build()))
+                        .build());
+
+        ToolCallsAccumulator.ToolCallIdentity a = context.getToolCallIdentity("call_a");
+        ToolCallsAccumulator.ToolCallIdentity b = context.getToolCallIdentity("call_b");
+        assertNotNull(a);
+        assertNotNull(b);
+        assertEquals("weather", a.name());
+        assertEquals("calculator", b.name());
+        assertEquals("call_a", a.id());
+        assertEquals("call_b", b.id());
+        assertEquals(2, context.getAllAccumulatedToolCalls().size());
+    }
+
+    @Test
+    @DisplayName("Should not expose placeholder names through tool identity")
+    void testGetToolCallIdentityPlaceholderNameIsNull() {
+        context.processChunk(
+                ChatResponse.builder()
+                        .id("msg-1")
+                        .content(
+                                List.of(
+                                        ToolUseBlock.builder()
+                                                .id("call_p")
+                                                .name("__fragment__")
+                                                .content("{\"x\":")
+                                                .build()))
+                        .build());
+
+        ToolCallsAccumulator.ToolCallIdentity identity = context.getToolCallIdentity("call_p");
+        assertNotNull(identity);
+        assertEquals("call_p", identity.id());
+        assertNull(identity.name());
+        assertNull(
+                context.getToolCallIdentity(null),
+                "a placeholder-only first block has not updated lastToolCallKey");
+
+        context.processChunk(
+                ChatResponse.builder()
+                        .id("msg-1")
+                        .content(
+                                List.of(
+                                        ToolUseBlock.builder()
+                                                .id("call_p")
+                                                .name("search")
+                                                .content("1}")
+                                                .build()))
+                        .build());
+        ToolCallsAccumulator.ToolCallIdentity named = context.getToolCallIdentity("call_p");
+        assertNotNull(named);
+        assertEquals("search", named.name());
+        assertNotNull(context.getToolCallIdentity(null));
+        assertEquals("search", context.getToolCallIdentity(null).name());
+    }
 }

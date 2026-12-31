@@ -45,6 +45,15 @@ public class ToolCallsAccumulator implements ContentAccumulator<ToolUseBlock> {
 
     private static final Logger LOG = LoggerFactory.getLogger(ToolCallsAccumulator.class);
 
+    /**
+     * Lightweight identity of an accumulated tool call: its resolved ID and merged name.
+     *
+     * @hidden
+     * @param id the resolved tool call ID (provider ID or generated fallback)
+     * @param name the accumulated non-placeholder name, or null before a real name arrives
+     */
+    public record ToolCallIdentity(String id, String name) {}
+
     // Map to support multiple parallel tool calls
     // Key: tool identifier (ID, name, or index)
     private final Map<String, ToolCallBuilder> builders = new LinkedHashMap<>();
@@ -365,22 +374,43 @@ public class ToolCallsAccumulator implements ContentAccumulator<ToolUseBlock> {
      * @return The accumulated ToolUseBlock, or null if not found
      */
     public ToolUseBlock getAccumulatedToolCall(String id) {
+        ToolCallBuilder builder = findBuilder(id);
+        return builder != null ? builder.build() : null;
+    }
+
+    /**
+     * Get the resolved ID and accumulated name of a tool call without rebuilding its arguments.
+     *
+     * <p>Uses the same lookup rules as {@link #getAccumulatedToolCall(String)} but returns in
+     * constant time without copying raw content, merging arguments, or parsing JSON.
+     *
+     * @hidden
+     * @param id The tool call ID to look up
+     * @return The tool call identity, or null if not found
+     */
+    public ToolCallIdentity getToolCallIdentity(String id) {
+        ToolCallBuilder builder = findBuilder(id);
+        if (builder == null) {
+            return null;
+        }
+        return new ToolCallIdentity(builder.resolveId(), builder.name);
+    }
+
+    private ToolCallBuilder findBuilder(String id) {
         if (id != null && !id.isEmpty()) {
-            // First try to find by ID directly
             ToolCallBuilder builder = builders.get(id);
             if (builder != null) {
-                return builder.build();
+                return builder;
+            }
+            for (ToolCallBuilder candidate : builders.values()) {
+                if (id.equals(candidate.generatedId)) {
+                    return candidate;
+                }
             }
         }
-
-        // Fallback to lastToolCallKey if ID is empty or not found
         if (lastToolCallKey != null) {
-            ToolCallBuilder builder = builders.get(lastToolCallKey);
-            if (builder != null) {
-                return builder.build();
-            }
+            return builders.get(lastToolCallKey);
         }
-
         return null;
     }
 

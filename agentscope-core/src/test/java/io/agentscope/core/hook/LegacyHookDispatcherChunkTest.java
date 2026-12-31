@@ -17,6 +17,7 @@ package io.agentscope.core.hook;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -27,8 +28,10 @@ import io.agentscope.core.agent.accumulator.ReasoningContext;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.model.GenerateOptions;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -49,6 +52,15 @@ class LegacyHookDispatcherChunkTest {
                 .name("assistant")
                 .role(MsgRole.ASSISTANT)
                 .content(TextBlock.builder().text(text).build())
+                .build();
+    }
+
+    private static Msg toolChunk(String id, String name, String content) {
+        return Msg.builder()
+                .id("chunk-1")
+                .name("assistant")
+                .role(MsgRole.ASSISTANT)
+                .content(ToolUseBlock.builder().id(id).name(name).content(content).build())
                 .build();
     }
 
@@ -110,5 +122,63 @@ class LegacyHookDispatcherChunkTest {
         assertEquals(
                 "abc", accumulated.get().getTextContent(), "accumulated text must be the snapshot");
         assertEquals("c", incremental.get().getTextContent(), "the incremental chunk is unchanged");
+    }
+
+    @Test
+    @DisplayName("no accumulated tool call is built for a tool chunk when no hook is registered")
+    void toolChunkSkipsAccumulationWithoutHooks() {
+        LegacyHookDispatcher dispatcher = new LegacyHookDispatcher(agentWithHooks(List.of()));
+        ReasoningContext context = mock(ReasoningContext.class);
+
+        dispatcher
+                .fireReasoningChunk(toolChunk("call_1", "weather", "{\"city\":"), context, "model")
+                .block();
+
+        verify(context, never()).getAccumulatedToolCall(any());
+        verify(context, never()).getAccumulatedText();
+        verify(context, never()).getAccumulatedThinking();
+    }
+
+    @Test
+    @DisplayName("a registered hook still receives the accumulated tool chunk snapshot")
+    void registeredHookReceivesAccumulatedToolChunk() {
+        AtomicReference<Msg> accumulated = new AtomicReference<>();
+        AtomicReference<Msg> incremental = new AtomicReference<>();
+        Hook hook =
+                new Hook() {
+                    @Override
+                    public <T extends HookEvent> Mono<T> onEvent(T event) {
+                        if (event instanceof ReasoningChunkEvent chunk) {
+                            accumulated.set(chunk.getAccumulated());
+                            incremental.set(chunk.getIncrementalChunk());
+                        }
+                        return Mono.just(event);
+                    }
+                };
+
+        LegacyHookDispatcher dispatcher = new LegacyHookDispatcher(agentWithHooks(List.of(hook)));
+        ReasoningContext context = mock(ReasoningContext.class);
+        ToolUseBlock snapshot =
+                ToolUseBlock.builder()
+                        .id("call_1")
+                        .name("weather")
+                        .content("{\"city\":\"Beijing\"}")
+                        .input(Map.of("city", "Beijing"))
+                        .build();
+        when(context.getAccumulatedToolCall("call_1")).thenReturn(snapshot);
+
+        dispatcher
+                .fireReasoningChunk(toolChunk("call_1", "weather", "{\"city\":"), context, "model")
+                .block();
+
+        verify(context).getAccumulatedToolCall("call_1");
+        assertNotNull(accumulated.get(), "the hook must still see the accumulated tool snapshot");
+        ToolUseBlock accumulatedBlock = accumulated.get().getFirstContentBlock(ToolUseBlock.class);
+        assertEquals("call_1", accumulatedBlock.getId());
+        assertEquals("weather", accumulatedBlock.getName());
+        assertEquals("{\"city\":\"Beijing\"}", accumulatedBlock.getContent());
+        assertEquals("Beijing", accumulatedBlock.getInput().get("city"));
+        ToolUseBlock incrementalBlock = incremental.get().getFirstContentBlock(ToolUseBlock.class);
+        assertEquals("{\"city\":", incrementalBlock.getContent());
     }
 }

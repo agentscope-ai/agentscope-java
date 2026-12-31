@@ -24,6 +24,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.core.message.ToolUseBlock;
+import java.lang.reflect.Field;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -696,5 +697,181 @@ class ToolCallsAccumulatorTest {
         assertArrayEquals(
                 "sig".getBytes(),
                 (byte[]) toolCall.getMetadata().get(ToolUseBlock.METADATA_THOUGHT_SIGNATURE));
+    }
+
+    @Test
+    @DisplayName("getToolCallIdentity resolves parallel calls across placeholders and partial JSON")
+    void testGetToolCallIdentityExplicitParallelCalls() {
+        accumulator.add(
+                ToolUseBlock.builder().id("call_1").name("weather").content("{\"city\":").build());
+        accumulator.add(
+                ToolUseBlock.builder()
+                        .id("call_2")
+                        .name("calculator")
+                        .content("{\"expr\":")
+                        .build());
+        accumulator.add(
+                ToolUseBlock.builder().id("call_1").name("__fragment__").content("\"Bei").build());
+        accumulator.add(ToolUseBlock.builder().id("call_2").name("").content("\"1+").build());
+
+        ToolCallsAccumulator.ToolCallIdentity first = accumulator.getToolCallIdentity("call_1");
+        ToolCallsAccumulator.ToolCallIdentity second = accumulator.getToolCallIdentity("call_2");
+        assertNotNull(first);
+        assertEquals("call_1", first.id());
+        assertEquals("weather", first.name());
+        assertNotNull(second);
+        assertEquals("call_2", second.id());
+        assertEquals("calculator", second.name());
+
+        // Identity lookups must not disturb later finalization of the same builders.
+        accumulator.add(
+                ToolUseBlock.builder()
+                        .id("call_1")
+                        .name("__fragment__")
+                        .content("jing\"}")
+                        .build());
+        accumulator.add(
+                ToolUseBlock.builder().id("call_2").name("__fragment__").content("1\"}").build());
+        List<ToolUseBlock> finals = accumulator.buildAllToolCalls();
+        assertEquals(2, finals.size());
+        assertEquals("{\"city\":\"Beijing\"}", finals.get(0).getContent());
+        assertEquals("{\"expr\":\"1+1\"}", finals.get(1).getContent());
+        assertFalse(finals.get(0).hasMalformedArguments());
+        assertFalse(finals.get(1).hasMalformedArguments());
+    }
+
+    @Test
+    @DisplayName("getToolCallIdentity returns null on an empty accumulator")
+    void testGetToolCallIdentityReturnsNullWhenEmpty() {
+        assertNull(accumulator.getToolCallIdentity(null));
+        assertNull(accumulator.getToolCallIdentity(""));
+        assertNull(accumulator.getToolCallIdentity("nonexistent"));
+    }
+
+    @Test
+    @DisplayName("getToolCallIdentity falls back to the last tool call for null or empty IDs")
+    void testGetToolCallIdentityFallbackToLastKey() {
+        accumulator.add(
+                ToolUseBlock.builder()
+                        .id("call_1")
+                        .name("weather")
+                        .content("{\"city\":\"Tokyo\"}")
+                        .build());
+
+        ToolCallsAccumulator.ToolCallIdentity byNull = accumulator.getToolCallIdentity(null);
+        assertNotNull(byNull);
+        assertEquals("call_1", byNull.id());
+        assertEquals("weather", byNull.name());
+
+        ToolCallsAccumulator.ToolCallIdentity byEmpty = accumulator.getToolCallIdentity("");
+        assertNotNull(byEmpty);
+        assertEquals("call_1", byEmpty.id());
+        assertEquals("weather", byEmpty.name());
+    }
+
+    @Test
+    @DisplayName("getToolCallIdentity generates one stable ID and resolves it after last key moves")
+    void testGetToolCallIdentityMissingIdStableAcrossCallsAndReset() {
+        accumulator.add(ToolUseBlock.builder().name("first").content("{\"a\":").build());
+
+        ToolCallsAccumulator.ToolCallIdentity first = accumulator.getToolCallIdentity(null);
+        assertNotNull(first);
+        assertNotNull(first.id());
+        assertTrue(first.id().startsWith("tool_call_"));
+        assertEquals("first", first.name());
+        assertEquals(first.id(), accumulator.getAccumulatedToolCall(null).getId());
+
+        accumulator.add(ToolUseBlock.builder().name("second").content("{\"b\":").build());
+
+        // lastToolCallKey now points at the second call; lookup by the generated ID still
+        // resolves the first builder.
+        ToolCallsAccumulator.ToolCallIdentity firstById =
+                accumulator.getToolCallIdentity(first.id());
+        assertNotNull(firstById);
+        assertEquals(first.id(), firstById.id());
+        assertEquals("first", firstById.name());
+
+        ToolCallsAccumulator.ToolCallIdentity second = accumulator.getToolCallIdentity(null);
+        assertNotNull(second);
+        assertEquals("second", second.name());
+        assertNotEquals(first.id(), second.id());
+
+        List<ToolUseBlock> finals = accumulator.buildAllToolCalls();
+        assertEquals(first.id(), finals.get(0).getId());
+        assertEquals(second.id(), finals.get(1).getId());
+
+        accumulator.reset();
+        assertNull(accumulator.getToolCallIdentity(null));
+        accumulator.add(ToolUseBlock.builder().name("first").content("{\"a\":1}").build());
+        ToolCallsAccumulator.ToolCallIdentity afterReset = accumulator.getToolCallIdentity(null);
+        assertNotNull(afterReset);
+        assertNotEquals(first.id(), afterReset.id());
+    }
+
+    @Test
+    @DisplayName("getToolCallIdentity keeps placeholder and empty continuation names hidden")
+    void testGetToolCallIdentityPlaceholderNamesStayNull() {
+        accumulator.add(
+                ToolUseBlock.builder()
+                        .id("call_p")
+                        .name("__fragment__")
+                        .content("{\"a\":")
+                        .build());
+
+        ToolCallsAccumulator.ToolCallIdentity before = accumulator.getToolCallIdentity("call_p");
+        assertNotNull(before);
+        assertEquals("call_p", before.id());
+        assertNull(before.name());
+
+        accumulator.add(ToolUseBlock.builder().id("call_p").name("").content("1").build());
+        assertNull(accumulator.getToolCallIdentity("call_p").name());
+
+        accumulator.add(ToolUseBlock.builder().id("call_p").name("search").content("}").build());
+        ToolCallsAccumulator.ToolCallIdentity after = accumulator.getToolCallIdentity("call_p");
+        assertNotNull(after);
+        assertEquals("search", after.name());
+    }
+
+    @Test
+    @DisplayName(
+            "getToolCallIdentity works on incomplete JSON and leaves malformed detection intact")
+    void testGetToolCallIdentityIndependentOfJsonParsing() throws Exception {
+        accumulator.add(
+                ToolUseBlock.builder()
+                        .id("call_j")
+                        .name("write_file")
+                        .content("{\"path\":\"a")
+                        .build());
+
+        ToolCallsAccumulator.ToolCallIdentity identity = accumulator.getToolCallIdentity("call_j");
+        assertNotNull(identity);
+        assertEquals("call_j", identity.id());
+        assertEquals("write_file", identity.name());
+
+        // A build() on incomplete JSON would attempt parsing and record the parse exception in
+        // parseFailure; the identity lookup must leave the builder's parse state untouched.
+        Map<?, ?> builders = (Map<?, ?>) privateField(accumulator, "builders");
+        assertEquals(1, builders.size());
+        Object builder = builders.values().iterator().next();
+        assertNull(
+                privateField(builder, "parseFailure"),
+                "identity lookup must not attempt JSON parsing");
+
+        ToolUseBlock finalized = accumulator.buildAllToolCalls().get(0);
+        assertTrue(finalized.hasMalformedArguments());
+    }
+
+    private static Object privateField(Object target, String name) throws Exception {
+        Class<?> type = target.getClass();
+        while (type != null) {
+            try {
+                Field field = type.getDeclaredField(name);
+                field.setAccessible(true);
+                return field.get(target);
+            } catch (NoSuchFieldException e) {
+                type = type.getSuperclass();
+            }
+        }
+        throw new NoSuchFieldException(name);
     }
 }
