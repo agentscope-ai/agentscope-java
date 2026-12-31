@@ -38,7 +38,7 @@ import java.util.Map;
  * Specification for the local filesystem mode (with shell execution).
  *
  * <p>This spec produces a {@link LocalFilesystemWithShell} whose root is the agent workspace and
- * whose shell runs directly on the host as {@code sh -c <command>}. Long-term memory
+ * whose shell runs directly on the host ({@code sh -c} / {@code cmd.exe /c}). Long-term memory
  * ({@code MEMORY.md}, {@code memory/}) and session logs live on the same local disk.
  *
  * <p>Suitable for single-process deployments (personal assistants, CLI tools, local dev loops)
@@ -53,6 +53,7 @@ public class LocalFilesystemSpec {
     private int maxOutputBytes = 100_000;
     private final Map<String, String> env = new LinkedHashMap<>();
     private boolean inheritEnv = false;
+    private String shellPath;
 
     /**
      * Path-resolution policy for the upper {@link LocalFilesystemWithShell}. Defaults to
@@ -156,13 +157,17 @@ public class LocalFilesystemSpec {
         if (name == null || name.isBlank()) {
             throw new IllegalArgumentException("env name must not be blank");
         }
+        if (System.getProperty("os.name", "").regionMatches(true, 0, "Windows", 0, 7)) {
+            // Fold at assignment time: immutable map snapshots do not retain setter order.
+            this.env.keySet().removeIf(name::equalsIgnoreCase);
+        }
         this.env.put(name, value);
         return this;
     }
 
     /**
-     * Controls whether the parent process environment is inherited by shell commands. When
-     * {@code false} (default), only variables added via {@link #env(String, String)} are visible.
+     * Controls whether shell commands inherit the parent environment when {@link #env} overrides
+     * are present. With no overrides, shell commands keep the default process environment.
      *
      * @param inherit whether to inherit parent env
      * @return this spec
@@ -170,6 +175,36 @@ public class LocalFilesystemSpec {
     public LocalFilesystemSpec inheritEnv(boolean inherit) {
         this.inheritEnv = inherit;
         return this;
+    }
+
+    /**
+     * Shell that runs {@code execute()} commands, as a full path or a name looked up on
+     * {@code PATH}. Unset, commands run through {@code sh} on POSIX or {@code cmd.exe} on Windows.
+     *
+     * @param path shell executable, or {@code null} / blank to use the host default
+     * @return this spec
+     */
+    public LocalFilesystemSpec shellPath(String path) {
+        this.shellPath = path == null || path.isBlank() ? null : path.trim();
+        return this;
+    }
+
+    /**
+     * Returns the configured shell path.
+     *
+     * @return configured shell executable, or {@code null} when resolved per host
+     */
+    public String getShellPath() {
+        return shellPath;
+    }
+
+    /**
+     * Resolves the configured shell for delegation without copying the environment overrides.
+     *
+     * @return absolute executable path, or {@code null} when using the host default
+     */
+    public String resolveConfiguredShellPath() {
+        return LocalFilesystemWithShell.resolveConfiguredShellPath(shellPath, env);
     }
 
     /**
@@ -371,7 +406,8 @@ public class LocalFilesystemSpec {
                         env.isEmpty() ? null : Map.copyOf(env),
                         inheritEnv,
                         effectiveNamespaceFactory,
-                        effectiveProject);
+                        effectiveProject,
+                        shellPath);
         boolean boundaryEnabled =
                 namespaceBoundaryOverride != null
                         ? namespaceBoundaryOverride

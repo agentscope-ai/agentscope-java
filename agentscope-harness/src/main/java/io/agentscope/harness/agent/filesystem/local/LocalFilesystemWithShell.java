@@ -16,6 +16,7 @@
 package io.agentscope.harness.agent.filesystem.local;
 
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.harness.agent.filesystem.ShellSyntax;
 import io.agentscope.harness.agent.filesystem.model.ExecuteResponse;
 import io.agentscope.harness.agent.filesystem.model.WriteResult;
 import io.agentscope.harness.agent.filesystem.remote.store.NamespaceFactory;
@@ -39,10 +40,11 @@ import java.security.DigestInputStream;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
+import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -56,6 +58,8 @@ import org.slf4j.LoggerFactory;
  * <p>This implementation extends {@link LocalFilesystem} to add shell command execution
  * capabilities. Commands are executed directly on the host system without any
  * sandboxing, process isolation, or security restrictions.
+ *
+ * <p>The shell is the host default ({@code sh -c} / {@code cmd.exe /c}) unless one is configured.
  *
  * <p><b>WARNING:</b> This implementation grants agents BOTH direct filesystem access AND unrestricted
  * shell execution on your local machine. Use with extreme caution and only in
@@ -81,6 +85,9 @@ public class LocalFilesystemWithShell extends LocalFilesystem implements Abstrac
     private final int defaultTimeout;
     private final int maxOutputBytes;
     private final Map<String, String> env;
+
+    /** Shell {@code execute()} launches; see {@link ShellResolver}. */
+    private final ShellResolver.ResolvedShell resolvedShell;
 
     /**
      * Working directory passed to {@link ProcessBuilder#directory(java.io.File)} for shell
@@ -247,20 +254,7 @@ public class LocalFilesystemWithShell extends LocalFilesystem implements Abstrac
     }
 
     /**
-     * Most-complete constructor: filesystem operations follow {@code mode} and {@code pathPolicy}
-     * (see {@link LocalFilesystem#LocalFilesystem(Path, LocalFsMode, PathPolicy, int, NamespaceFactory)});
-     * shell commands run with {@code pwd = shellCwd} when set, otherwise the filesystem root.
-     *
-     * @param rootDir filesystem root for relative-path operations
-     * @param mode path-resolution policy ({@code null} treated as {@link LocalFsMode#UNRESTRICTED})
-     * @param pathPolicy allow-list for {@link LocalFsMode#ROOTED}; ignored otherwise
-     * @param timeout default shell timeout (seconds, must be positive)
-     * @param maxOutputBytes maximum UTF-8 bytes retained from output, excluding notices
-     * @param env environment variables for shell commands ({@code null} for empty)
-     * @param inheritEnv whether to inherit the parent process environment
-     * @param namespaceFactory optional per-user/session namespace factory
-     * @param shellCwd shell {@code pwd}; {@code null} falls back to {@code rootDir} (with
-     *     namespace prefix when configured)
+     * Same as the ten-argument constructor, with the shell resolved for the host.
      */
     public LocalFilesystemWithShell(
             Path rootDir,
@@ -272,6 +266,53 @@ public class LocalFilesystemWithShell extends LocalFilesystem implements Abstrac
             boolean inheritEnv,
             NamespaceFactory namespaceFactory,
             Path shellCwd) {
+        this(
+                rootDir,
+                mode,
+                pathPolicy,
+                timeout,
+                maxOutputBytes,
+                env,
+                inheritEnv,
+                namespaceFactory,
+                shellCwd,
+                null);
+    }
+
+    /**
+     * Most-complete constructor: filesystem operations follow {@code mode} and {@code pathPolicy}
+     * (see {@link LocalFilesystem#LocalFilesystem(Path, LocalFsMode, PathPolicy, int, NamespaceFactory)});
+     * shell commands run with {@code pwd = shellCwd} when set, otherwise the filesystem root.
+     *
+     * <p>A nonempty {@code env} replaces the child environment unless {@code inheritEnv} is true.
+     * With no overrides, the child keeps the default process environment. Looking up a configured
+     * shell uses the parent environment with explicit overrides independently of what the child gets.
+     *
+     * @param rootDir filesystem root for relative-path operations
+     * @param mode path-resolution policy ({@code null} treated as {@link LocalFsMode#UNRESTRICTED})
+     * @param pathPolicy allow-list for {@link LocalFsMode#ROOTED}; ignored otherwise
+     * @param timeout default shell timeout (seconds, must be positive)
+     * @param maxOutputBytes byte cap for captured shell output
+     * @param env environment variables for shell commands ({@code null} for empty)
+     * @param inheritEnv whether to inherit the parent process environment
+     * @param namespaceFactory optional per-user/session namespace factory
+     * @param shellCwd shell {@code pwd}; {@code null} falls back to {@code rootDir} (with
+     *     namespace prefix when configured)
+     * @param shellPath shell to launch, as a path or an executable name on {@code PATH};
+     *     {@code null} keeps the host default ({@code sh} on POSIX, {@code cmd.exe} on Windows).
+     *     See {@link ShellResolver}
+     */
+    public LocalFilesystemWithShell(
+            Path rootDir,
+            LocalFsMode mode,
+            PathPolicy pathPolicy,
+            int timeout,
+            int maxOutputBytes,
+            Map<String, String> env,
+            boolean inheritEnv,
+            NamespaceFactory namespaceFactory,
+            Path shellCwd,
+            String shellPath) {
         super(rootDir, mode, pathPolicy, 10, namespaceFactory);
 
         if (timeout <= 0) {
@@ -283,14 +324,16 @@ public class LocalFilesystemWithShell extends LocalFilesystem implements Abstrac
         this.sandboxId = "local-" + UUID.randomUUID().toString().substring(0, 8);
         this.shellCwd = shellCwd != null ? shellCwd.toAbsolutePath().normalize() : null;
 
-        if (inheritEnv) {
-            Map<String, String> merged = new java.util.HashMap<>(System.getenv());
-            if (env != null) {
-                merged.putAll(env);
-            }
-            this.env = Map.copyOf(merged);
-        } else {
-            this.env = env != null ? Map.copyOf(env) : Map.of();
+        boolean windows = ShellResolver.isWindows(System.getProperty("os.name"));
+        boolean configured = shellPath != null && !shellPath.isBlank();
+        Map<String, String> lookup =
+                inheritEnv || configured
+                        ? mergeEnvironment(System.getenv(), env, windows)
+                        : Map.of();
+        this.env = inheritEnv ? lookup : mergeEnvironment(Map.of(), env, windows);
+        this.resolvedShell = ShellResolver.resolve(shellPath, lookup);
+        if (configured) {
+            log.info("execute() runs commands with {}", resolvedShell.description());
         }
     }
 
@@ -351,11 +394,8 @@ public class LocalFilesystemWithShell extends LocalFilesystem implements Abstrac
         List<ProcessHandle> descendants = new ArrayList<>();
         try {
             Path workDir = resolveExecuteCwd(runtimeContext);
-            String osName = System.getProperty("os.name").toLowerCase();
             ProcessBuilder pb =
-                    (osName.contains("win")
-                                    ? new ProcessBuilder("cmd.exe", "/c", command)
-                                    : new ProcessBuilder("sh", "-c", command))
+                    new ProcessBuilder(resolvedShell.commandLine(command))
                             .directory(workDir.toFile())
                             .redirectErrorStream(false);
 
@@ -366,10 +406,11 @@ public class LocalFilesystemWithShell extends LocalFilesystem implements Abstrac
 
             stdout = new StreamCapture(runtimeContext, false);
             stderr = new StreamCapture(runtimeContext, true);
+            Charset charset = resolvedShell.outputCharset();
             proc = pb.start();
             // Synchronous spool writes apply disk backpressure, without a growing write queue.
-            stdoutDrainer = drainAsync(proc.getInputStream(), stdout, outputCharset(osName));
-            stderrDrainer = drainAsync(proc.getErrorStream(), stderr, outputCharset(osName));
+            stdoutDrainer = drainAsync(proc.getInputStream(), stdout, charset);
+            stderrDrainer = drainAsync(proc.getErrorStream(), stderr, charset);
 
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(effectiveTimeout);
             boolean finished;
@@ -486,6 +527,48 @@ public class LocalFilesystemWithShell extends LocalFilesystem implements Abstrac
                 }
             }
         }
+    }
+
+    @Override
+    public ShellSyntax shellSyntax() {
+        return resolvedShell.syntax();
+    }
+
+    /** Returns the executable used for process launch (a bare name for the host default). */
+    public String getShellExecutable() {
+        return resolvedShell.executable();
+    }
+
+    /** Windows variable names are case-insensitive: an explicit Path must replace inherited PATH. */
+    static Map<String, String> mergeEnvironment(
+            Map<String, String> base, Map<String, String> overrides, boolean windows) {
+        if (overrides == null || overrides.isEmpty()) {
+            return base;
+        }
+        Map<String, String> merged =
+                windows ? new TreeMap<>(String.CASE_INSENSITIVE_ORDER) : new HashMap<>();
+        merged.putAll(base);
+        merged.putAll(overrides);
+        return Map.copyOf(merged);
+    }
+
+    /**
+     * Resolves a configured shell to an absolute executable path without applying the lookup
+     * environment to any child process.
+     *
+     * @param shellPath configured shell executable path or name
+     * @param overrides environment overrides for lookup
+     * @return absolute executable path, or {@code null} for the host default
+     */
+    public static String resolveConfiguredShellPath(
+            String shellPath, Map<String, String> overrides) {
+        if (shellPath == null || shellPath.isBlank()) {
+            return null;
+        }
+        boolean windows = ShellResolver.isWindows(System.getProperty("os.name"));
+        return ShellResolver.resolve(
+                        shellPath, mergeEnvironment(System.getenv(), overrides, windows))
+                .executable();
     }
 
     /** The byte budget covers retained output; omission and recovery notices are additional. */
@@ -976,20 +1059,5 @@ public class LocalFilesystemWithShell extends LocalFilesystem implements Abstrac
                     + new String(
                             suffix, tailStart, suffix.length - tailStart, StandardCharsets.UTF_8);
         }
-    }
-
-    static Charset outputCharset(String osName) {
-        return outputCharset(osName, System.getProperty("native.encoding"));
-    }
-
-    static Charset outputCharset(String osName, String nativeEncoding) {
-        if (!osName.toLowerCase(Locale.ROOT).contains("win")) {
-            return StandardCharsets.UTF_8;
-        }
-
-        if (nativeEncoding != null && Charset.isSupported(nativeEncoding)) {
-            return Charset.forName(nativeEncoding);
-        }
-        return Charset.defaultCharset();
     }
 }

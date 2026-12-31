@@ -31,10 +31,13 @@ import io.agentscope.harness.agent.coordination.LocalPeriodicGate;
 import io.agentscope.harness.agent.coordination.PeriodicGate;
 import io.agentscope.harness.agent.coordination.StoreBackedPeriodicGate;
 import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
+import io.agentscope.harness.agent.filesystem.OverlayFilesystem;
+import io.agentscope.harness.agent.filesystem.local.LocalFilesystemWithShell;
 import io.agentscope.harness.agent.filesystem.remote.store.BaseStore;
 import io.agentscope.harness.agent.filesystem.remote.store.NamespaceFactory;
 import io.agentscope.harness.agent.filesystem.sandbox.SandboxBackedFilesystem;
 import io.agentscope.harness.agent.filesystem.spec.LocalFilesystemSpec;
+import io.agentscope.harness.agent.filesystem.util.FilesystemUtils;
 import io.agentscope.harness.agent.memory.MemoryConfig;
 import io.agentscope.harness.agent.memory.compaction.CompactionConfig;
 import io.agentscope.harness.agent.memory.compaction.ToolResultEvictionConfig;
@@ -200,6 +203,15 @@ final class HarnessAgentBuilderSupport {
      */
     static List<SubagentEntry> buildSubagentEntries(
             HarnessAgent.Builder b, Path resolvedWorkspace, SandboxBackedFilesystem sandboxFs) {
+        return buildSubagentEntries(
+                b, resolvedWorkspace, sandboxFs, resolveUnbuiltShellPath(b.localFilesystemSpec));
+    }
+
+    private static List<SubagentEntry> buildSubagentEntries(
+            HarnessAgent.Builder b,
+            Path resolvedWorkspace,
+            SandboxBackedFilesystem sandboxFs,
+            String localShell) {
         List<SubagentDeclaration> allDeclarations = new ArrayList<>(b.subagentDeclarations);
 
         Path subagentsDir = resolvedWorkspace.resolve("subagents");
@@ -207,36 +219,7 @@ final class HarnessAgentBuilderSupport {
             allDeclarations.addAll(
                     AgentSpecLoader.loadFromDirectory(subagentsDir, resolvedWorkspace));
         }
-
-        List<SubagentEntry> entries = new ArrayList<>();
-
-        entries.add(
-                new SubagentEntry(
-                        "general-purpose",
-                        "General-purpose subagent with same capabilities as the main agent."
-                                + " Use for any isolated task that can be fully delegated.",
-                        buildGeneralPurposeFactory(b, resolvedWorkspace, sandboxFs),
-                        null));
-
-        for (SubagentDeclaration decl : allDeclarations) {
-            entries.add(
-                    new SubagentEntry(
-                            decl.getName(),
-                            decl.getDescription(),
-                            buildDeclaredFactory(b, decl, resolvedWorkspace, sandboxFs),
-                            decl));
-        }
-
-        for (SubagentFactoryEntry custom : b.customSubagentFactories) {
-            entries.add(
-                    new SubagentEntry(
-                            custom.name(),
-                            custom.displayDescription(),
-                            custom.factory(),
-                            custom.declaration()));
-        }
-
-        return entries;
+        return buildSubagentEntries(b, resolvedWorkspace, sandboxFs, localShell, allDeclarations);
     }
 
     /**
@@ -247,6 +230,25 @@ final class HarnessAgentBuilderSupport {
      */
     static List<SubagentEntry> buildStaticSubagentEntries(
             HarnessAgent.Builder b, Path resolvedWorkspace, SandboxBackedFilesystem sandboxFs) {
+        return buildStaticSubagentEntries(
+                b, resolvedWorkspace, sandboxFs, resolveUnbuiltShellPath(b.localFilesystemSpec));
+    }
+
+    private static List<SubagentEntry> buildStaticSubagentEntries(
+            HarnessAgent.Builder b,
+            Path resolvedWorkspace,
+            SandboxBackedFilesystem sandboxFs,
+            String localShell) {
+        return buildSubagentEntries(
+                b, resolvedWorkspace, sandboxFs, localShell, b.subagentDeclarations);
+    }
+
+    private static List<SubagentEntry> buildSubagentEntries(
+            HarnessAgent.Builder b,
+            Path resolvedWorkspace,
+            SandboxBackedFilesystem sandboxFs,
+            String localShell,
+            List<SubagentDeclaration> declarations) {
         List<SubagentEntry> entries = new ArrayList<>();
 
         entries.add(
@@ -254,15 +256,23 @@ final class HarnessAgentBuilderSupport {
                         "general-purpose",
                         "General-purpose subagent with same capabilities as the main agent."
                                 + " Use for any isolated task that can be fully delegated.",
-                        buildGeneralPurposeFactory(b, resolvedWorkspace, sandboxFs),
+                        buildGeneralPurposeFactory(b, resolvedWorkspace, sandboxFs, localShell),
                         null));
 
-        for (SubagentDeclaration decl : b.subagentDeclarations) {
+        for (SubagentDeclaration decl : declarations) {
             entries.add(
                     new SubagentEntry(
                             decl.getName(),
                             decl.getDescription(),
-                            buildDeclaredFactory(b, decl, resolvedWorkspace, sandboxFs),
+                            buildDeclaredFactory(
+                                    b,
+                                    decl,
+                                    resolvedWorkspace,
+                                    sandboxFs,
+                                    b.journalConfigurer(),
+                                    Map.copyOf(b.filesystemRoutes),
+                                    b.localFilesystemSpec,
+                                    localShell),
                             decl));
         }
 
@@ -303,6 +313,15 @@ final class HarnessAgentBuilderSupport {
      */
     static SubagentFactory buildGeneralPurposeFactory(
             HarnessAgent.Builder b, Path workspace, SandboxBackedFilesystem sandboxFs) {
+        return buildGeneralPurposeFactory(
+                b, workspace, sandboxFs, resolveUnbuiltShellPath(b.localFilesystemSpec));
+    }
+
+    private static SubagentFactory buildGeneralPurposeFactory(
+            HarnessAgent.Builder b,
+            Path workspace,
+            SandboxBackedFilesystem sandboxFs,
+            String localShell) {
         final Model capturedModel = b.model;
         final var capturedToolsConfig = b.toolsConfigOverride;
         final var capturedSkillFilter = b.skillFilter;
@@ -391,6 +410,8 @@ final class HarnessAgentBuilderSupport {
                 sub.filesystem(capturedRemoteSpec);
             if (capturedBackend == null && capturedSandboxSpec != null)
                 sub.filesystem(capturedSandboxSpec);
+            if (capturedBackend == null && localShell != null)
+                sub.filesystem(inheritedLocalShell(localShell));
 
             if (capturedDisableFilesystemTools) sub.disableFilesystemTools();
             if (capturedDisableShellTool) sub.disableShellTool();
@@ -440,13 +461,20 @@ final class HarnessAgentBuilderSupport {
             SubagentDeclaration decl,
             Path mainWorkspace,
             SandboxBackedFilesystem sandboxFs) {
+        LocalFilesystemSpec localSpec = b.localFilesystemSpec;
+        String localShell =
+                decl.isRemote() || decl.getWorkspaceMode() == WorkspaceMode.SHARED
+                        ? null
+                        : resolveUnbuiltShellPath(localSpec);
         return buildDeclaredFactory(
                 b,
                 decl,
                 mainWorkspace,
                 sandboxFs,
                 b.journalConfigurer(),
-                Map.copyOf(b.filesystemRoutes));
+                Map.copyOf(b.filesystemRoutes),
+                localSpec,
+                localShell);
     }
 
     private static SubagentFactory buildDeclaredFactory(
@@ -455,7 +483,9 @@ final class HarnessAgentBuilderSupport {
             Path mainWorkspace,
             SandboxBackedFilesystem sandboxFs,
             Consumer<HarnessAgent.Builder> capturedJournal,
-            Map<String, AbstractFilesystem> capturedRoutes) {
+            Map<String, AbstractFilesystem> capturedRoutes,
+            LocalFilesystemSpec localSpec,
+            String localShell) {
         final Model capturedModel = b.model;
         final var capturedToolsConfig = b.toolsConfigOverride;
         final var capturedSkillFilter = b.skillFilter;
@@ -494,12 +524,6 @@ final class HarnessAgentBuilderSupport {
         // configured on the main agent.
         final ExecutionConfig capturedModelExec = b.modelExecutionConfig;
         final ExecutionConfig capturedToolExec = b.toolExecutionConfig;
-        // Snapshot of main agent's Local filesystem configuration. ISOLATED subagents get a
-        // fresh spec carrying the same project / additionalRoots / mode so PathPolicy stays in
-        // sync; without this, every isolated subagent would default to project=${user.dir} and
-        // lose any --add-dir style allow-list configured at the main level.
-        final io.agentscope.harness.agent.filesystem.spec.LocalFilesystemSpec
-                capturedLocalFilesystemSpec = b.localFilesystemSpec;
         final List<AgentSkillRepository> capturedSkillRepos = List.copyOf(b.skillRepositories);
         final Path capturedProjectGlobalSkillsDir = b.projectGlobalSkillsDir;
         final CompactionConfig capturedCompactionConfig = b.compactionConfig;
@@ -574,9 +598,8 @@ final class HarnessAgentBuilderSupport {
                 sub.filesystem(capturedSandboxSpec);
             } else if (capturedRemoteSpec != null) {
                 sub.filesystem(capturedRemoteSpec);
-            } else if (decl.getWorkspaceMode() != WorkspaceMode.SHARED
-                    && capturedLocalFilesystemSpec != null) {
-                sub.filesystem(cloneLocalSpecForSubagent(capturedLocalFilesystemSpec));
+            } else if (decl.getWorkspaceMode() != WorkspaceMode.SHARED && localSpec != null) {
+                sub.filesystem(cloneLocalSpecForSubagent(localSpec, localShell));
             }
 
             capturedJournal.accept(sub);
@@ -658,17 +681,15 @@ final class HarnessAgentBuilderSupport {
     }
 
     /**
-     * Builds a fresh {@link io.agentscope.harness.agent.filesystem.spec.LocalFilesystemSpec} for
+     * Builds a fresh {@link LocalFilesystemSpec} for
      * an ISOLATED subagent, copying the main agent's project, mode, and additionalRoots so the
      * subagent's {@code PathPolicy} stays consistent with the parent. The subagent gets its own
      * workspace (passed separately via {@code sub.workspace(...)}) so its MEMORY/sessions stay
-     * isolated; only the allow-list inputs are shared.
+     * isolated. It uses the same configured shell executable without copying environment overrides.
      */
-    private static io.agentscope.harness.agent.filesystem.spec.LocalFilesystemSpec
-            cloneLocalSpecForSubagent(
-                    io.agentscope.harness.agent.filesystem.spec.LocalFilesystemSpec parent) {
-        io.agentscope.harness.agent.filesystem.spec.LocalFilesystemSpec spec =
-                new io.agentscope.harness.agent.filesystem.spec.LocalFilesystemSpec();
+    private static LocalFilesystemSpec cloneLocalSpecForSubagent(
+            LocalFilesystemSpec parent, String shellPath) {
+        LocalFilesystemSpec spec = inheritedLocalShell(shellPath);
         if (parent.getProject() != null) {
             spec.project(parent.getProject());
         }
@@ -677,6 +698,16 @@ final class HarnessAgentBuilderSupport {
         }
         spec.additionalRoots(parent.getAdditionalRoots());
         return spec;
+    }
+
+    private static LocalFilesystemSpec inheritedLocalShell(String executable) {
+        // Preserve any significant whitespace in an already-resolved pathname.
+        return new LocalFilesystemSpec()
+                .shellPath(executable == null ? null : '"' + executable + '"');
+    }
+
+    private static String resolveUnbuiltShellPath(LocalFilesystemSpec spec) {
+        return spec == null ? null : spec.resolveConfiguredShellPath();
     }
 
     /** Returns a defensive copy of inherited parent tools filtered by the optional allowlist. */
@@ -834,15 +865,17 @@ final class HarnessAgentBuilderSupport {
             WorkspaceManager wsManager,
             Path workspace,
             SandboxBackedFilesystem sandboxFs) {
-        List<SubagentEntry> entries = buildSubagentEntries(b, workspace, sandboxFs);
+        AbstractFilesystem fs = wsManager.getFilesystem();
+        LocalFilesystemSpec localSpec = b.localFilesystemSpec;
+        String localShell = builtLocalShellPath(localSpec, fs);
+        List<SubagentEntry> entries = buildSubagentEntries(b, workspace, sandboxFs, localShell);
         TaskRepository repo = resolveTaskRepository(b, wsManager);
 
         if (b.externalSubagentTool != null) {
             return new SubagentsMiddleware(entries, b.externalSubagentTool, repo);
         }
 
-        AbstractFilesystem fs = wsManager.getFilesystem();
-        var factoryFn = lateSubagentFactory(b, workspace, sandboxFs);
+        var factoryFn = lateSubagentFactory(b, workspace, sandboxFs, localSpec, localShell);
         return new SubagentsMiddleware(entries, repo, wsManager, fs, workspace, factoryFn);
     }
 
@@ -851,22 +884,44 @@ final class HarnessAgentBuilderSupport {
             WorkspaceManager wsManager,
             Path workspace,
             SandboxBackedFilesystem sandboxFs) {
-        List<SubagentEntry> staticEntries = buildStaticSubagentEntries(b, workspace, sandboxFs);
-        TaskRepository repo = resolveTaskRepository(b, wsManager);
-
         AbstractFilesystem fs = wsManager.getFilesystem();
-        var factoryFn = lateSubagentFactory(b, workspace, sandboxFs);
+        LocalFilesystemSpec localSpec = b.localFilesystemSpec;
+        String localShell = builtLocalShellPath(localSpec, fs);
+        List<SubagentEntry> staticEntries =
+                buildStaticSubagentEntries(b, workspace, sandboxFs, localShell);
+        TaskRepository repo = resolveTaskRepository(b, wsManager);
+        var factoryFn = lateSubagentFactory(b, workspace, sandboxFs, localSpec, localShell);
         DefaultAgentManager manager = new DefaultAgentManager(staticEntries, wsManager);
         return new DynamicSubagentsMiddleware(
                 staticEntries, fs, workspace, factoryFn, manager, b.externalSubagentTool, repo);
     }
 
     private static Function<SubagentDeclaration, SubagentFactory> lateSubagentFactory(
-            HarnessAgent.Builder b, Path workspace, SandboxBackedFilesystem sandboxFs) {
+            HarnessAgent.Builder b,
+            Path workspace,
+            SandboxBackedFilesystem sandboxFs,
+            LocalFilesystemSpec localSpec,
+            String localShell) {
         // Late declarations belong to the built parent, even when its builder is reused.
         var journal = b.journalConfigurer();
         var routes = Map.copyOf(b.filesystemRoutes);
-        return decl -> buildDeclaredFactory(b, decl, workspace, sandboxFs, journal, routes);
+        return decl ->
+                buildDeclaredFactory(
+                        b, decl, workspace, sandboxFs, journal, routes, localSpec, localShell);
+    }
+
+    private static String builtLocalShellPath(
+            LocalFilesystemSpec spec, AbstractFilesystem filesystem) {
+        if (spec == null || spec.getShellPath() == null) {
+            return null;
+        }
+        AbstractFilesystem backend = FilesystemUtils.primaryBackend(filesystem);
+        if (backend instanceof OverlayFilesystem overlay) {
+            backend = overlay.upper();
+        }
+        return backend instanceof LocalFilesystemWithShell local
+                ? local.getShellExecutable()
+                : null;
     }
 
     private static TaskRepository resolveTaskRepository(

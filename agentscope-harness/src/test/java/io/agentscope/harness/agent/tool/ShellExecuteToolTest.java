@@ -21,6 +21,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.abort;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -36,20 +38,26 @@ import io.agentscope.core.tool.Toolkit;
 import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
 import io.agentscope.harness.agent.filesystem.OverlayFilesystem;
 import io.agentscope.harness.agent.filesystem.RoutedSandboxFilesystem;
+import io.agentscope.harness.agent.filesystem.ShellSyntax;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystemWithShell;
 import io.agentscope.harness.agent.filesystem.model.ExecuteResponse;
 import io.agentscope.harness.agent.filesystem.sandbox.AbstractSandboxFilesystem;
 import io.agentscope.harness.agent.memory.compaction.CompactionConfig;
+import io.agentscope.harness.agent.workspace.LocalFsMode;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Map;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.DisabledOnOs;
+import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /** Unit tests for {@link ShellExecuteTool}. */
 class ShellExecuteToolTest {
@@ -184,40 +192,164 @@ class ShellExecuteToolTest {
     }
 
     @Test
-    void commandWithWorkingDirectory_usesCmdCompatibleQuotingOnWindows() {
+    void commandWithWorkingDirectory_usesCmdCompatibleQuotingForCmd() {
         assertEquals(
                 "cd /d \"workspace dir\" && dir",
-                ShellExecuteTool.commandWithWorkingDirectory("workspace dir", "dir", true));
+                ShellExecuteTool.commandWithWorkingDirectory(
+                        "workspace dir", "dir", ShellSyntax.CMD));
     }
 
     @Test
     void commandWithWorkingDirectory_preservesShellSafeQuotingOnUnix() {
         assertEquals(
                 "cd 'workspace dir' && ls",
-                ShellExecuteTool.commandWithWorkingDirectory("workspace dir", "ls", false));
+                ShellExecuteTool.commandWithWorkingDirectory(
+                        "workspace dir", "ls", ShellSyntax.POSIX));
     }
 
     @Test
-    void shellSelectionFollowsLocalOverlayAndPrimaryRouting() {
-        AbstractFilesystem lower = mock(AbstractFilesystem.class);
-        AbstractSandboxFilesystem remote = mock(AbstractSandboxFilesystem.class);
+    void commandWithWorkingDirectory_usesPowerShellQuoting() {
+        assertEquals(
+                "try { Set-Location -LiteralPath './work''space' -ErrorAction Stop } catch {"
+                        + " [Console]::Error.WriteLine($_.Exception.Message); exit 1 }; ls",
+                ShellExecuteTool.commandWithWorkingDirectory(
+                        "work'space", "ls", ShellSyntax.POWERSHELL));
+    }
 
-        assertTrue(ShellExecuteTool.usesWindowsShell(sandbox, true));
-        assertFalse(ShellExecuteTool.usesWindowsShell(sandbox, false));
-        assertTrue(ShellExecuteTool.usesWindowsShell(OverlayFilesystem.of(sandbox, lower), true));
-        assertTrue(
-                ShellExecuteTool.usesWindowsShell(
-                        new RoutedSandboxFilesystem(sandbox, Map.of()), true));
-        assertFalse(ShellExecuteTool.usesWindowsShell(remote, true));
-        assertFalse(ShellExecuteTool.usesWindowsShell(OverlayFilesystem.of(remote, lower), true));
-        assertFalse(
-                ShellExecuteTool.usesWindowsShell(
-                        new RoutedSandboxFilesystem(remote, Map.of()), true));
+    @Test
+    void powerShellWorkingDirectoryKeepsLiteralBracketsAndApostrophes(@TempDir Path root)
+            throws Exception {
+        var powerShell = powerShellTool(root);
+        String directory = "work'\u2018\u2019\u201a\u201b[space]";
+        Path child = Files.createDirectory(root.resolve(directory));
+        Files.writeString(child.resolve("marker.txt"), "correct-directory");
+
+        var result = powerShell.execute(RT, "Get-Content marker.txt", directory, 30);
+
+        assertEquals(ToolResultState.SUCCESS, result.getState(), textOf(result));
+        assertTrue(textOf(result).contains("correct-directory"), textOf(result));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"missing-child", "plain-file"})
+    void powerShellDirectoryFailureCannotBeResumedByTheCallerTrap(
+            String directory, @TempDir Path root) throws Exception {
+        Files.writeString(root.resolve("marker.txt"), "wrong-directory");
+        Files.writeString(root.resolve("plain-file"), "not-a-directory");
+
+        var result =
+                powerShellTool(root)
+                        .execute(RT, "trap { continue }; Get-Content marker.txt", directory, 30);
+
+        assertEquals(ToolResultState.ERROR, result.getState(), textOf(result));
+        assertEquals(1, result.getExecutionDetails().exitCode(), textOf(result));
+        assertFalse(textOf(result).contains("wrong-directory"), textOf(result));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"Env:", "Environment::"})
+    void powerShellWorkingDirectoryDoesNotSelectAProvider(String directory, @TempDir Path root) {
+        var result = powerShellTool(root).execute(RT, "Write-Output 'command-ran'", directory, 30);
+
+        assertEquals(ToolResultState.ERROR, result.getState(), textOf(result));
+        assertEquals(1, result.getExecutionDetails().exitCode(), textOf(result));
+        assertFalse(textOf(result).contains("command-ran"), textOf(result));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    @DisabledOnOs(OS.WINDOWS)
+    void powerShellWorkingDirectoryNeverReinterpretsLiteralPosixBackslashes(
+            boolean literalExists, @TempDir Path root) throws Exception {
+        var powerShell = powerShellTool(root);
+        String directory = "private\\tmp";
+        Path decoy = Files.createDirectories(root.resolve("private/tmp"));
+        Files.writeString(decoy.resolve("marker.txt"), "wrong-directory");
+        if (literalExists) {
+            Path literal = Files.createDirectory(root.resolve(directory));
+            Files.writeString(literal.resolve("marker.txt"), "correct-directory");
+        }
+
+        String command =
+                literalExists
+                        ? "trap { continue }; Get-Content marker.txt"
+                        : "Get-Content marker.txt";
+        var result = powerShell.execute(RT, command, directory, 30);
+
+        assertEquals(ToolResultState.ERROR, result.getState(), textOf(result));
+        assertEquals(1, result.getExecutionDetails().exitCode(), textOf(result));
+        assertTrue(textOf(result).contains("literal backslash"), textOf(result));
+        assertFalse(textOf(result).contains("wrong-directory"), textOf(result));
+        assertFalse(textOf(result).contains("correct-directory"), textOf(result));
+
+        var posix = new ShellExecuteTool(new LocalFilesystemWithShell(root));
+        var posixResult = posix.execute(RT, "cat marker.txt", directory, 30);
+        assertEquals(
+                literalExists ? ToolResultState.SUCCESS : ToolResultState.ERROR,
+                posixResult.getState(),
+                textOf(posixResult));
+        assertEquals(literalExists, textOf(posixResult).contains("correct-directory"));
+        assertFalse(textOf(posixResult).contains("wrong-directory"), textOf(posixResult));
+    }
+
+    @Test
+    @DisabledOnOs(OS.WINDOWS)
+    void powerShellWorkingDirectoryAcceptsLiteralDriveLikeName(@TempDir Path root)
+            throws Exception {
+        var powerShell = powerShellTool(root);
+        Path child = Files.createDirectory(root.resolve("Env:"));
+        Files.writeString(child.resolve("marker.txt"), "correct-directory");
+
+        var result = powerShell.execute(RT, "Get-Content marker.txt; exit 7", "Env:", 30);
+
+        assertEquals(7, result.getExecutionDetails().exitCode(), textOf(result));
+        assertTrue(textOf(result).contains("correct-directory"), textOf(result));
+    }
+
+    private static ShellExecuteTool powerShellTool(Path root) {
+        try {
+            return new ShellExecuteTool(
+                    new LocalFilesystemWithShell(
+                            root,
+                            LocalFsMode.UNRESTRICTED,
+                            null,
+                            30,
+                            100_000,
+                            null,
+                            false,
+                            null,
+                            null,
+                            "pwsh"));
+        } catch (IllegalArgumentException unavailable) {
+            return abort("pwsh is not installed on this host");
+        }
+    }
+
+    @Test
+    void shellSyntaxFollowsLocalOverlayAndPrimaryRouting() {
+        AbstractFilesystem lower = mock(AbstractFilesystem.class);
+        AbstractSandboxFilesystem cmdShell = mock(AbstractSandboxFilesystem.class);
+        // CALLS_REAL_METHODS so the interface default is what answers shellSyntax().
+        AbstractSandboxFilesystem posixShell =
+                mock(AbstractSandboxFilesystem.class, CALLS_REAL_METHODS);
+        when(cmdShell.shellSyntax()).thenReturn(ShellSyntax.CMD);
+
+        assertEquals(ShellSyntax.CMD, ShellSyntax.of(cmdShell));
+        assertEquals(ShellSyntax.CMD, ShellSyntax.of(OverlayFilesystem.of(cmdShell, lower)));
+        assertEquals(
+                ShellSyntax.CMD, ShellSyntax.of(new RoutedSandboxFilesystem(cmdShell, Map.of())));
+        // A backend that keeps the default runs commands in its own POSIX image.
+        assertEquals(ShellSyntax.POSIX, ShellSyntax.of(posixShell));
+        assertEquals(ShellSyntax.POSIX, ShellSyntax.of(OverlayFilesystem.of(posixShell, lower)));
+        assertEquals(
+                ShellSyntax.POSIX,
+                ShellSyntax.of(new RoutedSandboxFilesystem(posixShell, Map.of())));
     }
 
     @Test
     void remoteWorkingDirectoryUsesPosixSyntaxEvenOnWindowsHost() {
-        AbstractSandboxFilesystem remote = mock(AbstractSandboxFilesystem.class);
+        AbstractSandboxFilesystem remote =
+                mock(AbstractSandboxFilesystem.class, CALLS_REAL_METHODS);
         when(remote.execute(RT, "cd 'project dir' && echo ok", 30))
                 .thenReturn(new ExecuteResponse("ok", 0, false));
 
