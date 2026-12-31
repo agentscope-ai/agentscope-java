@@ -82,6 +82,16 @@ class WriteFileToolTest {
     }
 
     @Test
+    void rejectsMalformedRangesWithoutModifyingFile() {
+        for (String range : new String[] {"[1,2,]", "1,2,", "[1,2", "1,2]"}) {
+            ToolResultBlock result = tool.writeTextFile(file.toString(), "NEW", range).block();
+
+            assertEquals(ToolResultState.ERROR, result.getState(), range);
+            assertEquals(ORIGINAL_CONTENT, readFile(), range);
+        }
+    }
+
+    @Test
     void rejectsReversedRangeWithoutModifyingFile() {
         ToolResultBlock result = tool.writeTextFile(file.toString(), "NEW", "5,2").block();
 
