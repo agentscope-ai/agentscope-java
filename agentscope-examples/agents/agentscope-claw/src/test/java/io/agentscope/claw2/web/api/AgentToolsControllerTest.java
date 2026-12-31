@@ -81,6 +81,7 @@ class AgentToolsControllerTest {
         assertTrue(cfg.getAllow() == null || cfg.getAllow().isEmpty());
         assertTrue(cfg.getDeny() == null || cfg.getDeny().isEmpty());
         assertTrue(cfg.getMcpServers() == null || cfg.getMcpServers().isEmpty());
+        assertFalse(Files.exists(workspace.resolve(".index/workspace.db")));
     }
 
     @Test

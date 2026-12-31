@@ -254,8 +254,7 @@ public class AgentToolsController {
 
     private ToolsConfig readConfig(Path workspace) {
         try {
-            WorkspaceManager wsm =
-                    new WorkspaceManager(workspace, new LocalFilesystem(workspace, true, 10, null));
+            WorkspaceManager wsm = newWorkspaceManager(workspace);
             String raw = wsm.readManagedWorkspaceFileUtf8(RuntimeContext.empty(), "tools.json");
             if (raw == null || raw.isBlank()) return null;
             return MAPPER.readValue(raw, ToolsConfig.class);
@@ -383,7 +382,9 @@ public class AgentToolsController {
     // absolute paths resolve to the workspace root. Mirrors
     // {@link AgentWorkspaceController#newWorkspaceManager}.
     private static WorkspaceManager newWorkspaceManager(Path workspace) {
-        return new WorkspaceManager(workspace, new LocalFilesystem(workspace, true, 10, null));
+        // Local requests do not need a persistent SQLite workspace index.
+        return new WorkspaceManager(
+                workspace, new LocalFilesystem(workspace, true, 10, null), null);
     }
 
     private static List<McpCatalogEntry> loadMcpCatalog() {

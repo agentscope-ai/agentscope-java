@@ -493,7 +493,9 @@ public class AgentWorkspaceController {
     // {@code LocalFilesystem} default; {@code namespaceFactory=null} keeps claw single-tenant
     // (multi-user namespacing belongs in agentscope-builder, which uses CompositeFilesystem).
     private static WorkspaceManager newWorkspaceManager(Path workspace) {
-        return new WorkspaceManager(workspace, new LocalFilesystem(workspace, true, 10, null));
+        // Local requests do not need a persistent SQLite workspace index.
+        return new WorkspaceManager(
+                workspace, new LocalFilesystem(workspace, true, 10, null), null);
     }
 
     private Path customAgentWorkspace(UserAgentDefinitionStore.StoredEntry entry) {

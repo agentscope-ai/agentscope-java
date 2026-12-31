@@ -695,7 +695,9 @@ public class AgentSkillsController {
     // workspace root rather than the host filesystem root. Mirrors
     // {@link AgentWorkspaceController#newWorkspaceManager}.
     private static WorkspaceManager newWorkspaceManager(Path workspace) {
-        return new WorkspaceManager(workspace, new LocalFilesystem(workspace, true, 10, null));
+        // Local requests do not need a persistent SQLite workspace index.
+        return new WorkspaceManager(
+                workspace, new LocalFilesystem(workspace, true, 10, null), null);
     }
 
     private record WorkspaceContext(Path workspace, WorkspaceManager manager) {}
