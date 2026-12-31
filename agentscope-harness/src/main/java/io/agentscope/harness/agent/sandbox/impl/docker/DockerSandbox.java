@@ -94,9 +94,8 @@ public class DockerSandbox extends AbstractBaseSandbox implements SandboxFileTra
      * @throws Exception if the container cannot be started
      */
     @Override
-    public void start() throws Exception {
+    protected void doPrepareSandbox() throws Exception {
         doEnsureContainerRunning();
-        super.start();
     }
 
     /**

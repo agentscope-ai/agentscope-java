@@ -111,8 +111,10 @@ public class SandboxLifecycleMiddleware implements HarnessRuntimeMiddleware {
             SandboxAcquireResult result = sandboxManager.acquire(sandboxContext, ctx);
             Sandbox sandbox = result.getSandbox();
             PinnedSandboxFilesystem.markSandboxAcquired(sandbox);
+            boolean started = false;
             try {
                 sandbox.start();
+                started = true;
                 // Bind the acquired sandbox per-call on this invocation's RuntimeContext rather
                 // than only on a shared agent-level slot. Distinct (userId, sessionId) sessions
                 // run in parallel on the same agent bean, so a shared slot lets concurrent calls
@@ -129,7 +131,12 @@ public class SandboxLifecycleMiddleware implements HarnessRuntimeMiddleware {
                 filesystemProxy.clearSandboxIfCurrent(sandbox);
                 try {
                     markMirrorSandboxReleased(result);
-                    sandboxManager.release(result);
+                    if (started) {
+                        sandboxManager.release(result);
+                    } else if (result.isSelfManaged()) {
+                        // stop() may persist an incomplete workspace, even for custom providers.
+                        sandbox.shutdown();
+                    }
                 } catch (Exception releaseErr) {
                     log.warn(
                             "[sandbox-mw] Failed to release session after pre-call failure: {}",

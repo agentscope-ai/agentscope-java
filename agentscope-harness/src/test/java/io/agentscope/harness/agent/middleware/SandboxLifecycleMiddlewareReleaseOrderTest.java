@@ -16,10 +16,17 @@
 package io.agentscope.harness.agent.middleware;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import io.agentscope.core.agent.RuntimeContext;
@@ -40,6 +47,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * Regression test for the {@link SandboxLifecycleMiddleware#releaseForCall} ordering: the session
@@ -47,6 +56,40 @@ import org.junit.jupiter.api.Test;
  * mutations made during stop — e.g. per-session snapshot records — are captured by the persist.
  */
 class SandboxLifecycleMiddlewareReleaseOrderTest {
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void failedStartSkipsStopAndOnlyShutsDownOwnedSandboxes(boolean owned) throws Exception {
+        Sandbox sandbox = mock(Sandbox.class);
+        IOException failure = new IOException("start failed");
+        doThrow(failure).when(sandbox).start();
+        SandboxManager manager = mock(SandboxManager.class);
+        SandboxLease lease = mock(SandboxLease.class);
+        SandboxAcquireResult result =
+                owned
+                        ? SandboxAcquireResult.selfManaged(sandbox, lease)
+                        : SandboxAcquireResult.userManaged(sandbox);
+        when(manager.acquire(any(), any())).thenReturn(result);
+        SandboxLifecycleMiddleware mw =
+                new SandboxLifecycleMiddleware(manager, new SandboxBackedFilesystem());
+        RuntimeContext ctx =
+                RuntimeContext.builder()
+                        .sessionId("s1")
+                        .put(SandboxContext.class, SandboxContext.builder().build())
+                        .build();
+
+        RuntimeException thrown =
+                assertThrows(RuntimeException.class, () -> mw.acquireForCall(ctx));
+
+        assertSame(failure, thrown.getCause());
+        assertNull(ctx.get(SandboxAcquireResult.class));
+        verify(sandbox, never()).stop();
+        verify(sandbox, times(owned ? 1 : 0)).shutdown();
+        verify(manager, never()).persistState(any(), any(), any());
+        if (owned) {
+            verify(lease).close();
+        }
+    }
 
     @Test
     void releaseRunsBeforePersistAndSeesStopMutations() {
