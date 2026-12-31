@@ -24,6 +24,7 @@ import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.model.Model;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import reactor.core.publisher.Mono;
@@ -66,7 +67,8 @@ public final class ModelSummarizationStrategy implements SummarizationStrategy {
         }
         StringBuilder transcript = new StringBuilder("Conversation to fold:\n");
         for (Msg msg : messagesToFold) {
-            String role = msg.getRole() == null ? "?" : msg.getRole().name().toLowerCase();
+            String role =
+                    msg.getRole() == null ? "?" : msg.getRole().name().toLowerCase(Locale.ROOT);
             String text = extractText(msg);
             if (text == null || text.isBlank()) continue;
             transcript.append("[").append(role).append("] ").append(text).append("\n");

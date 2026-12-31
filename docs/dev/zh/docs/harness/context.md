@@ -93,6 +93,8 @@ Harness 将当前日期（`session_state`）和子代理能力/状态目录合�
 
 稳定指令保留在第一个文本块，易变框架状态放在第二个文本块，`MessageMetadataKeys.SYSTEM_CACHE_PREFIX_BLOCKS = 1` 将第一个块标记为稳定前缀。易变状态更新时，稳定指令仍可参与自动前缀缓存和 Anthropic 显式系统断点缓存（`AnthropicBaseFormatter`）。第二个块的变化也会影响其后所有消息的前缀复用。普通 `ContextBlock.runtime(...)` 数据、参考材料、团队通知和子代理结果继续沿用原有数据通道。输入预算不足时，Harness 可以省略日期。重新编译时会替换旧日期，不向对话历史追加日期。
 
+当会话跨越多个自然日（或在新的一天恢复历史会话）时，Harness 会在请求副本上为历史压缩摘要、每个自然日分组的首条真实用户消息以及跨日工具恢复消息前置不可变的 `<CONVERSATION_DATE>` 日期锚点，不改写持久化历史也不增加额外消息。同日会话保持零改动；单次调用开始时会冻结当轮解析日期，避免跨午夜工具循环破坏前缀缓存；输入预算紧张时日期锚点会在报错前优雅省略。历史压缩摘要也会保留所覆盖消息的时间戳与日期范围。
+
 <span id="模型会看到什么" />
 <span id="请求内容示例" />
 
@@ -114,7 +116,7 @@ Harness 将当前日期（`session_state`）和子代理能力/状态目录合�
 
 稳定的 System 来源合并为一个文本块，来源之间用一个空行分隔；同时存在易变框架状态（当前日期或子代理状态）时，它们放在随后的第二个文本块，使显式系统缓存断点仍停留在稳定前缀上。来源内部的原文保留；重新准备请求时会替换框架材料，不会重复叠加旧内容。
 
-任务与计划状态分别以 `TASK_STATE`、`RUNTIME_STATE` 等标记展示，技能目录、工作区知识、业务材料和其他参考资料放在 `HARNESS_CONTEXT` 中。这些内容只在本轮请求中呈现，不写入持久化对话历史；工作区知识仍属于可选参考材料，受预算淘汰策略约束。应用通过 API 提供内容即可，不需要自行拼接这些标记。
+任务与计划状态分别以 `TASK_STATE`、`RUNTIME_STATE` 等标记展示，技能目录、工作区知识、业务材料和其他参考资料放在 `HARNESS_CONTEXT` 中，跨日会话的日期边界以 `CONVERSATION_DATE` 标明。这些内容只在本轮请求中呈现，不写入持久化对话历史；工作区知识仍属于可选参考材料，受预算淘汰策略约束。应用通过 API 提供内容即可，不需要自行拼接这些标记。
 
 来自框架不等于只在当前请求有效。已持久化的子 Agent 任务通知和空回答提醒仍保留在原来的对话位置，并参与历史压缩；请求级状态投影不会写入工作历史。溢出恢复从最新历史重建，不会把已进入摘要的旧通知重新带回来。
 
@@ -462,6 +464,43 @@ try (HarnessAgent agent = builder.build()) {
 默认原生 Thread 日志 会把它保存为 `context/build`。通过 `SessionEvent.data()` 解码记录载荷后，清单位于其中的 `event.value.context_manifest`。需要事后排查某个会话时，通过 `agent.threadJournal(ctx)` 读取记录，并结合日志中的会话、turn 和 run 信息定位，具体见[会话操作、事件与恢复](/dev/zh/docs/harness/session-log)。Manifest 只保存元数据，不能用来重放完整提示词或恢复会话；来源 ID 也可能包含文件名，导出诊断记录时应按业务需要控制访问范围。
 
 如果可选材料的默认取舍顺序不适合业务，可以进一步配置 `contextSelectionPolicy`；它只决定可省略材料的顺序，不能移除 System 或 `required` 内容。通常先精简来源返回值、减少无关工具 Schema，再调整这类策略，会更容易理解和维护。
+
+<span id="压缩生命周期事件" />
+
+### 显示压缩进度
+
+会话摘要本身就是一次模型调用，耗时可能不亚于一次推理。`context_build` 要等它结束才会发出，只依赖该事件的界面无法区分"正在长压缩"和"Agent 卡住"。因此每次压缩都会在同一个 `streamEvents` 流中、在触发压缩的那一轮回复之前，通过两个自定义事件告知进度：
+
+- `context_compaction_started`：触发阈值满足后立即发出，早于记忆抽取和摘要调用。字段：`compactionId`、`beforeMsgCount`、`beforeTokenCount`。
+- `context_compaction_finished`：压缩结束时发出。额外包含 `status`：`completed`、`failed`（摘要模型报错）或 `cancelled`（调用被取消）。压缩成功时还会带上 `afterMsgCount` 和 `afterTokenCount`。
+
+```java
+agent.streamEvents(request, ctx)
+        .doOnNext(event -> {
+            if (event instanceof CustomEvent custom) {
+                switch (custom.getName()) {
+                    case "context_compaction_started" ->
+                            view.showStatus("正在压缩上下文…");
+                    case "context_compaction_finished" -> {
+                        Map<String, Object> value = custom.getValue();
+                        if ("completed".equals(value.get("status"))) {
+                            Object after = value.get("afterMsgCount");
+                            view.showStatus(after == null
+                                    ? "已压缩 " + value.get("beforeMsgCount") + " 条消息"
+                                    : "已压缩 " + value.get("beforeMsgCount")
+                                            + " → " + after + " 条消息");
+                        } else {
+                            view.showStatus("压缩" + value.get("status"));
+                        }
+                    }
+                    default -> { }
+                }
+            }
+        })
+        .blockLast();
+```
+
+普通压缩、溢出恢复以及直接经压缩中间件触发的压缩都会发出这两个事件，与是否启用原生日志无关。消息数不含 System 前缀，token 数是扣除固定输入开销后的净值（均按所配置的估算器计算）。压缩完成时若估算器抛错，`afterMsgCount`/`afterTokenCount` 可能缺席。`completed` 只表示压缩计算流程正常走完——事件可能早于 journal 提交对应记录，应视作进度信号而非持久化确认。摘要模型超时记为 `failed`，不是 `cancelled`。`failed` 只表示本次压缩失败；普通摘要失败时，中间件仍可用原输入继续推理。`cancelled` 在取消路径上发出，面向其他订阅者或事后排查——发起取消的客户端自己大概率看不到它。未知事件名应忽略，与其他自定义事件一致。
 
 ## 相关文档
 

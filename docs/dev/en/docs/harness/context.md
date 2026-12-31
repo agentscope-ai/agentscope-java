@@ -96,6 +96,8 @@ Harness includes the current date (`session_state`) and the subagent capability/
 
 Stable instructions stay in the first text block. Volatile framework state goes in the second block, and `MessageMetadataKeys.SYSTEM_CACHE_PREFIX_BLOCKS = 1` marks the first block as the stable prefix. This keeps the instructions eligible for automatic prefix caching and Anthropic explicit system caching (`AnthropicBaseFormatter`) when volatile state changes. A change in the second block also affects prefix reuse for all messages that follow it. Ordinary `ContextBlock.runtime(...)` data, reference material, team notices and delivered task results retain their existing data channels. Harness may omit the date to fit the input budget. Recompilation replaces the previous date without adding it to conversation history.
 
+When a session spans multiple calendar days (or resumes on a later day than earlier history), Harness projects immutable `<CONVERSATION_DATE>` temporal anchors onto the request copy of compaction summaries, each day group's first genuine user turn, and cross-day tool-only resumes without mutating durable history or adding extra messages. Same-day sessions stay unchanged, the turn's resolved date is frozen once per call so mid-turn midnight crossings do not invalidate prefix caches, and date anchors drop gracefully under tight budgets before rejecting a request. Compaction summaries preserve covered timestamps and date spans across days.
+
 <span id="add-dynamic-business-context" />
 
 ### Add current business information
@@ -147,7 +149,7 @@ Persisted notifications are recognized by message ID, including after copying or
 
 Harness skips request-only projections at the end of the conversation when placing automatic prompt cache breakpoints. This includes a skill catalog moved to the end to avoid a trailing Assistant message. The request copy carries `MessageMetadataKeys.CACHE_CONTROL = false` unless the caller supplied a directive. With `GenerateOptions.cacheControl(true)`, Anthropic, DashScope, and OpenAI-compatible formatters look back to the latest eligible message. Multi-agent formatters preserve the boundary between a cached conversation prefix and these trailing projections, including when the caller marks a message explicitly.
 
-Tags such as `TASK_STATE`, `RUNTIME_STATE`, and `HARNESS_CONTEXT` identify purpose and origin. They help the model interpret content, but do not authorize an action or isolate untrusted instructions. Tool schemas describe callable tools; [permissions](/dev/en/docs/building-blocks/permission-system) separately decide whether execution may proceed. Filtering tools or omitting a source from the current request does not erase information already present in conversation history.
+Tags such as `TASK_STATE`, `RUNTIME_STATE`, `HARNESS_CONTEXT`, and `CONVERSATION_DATE` identify purpose and origin. They help the model interpret content, but do not authorize an action or isolate untrusted instructions. Tool schemas describe callable tools; [permissions](/dev/en/docs/building-blocks/permission-system) separately decide whether execution may proceed. Filtering tools or omitting a source from the current request does not erase information already present in conversation history.
 
 ## Keep the task visible during long work
 
@@ -442,6 +444,43 @@ try (HarnessAgent agent = agentBuilder.build()) {
 `context_build` reports both successful and failed preparation, before a provider request. The type check above applies to live, in-process SDK events. After JSON storage or transport, read `context_manifest` as a JSON object.
 
 The default native Thread journal stores this as `context/build`. Decode the record's payload with `SessionEvent.data()` and read its `event.value.context_manifest` object. Use `agent.threadJournal(ctx)` to inspect a past session and correlate the record with its session, turn, and run. See [Session operations, events, and recovery](/dev/en/docs/harness/session-log) for log access. A Manifest cannot replay full prompts or restore a session. Source IDs can contain filenames, so apply your application's access controls when exporting diagnostic records.
+
+<span id="compaction-lifecycle-events" />
+
+### Show compaction progress
+
+A conversation summary is a model call of its own and can take as long as a reasoning step. `context_build` arrives only after it finishes, so an interface that waits for it cannot tell a long compaction from a stalled agent. Each compaction therefore announces itself in the same `streamEvents` stream as two custom events, both before the reply of the turn that triggered it:
+
+- `context_compaction_started` — emitted once the trigger is met, before the memory flush and the summary call. Value: `compactionId`, `beforeMsgCount`, `beforeTokenCount`.
+- `context_compaction_finished` — emitted when the compaction ends. Adds `status`: `completed`, `failed` (the summary model errored) or `cancelled` (the call was cancelled). A completed compaction also carries `afterMsgCount` and `afterTokenCount`.
+
+```java
+agent.streamEvents(request, ctx)
+        .doOnNext(event -> {
+            if (event instanceof CustomEvent custom) {
+                switch (custom.getName()) {
+                    case "context_compaction_started" ->
+                            view.showStatus("Compacting conversation…");
+                    case "context_compaction_finished" -> {
+                        Map<String, Object> value = custom.getValue();
+                        if ("completed".equals(value.get("status"))) {
+                            Object after = value.get("afterMsgCount");
+                            view.showStatus(after == null
+                                    ? "Compacted " + value.get("beforeMsgCount") + " messages"
+                                    : "Compacted " + value.get("beforeMsgCount")
+                                            + " → " + after + " messages");
+                        } else {
+                            view.showStatus("Compaction " + value.get("status"));
+                        }
+                    }
+                    default -> { }
+                }
+            }
+        })
+        .blockLast();
+```
+
+The events cover ordinary compaction, overflow recovery and compaction triggered directly from the compaction middleware, with or without native logging. Message counts exclude the System prefix, and token counts are net of the fixed input overhead (both under the configured estimator). `afterMsgCount`/`afterTokenCount` are absent when the estimator fails on a completed compaction. `completed` means the compaction computation ran to its end — the event may arrive before the journal has committed its records, so treat it as progress, not as durable confirmation. A summary-model timeout is reported as `failed`, not `cancelled`. `failed` only reports that this compaction attempt failed; on an ordinary summary failure the middleware can still continue reasoning with the original input. `cancelled` is emitted on the cancellation path and is intended for other subscribers or post-hoc inspection — the client that initiated the cancellation may never see it. Unknown event names should be ignored, as with any custom event.
 
 <span id="related-pages" />
 

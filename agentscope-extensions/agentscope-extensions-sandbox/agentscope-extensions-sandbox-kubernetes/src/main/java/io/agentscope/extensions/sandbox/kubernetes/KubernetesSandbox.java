@@ -29,7 +29,11 @@ import io.agentscope.harness.agent.sandbox.SandboxFileTransfer;
 import io.agentscope.harness.agent.sandbox.WorkspaceMountSupport;
 import java.io.ByteArrayInputStream;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
+import java.util.HexFormat;
 import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -335,8 +339,25 @@ public class KubernetesSandbox extends AbstractBaseSandbox implements SandboxFil
         }
     }
 
+    /**
+     * Extracts a tar archive into {@code root}, serialized per container-local lock file under
+     * {@code /tmp} when {@code flock} is available. Putting the lock on {@code /tmp} avoids
+     * shared RWX PVC/NFS locking quirks and lets the kernel release it automatically if the
+     * process exits or is killed on timeout. Continues PR #2762 so concurrent {@code
+     * hydrateWorkspace} calls cannot race inside GNU {@code tar -xpf} ({@code Cannot open: File
+     * exists}).
+     */
     private void extractArchive(String tarPath, String root) throws Exception {
-        String extractCmd = "tar -xpf " + shellQuote(tarPath) + " -C " + shellQuote(root);
+        String tarCmd = "tar -xpf " + shellQuote(tarPath) + " -C " + shellQuote(root);
+        String lockPath = "/tmp/.agentscope-hydrate-" + lockPathHash(root) + ".lock";
+        String extractCmd =
+                "if command -v flock >/dev/null 2>&1; then { flock 9 && "
+                        + tarCmd
+                        + "; } 9>>"
+                        + shellQuote(lockPath)
+                        + "; else "
+                        + tarCmd
+                        + "; fi";
         ExecutionResult extractResult = sdkSandbox.commands().run(extractCmd);
         if (extractResult.getExitCode() != 0) {
             throw new SandboxException.SandboxRuntimeException(
@@ -345,6 +366,18 @@ public class KubernetesSandbox extends AbstractBaseSandbox implements SandboxFil
                             + extractResult.getExitCode()
                             + "): "
                             + extractResult.getStderr());
+        }
+    }
+
+    private static String lockPathHash(String root) {
+        String normalized = WorkspaceMountSupport.normalizeVirtualPath(root);
+        try {
+            byte[] digest =
+                    MessageDigest.getInstance("SHA-256")
+                            .digest(normalized.getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(digest, 0, 8);
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 unavailable", e);
         }
     }
 

@@ -16,6 +16,7 @@
 package io.agentscope.harness.agent.subagent.task;
 
 import java.time.Instant;
+import java.util.Locale;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -103,7 +104,7 @@ public class BackgroundTask {
             Exception error = getError();
             return "Failed: " + (error != null ? error.getMessage() : "Unknown error");
         }
-        return ts.name().charAt(0) + ts.name().substring(1).toLowerCase();
+        return ts.name().charAt(0) + ts.name().substring(1).toLowerCase(Locale.ROOT);
     }
 
     /** Non-blocking result peek; returns null if not yet completed or if an error occurred. */
