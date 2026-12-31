@@ -22,9 +22,9 @@ import static io.agentscope.harness.agent.tool.ToolResultAssertions.assertRetria
 import static io.agentscope.harness.agent.tool.ToolResultAssertions.assertText;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import com.sun.net.httpserver.HttpServer;
 import io.agentscope.core.message.ToolErrorKind;
@@ -33,13 +33,22 @@ import io.agentscope.core.message.ToolResultState;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.tool.ToolCallParam;
 import io.agentscope.core.tool.Toolkit;
+import io.agentscope.harness.agent.tool.search.WebSearchException;
+import io.agentscope.harness.agent.tool.search.WebSearchProvider;
+import io.agentscope.harness.agent.tool.search.WebSearchProviderFactory;
+import io.agentscope.harness.agent.tool.search.WebSearchResult;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -74,11 +83,10 @@ class WebToolsTest {
 
     @Test
     void missingSearchCredentialIsAToolError() {
-        assumeTrue(
-                System.getenv("TAVILY_API_KEY") == null
-                        || System.getenv("TAVILY_API_KEY").isBlank());
-        ToolResultBlock result =
-                call(new WebTools.WebSearchTool(), "web_search", Map.of("query", "industry"));
+        WebTools.WebSearchTool tool =
+                new WebTools.WebSearchTool(
+                        WebTools.sharedDefaultHttpClient(), key -> null, List.of());
+        ToolResultBlock result = call(tool, "web_search", Map.of("query", "industry"));
         assertNotNull(result);
         assertEquals(ToolResultState.ERROR, result.getState());
         assertErrorKind(result, ToolErrorKind.CONFIGURATION_ERROR, null);
@@ -89,6 +97,9 @@ class WebToolsTest {
         HttpClient client = WebTools.createDefaultHttpClient();
         // No version pinned: JDK default HTTP/2 preferred, automatic HTTP/1.1 fallback.
         assertEquals(HttpClient.Version.HTTP_2, client.version());
+        assertSame(WebTools.sharedDefaultHttpClient(), WebTools.sharedDefaultHttpClient());
+        assertThrows(
+                NoSuchMethodException.class, () -> WebTools.class.getMethod("defaultHttpClient"));
     }
 
     @Test
@@ -241,6 +252,192 @@ class WebToolsTest {
     }
 
     @Test
+    void customProviderDelegatesThroughRegisteredTool() {
+        AtomicReference<String> seenQuery = new AtomicReference<>();
+        AtomicInteger seenLimit = new AtomicInteger();
+        WebSearchProvider provider =
+                (query, limit) -> {
+                    seenQuery.set(query);
+                    seenLimit.set(limit);
+                    return List.of(new WebSearchResult("title", "https://example.com", "snippet"));
+                };
+        WebTools.WebSearchTool tool = WebTools.WebSearchTool.withProvider(provider);
+
+        ToolResultBlock result =
+                call(tool, "web_search", Map.of("query", "agentscope", "max_results", 7));
+
+        assertEquals("agentscope", seenQuery.get());
+        assertEquals(7, seenLimit.get());
+        assertEquals(
+                "1. title\n   https://example.com\n   snippet",
+                assertText(result, ToolResultState.SUCCESS));
+    }
+
+    @Test
+    void customResultsAreFilteredAndCappedAfterFiltering() {
+        List<WebSearchResult> results =
+                Arrays.asList(
+                        null,
+                        new WebSearchResult("first", "url-1", "snippet-1"),
+                        null,
+                        new WebSearchResult("second", "url-2", "snippet-2"),
+                        new WebSearchResult("third", "url-3", "snippet-3"));
+        WebTools.WebSearchTool tool =
+                WebTools.WebSearchTool.withProvider((query, limit) -> results);
+
+        String output = assertText(tool.webSearch("query", 2), ToolResultState.SUCCESS);
+
+        assertEquals(
+                "1. first\n   url-1\n   snippet-1\n\n2. second\n   url-2\n   snippet-2", output);
+        assertEquals(
+                "No results.",
+                assertText(
+                        WebTools.WebSearchTool.withProvider((query, limit) -> null)
+                                .webSearch("query", 5),
+                        ToolResultState.SUCCESS));
+        assertEquals(
+                "No results.",
+                assertText(
+                        WebTools.WebSearchTool.withProvider(
+                                        (query, limit) -> Arrays.asList(null, null))
+                                .webSearch("query", 5),
+                        ToolResultState.SUCCESS));
+    }
+
+    @Test
+    void blankQueryDoesNotInvokeProvider() {
+        AtomicInteger calls = new AtomicInteger();
+        WebTools.WebSearchTool tool =
+                WebTools.WebSearchTool.withProvider(
+                        (query, limit) -> {
+                            calls.incrementAndGet();
+                            return List.of();
+                        });
+
+        ToolResultBlock nullQuery = tool.webSearch(null, 5);
+        ToolResultBlock blankQuery = tool.webSearch(" \n", 5);
+
+        assertErrorKind(nullQuery, ToolErrorKind.INVALID_ARGUMENT, null);
+        assertErrorKind(blankQuery, ToolErrorKind.INVALID_ARGUMENT, null);
+        assertEquals(0, calls.get());
+        assertThrows(NullPointerException.class, () -> WebTools.WebSearchTool.withProvider(null));
+    }
+
+    @Test
+    void providerExceptionPreservesErrorMetadata() {
+        WebTools.WebSearchTool tool =
+                WebTools.WebSearchTool.withProvider(
+                        (query, limit) -> {
+                            throw WebSearchException.rateLimited("search.example", "slow down");
+                        });
+
+        ToolResultBlock result = tool.webSearch("query", 5);
+
+        assertErrorKind(result, ToolErrorKind.RATE_LIMITED, "search.example");
+        assertRetriable(result, true);
+    }
+
+    @Test
+    void explicitFactoriesUsePriorityThenId() {
+        List<WebSearchProviderFactory> factories =
+                List.of(
+                        factory("later", 200, "LATER_SEARCH_KEY"),
+                        factory("b-provider", 100, "B_SEARCH_KEY"),
+                        factory("a-provider", 100, "A_SEARCH_KEY"));
+        WebTools.WebSearchTool tool =
+                new WebTools.WebSearchTool(
+                        WebTools.sharedDefaultHttpClient(), key -> "key", factories);
+
+        String output = assertText(tool.webSearch("query", 5), ToolResultState.SUCCESS);
+
+        assertTrue(output.startsWith("1. a-provider\n"), output);
+    }
+
+    @Test
+    void serviceLoaderDiscoversHigherPriorityProvider() {
+        WebTools.WebSearchTool tool =
+                new WebTools.WebSearchTool(
+                        WebTools.sharedDefaultHttpClient(),
+                        key -> {
+                            if ("TEST_WEB_SEARCH_API_KEY".equals(key)
+                                    || "TAVILY_API_KEY".equals(key)) {
+                                return "key";
+                            }
+                            return null;
+                        });
+
+        String output = assertText(tool.webSearch("query", 5), ToolResultState.SUCCESS);
+
+        assertTrue(output.startsWith("1. service-loaded\n"), output);
+    }
+
+    @Test
+    void sharedLlmKeysDoNotEnableSearch() {
+        List<String> sharedKeys =
+                List.of("DEEPSEEK_API_KEY", "ZHIPU_API_KEY", "ZAI_API_KEY", "VOLCENGINE_API_KEY");
+        WebTools.WebSearchTool tool =
+                new WebTools.WebSearchTool(
+                        WebTools.sharedDefaultHttpClient(),
+                        key -> sharedKeys.contains(key) ? "key" : null);
+
+        ToolResultBlock result = tool.webSearch("query", 5);
+
+        assertEquals(ToolResultState.ERROR, result.getState());
+        assertErrorKind(result, ToolErrorKind.CONFIGURATION_ERROR, null);
+    }
+
+    private static WebSearchProviderFactory factory(String id, int priority, String envKey) {
+        return new WebSearchProviderFactory() {
+            @Override
+            public String id() {
+                return id;
+            }
+
+            @Override
+            public int priority() {
+                return priority;
+            }
+
+            @Override
+            public Optional<WebSearchProvider> resolve(
+                    HttpClient client, java.util.function.Function<String, String> envLookup) {
+                String key = envLookup.apply(envKey);
+                if (key == null || key.isBlank()) {
+                    return Optional.empty();
+                }
+                return Optional.of(
+                        (query, limit) -> List.of(new WebSearchResult(id, "url", "snippet")));
+            }
+        };
+    }
+
+    public static final class ServiceLoadedFactory implements WebSearchProviderFactory {
+        public ServiceLoadedFactory() {}
+
+        @Override
+        public String id() {
+            return "service-loaded";
+        }
+
+        @Override
+        public int priority() {
+            return 50;
+        }
+
+        @Override
+        public Optional<WebSearchProvider> resolve(
+                HttpClient client, java.util.function.Function<String, String> envLookup) {
+            String key = envLookup.apply("TEST_WEB_SEARCH_API_KEY");
+            if (key == null || key.isBlank()) {
+                return Optional.empty();
+            }
+            return Optional.of(
+                    (query, limit) ->
+                            List.of(new WebSearchResult("service-loaded", "url", "snippet")));
+        }
+    }
+
+    @Test
     void nullClientIsRejected() {
         assertThrows(NullPointerException.class, () -> new WebTools.WebFetchTool(null));
         assertThrows(NullPointerException.class, () -> new WebTools.WebSearchTool(null));
@@ -271,5 +468,17 @@ class WebToolsTest {
         } finally {
             server.stop(0);
         }
+    }
+
+    @Test
+    void unexpectedProviderMessageIsNotSentToModel() {
+        var tool =
+                WebTools.WebSearchTool.withProvider(
+                        (q, n) -> {
+                            throw new IllegalArgumentException(
+                                    "Authorization: Bearer private-token");
+                        });
+        var result = tool.webSearch("q", 1);
+        assertEquals("Error: web_search failed", assertText(result, ToolResultState.ERROR));
     }
 }

@@ -1,0 +1,4 @@
+io.agentscope.extensions.websearch.BochaWebSearchProvider$Factory
+io.agentscope.extensions.websearch.VolcengineWebSearchProvider$Factory
+io.agentscope.extensions.websearch.DeepSeekWebSearchProvider$Factory
+io.agentscope.extensions.websearch.ZhipuWebSearchProvider$Factory

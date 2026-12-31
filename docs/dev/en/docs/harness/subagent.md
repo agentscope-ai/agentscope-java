@@ -108,6 +108,8 @@ behavior. Remote agents and custom factories configure recovery themselves.
 
 Automatically built local children also inherit the parent's `disableWebTools()` setting. Both the default factory and the declaration-aware factory apply it, including for `general-purpose`, so delegating a task does not restore web tools disabled on the parent. If the task needs web access, resolve that restriction in the authorized parent configuration instead of using a child as a workaround.
 
+Local `general-purpose` children and children built from workspace or programmatic declarations inherit the parent's explicit `webSearchProvider(...)` as well. Their `web_search` calls delegate to that same provider, which must therefore be safe for concurrent parent/child and parallel tool use. Without an explicit provider, local children retain SPI auto-selection and inherit `webHttpClient(...)`; that client is used only by `web_fetch` and auto-selected search. An explicit provider continues to use its own `HttpClient`. The inherited `disableWebTools()` setting takes precedence over an inherited provider. Remote subagents and custom factories configure their own search wiring.
+
 ### Built-in `general-purpose`
 
 No spec file needed; always available. Its role is "generic fallback" — it mirrors the parent's capability (same model, tools, skills) and shares the parent's workspace. Useful when the parent wants to isolate context for a sub-task without writing a dedicated spec.

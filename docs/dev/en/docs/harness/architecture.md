@@ -47,6 +47,63 @@ Configure capabilities and use session operations as your application needs them
 | MCP integration & tool allowlist | Declarative MCP servers + allow/deny per tool | `workspace/tools.json` | [Workspace](/dev/en/docs/harness/workspace) |
 | Channel routing | Session management, per-session concurrency, multi-agent routing, streaming events | `agent.channel(...)` / `GatewayBootstrap` | [Channel](/dev/en/docs/harness/channel) |
 
+## Web tools and pluggable search
+
+Harness registers `web_search` and `web_fetch` by default. `web_search` delegates execution to a thread-safe `WebSearchProvider`. Inject an implementation when your application already has a search backend or needs explicit provider configuration:
+
+```java
+WebSearchProvider provider =
+        (query, maxResults) -> searchBackend.search(query, maxResults);
+
+HarnessAgent agent = HarnessAgent.builder()
+        .name("researcher")
+        .model(model)
+        .webSearchProvider(provider)
+        .build();
+```
+
+In this example, `searchBackend.search` returns a `List<WebSearchResult>` containing each result's title, URL and snippet. A provider can be shared by the parent, local subagents and parallel tool calls, so its implementation must be thread-safe.
+
+### Dependencies and automatic provider selection
+
+Tavily remains built into `agentscope-harness`. In a modular application, add the web search extension to make Bocha, Volcengine, DeepSeek and Zhipu/Z.AI available through SPI auto-selection:
+
+```xml
+<dependency>
+    <groupId>io.agentscope</groupId>
+    <artifactId>agentscope-extensions-websearch</artifactId>
+    <version>${agentscope.version}</version>
+</dependency>
+```
+
+Substitute `${agentscope.version}` with the AgentScope version used by your application. Applications using the `io.agentscope:agentscope` all-in-one artifact already include this extension and its merged SPI registrations, so they need neither this additional dependency nor provider registration code.
+
+When no explicit provider is injected, `web_search` lazily discovers provider factories through `ServiceLoader` and selects the first provider whose dedicated search credential is configured. Lower priority values win:
+
+| Priority | Provider | Dedicated environment variable |
+|---|---|---|
+| 100 | Tavily | `TAVILY_API_KEY` |
+| 200 | [Bocha](https://docs.bocha.cn/guides/quickstart) | `BOCHA_API_KEY` |
+| 300 | Volcengine | `VOLCENGINE_SEARCH_API_KEY` |
+| 400 | DeepSeek | `DEEPSEEK_SEARCH_API_KEY` |
+| 500 | Zhipu / Z.AI | `ZHIPU_SEARCH_API_KEY` / `ZAI_SEARCH_API_KEY` |
+
+If neither Zhipu credential is set, selection falls through without enabling that provider. If both are set, `ZHIPU_SEARCH_API_KEY` takes precedence within the Zhipu factory. When no dedicated credential matches, `web_search` returns a configuration error. Automatic selection never reads the shared model keys `DEEPSEEK_API_KEY`, `ZHIPU_API_KEY`, `ZAI_API_KEY` or `VOLCENGINE_API_KEY`; configure the corresponding dedicated search key or inject a provider explicitly.
+
+Zhipu credentials select regional endpoints rather than sharing one endpoint. `ZHIPU_SEARCH_API_KEY` uses BigModel at `https://open.bigmodel.cn/api/paas/v4/web_search`; `ZAI_SEARCH_API_KEY` uses Z.AI at `https://api.z.ai/api/paas/v4/web_search`.
+
+BigModel defaults to `search_std` and Z.AI defaults to `search-prime`. An explicit `api.z.ai` endpoint uses `ZAI_SEARCH_API_KEY` when no key is supplied. An explicit `searchEngine(...)` takes precedence. Quota codes `1308` and `1310` indicate a reset window, so the tool reports `RATE_LIMITED` with `retriable=false`.
+
+Tavily now reports HTTP 400 and 422 as `INVALID_ARGUMENT` instead of `UPSTREAM_ERROR`. For built-in providers, an empty results array means no matches. A malformed response returns `UPSTREAM_ERROR`. Keep API keys on one line. Factories borrow their HTTP client and must leave it open.
+
+Volcengine uses an API key for the SearchInfinity / Doubao standalone search API at `https://open.feedcoopapi.com/search_api/web_search`. `VOLCENGINE_SEARCH_API_KEY` is not an Ark Responses API key or an IAM Access Key/Secret Key pair. This provider does not call Ark Responses and does not use IAM AK/SK signing.
+
+### HTTP clients, inheritance and disabling
+
+`webHttpClient(...)` configures the client for `web_fetch` and auto-selected search providers only. An explicitly injected provider uses its own `HttpClient`, configured on the provider itself, for example through its builder; `webHttpClient(...)` does not replace it. Leave the provider unset, or call `webSearchProvider(null)`, to restore automatic selection. Providers such as `BochaWebSearchProvider`, `DeepSeekWebSearchProvider` and `ZhipuWebSearchProvider` expose builders for explicit configuration before passing them to `.webSearchProvider(...)`.
+
+Automatically built local `general-purpose` and declarative subagents inherit the parent's explicit provider. Without one, they use the same automatic selection rules and inherit `webHttpClient(...)`. `disableWebTools()` takes precedence over both provider and client configuration: Harness does not register either `web_search` or `web_fetch`, including for these local subagents.
+
 ## How state flows
 
 Three layers exist; the framework moves data between them automatically.
