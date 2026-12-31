@@ -185,11 +185,23 @@ public final class DurableHttp implements Function<DurableProtocol.Request, Json
                     throw new DurableException(
                             DurableException.Code.INVALID, "Object response exceeds limit");
                 if (response.statusCode() == 200) return content;
-                var error = DurableJson.parse(new String(content, StandardCharsets.UTF_8));
-                DurableProtocol.validate("error", error);
-                throw new DurableException(
-                        DurableException.Code.valueOf(error.path("code").asText()),
-                        error.path("message").asText());
+                JsonNode error;
+                try {
+                    error = DurableJson.parse(new String(content, StandardCharsets.UTF_8));
+                    DurableProtocol.validate("error", error);
+                } catch (RuntimeException malformed) {
+                    throw new DurableException(
+                            DurableException.Code.UNAVAILABLE,
+                            "Remote Durable object error response is invalid",
+                            malformed);
+                }
+                DurableException.Code code;
+                try {
+                    code = DurableException.Code.valueOf(error.path("code").asText());
+                } catch (IllegalArgumentException unknown) {
+                    code = DurableException.Code.UNAVAILABLE;
+                }
+                throw new DurableException(code, error.path("message").asText());
             }
         } catch (IOException error) {
             throw new DurableException(

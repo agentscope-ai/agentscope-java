@@ -54,6 +54,7 @@ import io.agentscope.durable.SessionEventClient;
 import io.agentscope.durable.SessionStreamEvent.Committed;
 import io.agentscope.durable.TransactionalSessionBackend;
 import io.agentscope.durable.Wakeups;
+import io.agentscope.durable.store.ObjectStore;
 import io.agentscope.extensions.durable.jdbc.JdbcRecordStore;
 import io.agentscope.extensions.durable.webflux.DurableWebFlux;
 import java.io.BufferedReader;
@@ -90,6 +91,9 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.web.reactive.function.server.RequestPredicates;
 import org.springframework.web.reactive.function.server.RouterFunctions;
 import org.springframework.web.reactive.function.server.ServerRequest;
 import org.springframework.web.reactive.function.server.ServerResponse;
@@ -104,6 +108,49 @@ class DurableHttpTest {
     HttpSessionBackend remote;
     URI base;
     SessionKey key = new SessionKey("tenant", "session");
+
+    @ParameterizedTest
+    @ValueSource(strings = {"<html>Bad Gateway</html>", "", "{}"})
+    void objectTransfersWrapMalformedGatewayResponses(String body) {
+        for (var error : objectTransferErrors(502, body)) {
+            assertEquals(DurableException.Code.UNAVAILABLE, error.code());
+            assertNotNull(error.getCause());
+        }
+    }
+
+    @Test
+    void objectTransfersTreatUnknownErrorCodesAsUnavailable() {
+        var body = Map.of("version", DurableHttp.VERSION, "code", "UNKNOWN", "message", "failed");
+        for (var error : objectTransferErrors(503, DurableJson.value(body).toString())) {
+            assertEquals(DurableException.Code.UNAVAILABLE, error.code());
+        }
+    }
+
+    @Test
+    void objectTransfersPreserveStandardErrors() {
+        var response =
+                DurableHttpResponse.error(
+                        new DurableException(DurableException.Code.NOT_FOUND, "Object missing"));
+        for (var error :
+                objectTransferErrors(
+                        response.status(), new String(response.body(), StandardCharsets.UTF_8))) {
+            assertEquals(DurableException.Code.NOT_FOUND, error.code());
+            assertEquals("Object missing", error.getMessage());
+        }
+    }
+
+    private List<DurableException> objectTransferErrors(int status, String body) {
+        server.add(
+                RouterFunctions.route(
+                        RequestPredicates.path("/objects"),
+                        request -> ServerResponse.status(status).bodyValue(body)));
+        var http = new DurableHttp(base.resolve("/objects"));
+        var bytes = new byte[0];
+        var reference = ObjectStore.reference("test", "0".repeat(64), bytes);
+        return List.of(
+                assertThrows(DurableException.class, () -> http.putObject(key, bytes)),
+                assertThrows(DurableException.class, () -> http.readObject(key, reference)));
+    }
 
     @Test
     void webhookRetriesKeepTheSameScopedIdentityAndSignTheExactPayload() throws Exception {
