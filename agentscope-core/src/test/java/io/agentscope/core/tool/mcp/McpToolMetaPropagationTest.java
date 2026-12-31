@@ -261,4 +261,46 @@ class McpToolMetaPropagationTest {
         assertNotNull(result.getOutput());
         assertFalse(result.getOutput().isEmpty());
     }
+
+    @Test
+    void clientMetaIsSentWithoutRequestMeta() {
+        when(mockClientWrapper.getClientMeta())
+                .thenReturn(new McpMeta(Map.of("tenant", "acme", "region", "cn")));
+
+        Map<String, Object> meta = captureMeta(newTool(), paramWithoutMeta());
+
+        assertEquals("acme", meta.get("tenant"));
+        assertEquals("cn", meta.get("region"));
+        assertEquals("call-1", meta.get(TOOL_CALL_ID_KEY));
+    }
+
+    @Test
+    void clientMetaMergesWithRequestMetaAndRequestWins() {
+        when(mockClientWrapper.getClientMeta())
+                .thenReturn(new McpMeta(Map.of("tenant", "acme", "traceId", "client-trace")));
+
+        Map<String, Object> meta = captureMeta(newTool(), paramWithMeta());
+
+        assertEquals("acme", meta.get("tenant"));
+        assertEquals("trace-123", meta.get("traceId"));
+        assertEquals("internal", meta.get("callbackUrl"));
+        assertEquals("call-1", meta.get(TOOL_CALL_ID_KEY));
+    }
+
+    @Test
+    void clientMetaIsOmittedWhenConnectionDisablesPropagation() {
+        when(mockClientWrapper.isPropagateMeta()).thenReturn(false);
+        when(mockClientWrapper.getClientMeta()).thenReturn(new McpMeta(Map.of("tenant", "acme")));
+
+        assertMetaOmitted(newTool(), paramWithMeta());
+    }
+
+    @Test
+    void clientMetaIsOmittedWhenToolDisablesPropagation() {
+        when(mockClientWrapper.getClientMeta()).thenReturn(new McpMeta(Map.of("tenant", "acme")));
+        McpTool tool = newTool();
+        tool.setPropagateMeta(false);
+
+        assertMetaOmitted(tool, paramWithMeta());
+    }
 }

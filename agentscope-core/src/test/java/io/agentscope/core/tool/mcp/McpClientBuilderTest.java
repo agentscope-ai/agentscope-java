@@ -250,6 +250,39 @@ class McpClientBuilderTest {
     }
 
     @Test
+    void testClientMeta_DefaultsToEmpty() {
+        McpClientWrapper syncWrapper =
+                McpClientBuilder.create("client-meta-default")
+                        .stdioTransport("echo", "hello")
+                        .buildSync();
+        assertNotNull(syncWrapper.getClientMeta());
+        assertTrue(syncWrapper.getClientMeta().isEmpty());
+    }
+
+    @Test
+    void testClientMeta_AppliedToBuiltWrappers() {
+        McpMeta meta = new McpMeta(Map.of("tenant", "acme"));
+        McpClientWrapper asyncWrapper =
+                McpClientBuilder.create("client-meta-async")
+                        .clientMeta(meta)
+                        .stdioTransport("echo", "hello")
+                        .buildAsync()
+                        .block();
+        assertNotNull(asyncWrapper);
+        assertEquals(meta, asyncWrapper.getClientMeta());
+
+        McpClientWrapper syncWrapper =
+                McpClientBuilder.create("client-meta-sync")
+                        .clientMeta(meta)
+                        .stdioTransport("echo", "hello")
+                        .buildSync();
+        assertEquals(meta, syncWrapper.getClientMeta());
+
+        syncWrapper.setClientMeta(null);
+        assertTrue(syncWrapper.getClientMeta().isEmpty());
+    }
+
+    @Test
     void testResultCustomizers_AppliedToBuiltWrappers() {
         McpToolResultCustomizer first = (context, metadata) -> metadata.put("first", true);
         McpToolResultCustomizer second = (context, metadata) -> metadata.put("second", true);
