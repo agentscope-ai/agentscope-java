@@ -36,12 +36,18 @@ import io.agentscope.core.message.VideoBlock;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.tracing.TracerRegistry;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HashMap;
+import java.util.HexFormat;
 import java.util.List;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -325,8 +331,10 @@ public abstract class AbstractBaseFormatter<TReq, TResp, TParams>
             // Save to temp file and return path
             try {
                 String filePath =
-                        saveBase64DataToTempFile(
-                                base64Source.getMediaType(), base64Source.getData());
+                        cachedMediaPath(
+                                block instanceof DataBlock data ? data.getId() : null,
+                                base64Source.getMediaType(),
+                                base64Source.getData());
                 return String.format("The returned %s can be found at: %s", mediaType, filePath);
             } catch (IOException e) {
                 log.error("Failed to save base64 data to temp file", e);
@@ -361,7 +369,7 @@ public abstract class AbstractBaseFormatter<TReq, TResp, TParams>
     }
 
     /**
-     * Save base64 data to a temporary file.
+     * Save media on a cache miss. Files are deleted on normal JVM exit.
      *
      * @param mediaType  The MIME type (e.g., "image/png", "audio/wav")
      * @param base64Data The base64-encoded data (without prefix)
@@ -370,21 +378,61 @@ public abstract class AbstractBaseFormatter<TReq, TResp, TParams>
      */
     protected String saveBase64DataToTempFile(String mediaType, String base64Data)
             throws IOException {
-        // Extract extension from MIME type (e.g., "image/png" → ".png")
-        String extension = "." + (mediaType.contains("/") ? mediaType.split("/")[1] : mediaType);
+        return writeMediaFile(mediaType, Base64.getDecoder().decode(base64Data)).toString();
+    }
 
-        // Create temp file with extension
-        Path tempFile = Files.createTempFile("agentscope_", extension);
+    private record MediaKey(String blockId, String mediaType, String digest) {}
 
-        // Decode base64 data
-        byte[] decodedData = Base64.getDecoder().decode(base64Data);
+    // A subclass may override the writer with a formatter-specific destination.
+    private final ConcurrentHashMap<MediaKey, Path> mediaFiles = new ConcurrentHashMap<>();
 
-        // Write to file
-        Files.write(tempFile, decodedData);
+    private String cachedMediaPath(String blockId, String mediaType, String base64Data)
+            throws IOException {
 
-        log.debug("Saved base64 data to temp file: {}", tempFile);
+        String digest;
+        try {
+            digest =
+                    HexFormat.of()
+                            .formatHex(
+                                    MessageDigest.getInstance("SHA-256")
+                                            .digest(
+                                                    base64Data.getBytes(
+                                                            java.nio.charset.StandardCharsets
+                                                                    .UTF_8)));
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 unavailable", e);
+        }
+        MediaKey key = new MediaKey(blockId, mediaType, digest);
+        try {
+            return mediaFiles
+                    .compute(
+                            key,
+                            (ignored, existing) -> {
+                                if (existing != null
+                                        && Files.isRegularFile(existing, LinkOption.NOFOLLOW_LINKS))
+                                    return existing;
+                                try {
+                                    return Path.of(saveBase64DataToTempFile(mediaType, base64Data));
+                                } catch (IOException e) {
+                                    throw new UncheckedIOException(e);
+                                }
+                            })
+                    .toString();
+        } catch (UncheckedIOException e) {
+            throw e.getCause();
+        }
+    }
 
-        // Return absolute path
-        return tempFile.toAbsolutePath().toString();
+    private static Path writeMediaFile(String mediaType, byte[] bytes) throws IOException {
+        String extension = "." + mediaType.substring(mediaType.lastIndexOf('/') + 1);
+        Path file = Files.createTempFile("agentscope_", extension).toAbsolutePath();
+        try {
+            Files.write(file, bytes);
+            file.toFile().deleteOnExit();
+            return file;
+        } catch (IOException e) {
+            Files.deleteIfExists(file);
+            throw e;
+        }
     }
 }
