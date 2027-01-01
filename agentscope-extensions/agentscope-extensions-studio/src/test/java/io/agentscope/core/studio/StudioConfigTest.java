@@ -16,10 +16,15 @@
 package io.agentscope.core.studio;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.agentscope.core.util.JsonUtils;
 import java.time.Duration;
+import java.util.HashMap;
+import java.util.Map;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -81,9 +86,39 @@ class StudioConfigTest {
                         .build();
 
         assertEquals(3, config.getMaxRetries());
+        assertTrue(config.getTracingHeaders().isEmpty());
         assertEquals(3, config.getReconnectAttempts());
         assertEquals(Duration.ofSeconds(1), config.getReconnectDelay());
         assertEquals(Duration.ofSeconds(5), config.getReconnectMaxDelay());
+    }
+
+    @Test
+    void testReusedBuilderResolvesDefaultTraceEndpointForEachStudio() {
+        StudioConfig.Builder builder =
+                StudioConfig.builder().studioUrl("https://first.example.com");
+        StudioConfig first = builder.build();
+        StudioConfig second =
+                builder.studioUrl("https://second.example.com")
+                        .tracingHeaders(Map.of("Authorization", "Bearer second-token"))
+                        .build();
+
+        assertEquals("https://first.example.com/v1/traces", first.getTracingUrl());
+        assertTrue(first.getTracingHeaders().isEmpty());
+        assertEquals("https://second.example.com/v1/traces", second.getTracingUrl());
+        assertEquals("Bearer second-token", second.getTracingHeaders().get("Authorization"));
+    }
+
+    @Test
+    void testTracingHeadersAreCopiedAndExcludedFromConfigJson() {
+        Map<String, String> headers = new HashMap<>();
+        headers.put("Authorization", "Bearer test-token");
+        StudioConfig.Builder builder = StudioConfig.builder().tracingHeaders(headers);
+        headers.clear();
+
+        StudioConfig config = builder.build();
+        assertEquals("Bearer test-token", config.getTracingHeaders().get("Authorization"));
+        assertThrows(UnsupportedOperationException.class, () -> config.getTracingHeaders().clear());
+        assertFalse(JsonUtils.getJsonCodec().toJson(config).contains("test-token"));
     }
 
     @Test

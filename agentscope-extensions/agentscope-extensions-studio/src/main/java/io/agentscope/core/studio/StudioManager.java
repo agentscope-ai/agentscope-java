@@ -19,7 +19,7 @@ import io.agentscope.core.agent.AgentBase;
 import io.agentscope.core.tracing.Tracer;
 import io.agentscope.core.tracing.TracerRegistry;
 import io.agentscope.core.tracing.telemetry.TelemetryTracer;
-import java.net.URI;
+import java.util.Map;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import reactor.core.publisher.Mono;
@@ -201,6 +201,19 @@ public class StudioManager {
         }
 
         /**
+         * Replaces the headers sent only to the OTLP HTTP trace endpoint. Studio API and
+         * WebSocket requests do not receive these headers.
+         *
+         * @param headers header names and values to copy, or an empty map to clear them
+         * @return this builder
+         * @throws NullPointerException if the map or any name or value is null
+         */
+        public Builder tracingHeaders(Map<String, String> headers) {
+            configBuilder.tracingHeaders(headers);
+            return this;
+        }
+
+        /**
          * Sets the project name.
          *
          * @param project The project name
@@ -318,21 +331,14 @@ public class StudioManager {
                                                         }
                                                         initializingWsClient = null;
                                                         registerMessageHook(initializedClient);
-                                                        String traceEndpoint =
-                                                                URI.create(
-                                                                                        initializedConfig
-                                                                                                .getStudioUrl())
-                                                                                .getPath()
-                                                                        + "/v1/traces";
-                                                        if (initializedConfig.getTracingUrl()
-                                                                != null) {
-                                                            traceEndpoint =
-                                                                    initializedConfig
-                                                                            .getTracingUrl();
-                                                        }
                                                         studioTracer =
                                                                 TelemetryTracer.builder()
-                                                                        .endpoint(traceEndpoint)
+                                                                        .endpoint(
+                                                                                initializedConfig
+                                                                                        .getTracingUrl())
+                                                                        .headers(
+                                                                                initializedConfig
+                                                                                        .getTracingHeaders())
                                                                         .build();
                                                         TracerRegistry.register(studioTracer);
                                                         logger.info(

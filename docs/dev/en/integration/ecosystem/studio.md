@@ -43,6 +43,24 @@ ReActAgent agent = ReActAgent.builder()
 agent.call(msg).block();
 ```
 
+## Authenticate trace exports
+
+By default, Studio exports traces to `{studioUrl}/v1/traces` with no custom headers. To use a separate OTLP/HTTP collector, set `tracingUrl` to its full trace endpoint and pass the required headers to `tracingHeaders`. For example, set `OTLP_AUTHORIZATION` to the complete `Authorization` value, including the `Bearer` or `Basic` prefix:
+
+```java
+import io.agentscope.core.studio.StudioManager;
+import java.util.Map;
+
+StudioManager.init()
+    .studioUrl("http://localhost:8000")
+    .tracingUrl("https://collector.example.com/v1/traces")
+    .tracingHeaders(Map.of("Authorization", System.getenv("OTLP_AUTHORIZATION")))
+    .initialize()
+    .block();
+```
+
+Only trace exports carry these headers. Run registration, message pushes, and the WebSocket connection still use `studioUrl` without them.
+
 ## Lifecycle
 
 Call `StudioManager.shutdown()` when Studio integration is no longer needed. It unregisters and deactivates the automatic message hook, including references held by existing Agents. Reinitialization reuses that hook and switches it to the new client only after the latest initialization succeeds; an older attempt cannot activate a pending client or shut down a newer attempt. Failed or cancelled attempts release their own clients. An initialization shut down or superseded before activation signals `IllegalStateException` instead of completing successfully, so success continuations do not run. While the WebSocket handshake is pending, shutdown or supersession aborts the attempt without waiting for the network timeout; a late acknowledgement cannot activate it. Cleanup only releases a tracer installed by Studio; cancelling an attempt before activation or replacing the global tracer externally does not close that external tracer.
