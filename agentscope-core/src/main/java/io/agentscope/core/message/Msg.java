@@ -913,7 +913,7 @@ public class Msg implements State {
             if (reason != null) {
                 if (this.metadata == null || this.metadata.isEmpty()) {
                     this.metadata = new HashMap<>();
-                } else if (!(this.metadata instanceof HashMap)) {
+                } else {
                     this.metadata = new HashMap<>(this.metadata);
                 }
                 this.metadata.put(METADATA_GENERATE_REASON, reason.name());

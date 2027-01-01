@@ -104,6 +104,8 @@ UserMessage msg =
                 .build();
 ```
 
+复用上一条回复的元数据时，先调用 `metadata(previous.getMetadata())`，再调用 `generateReason(...)`。新的退出原因只对新消息生效，上一条回复的退出原因保持不变。
+
 ### 访问内容
 
 `Msg` 提供了一组辅助方法用于提取特定块类型：
