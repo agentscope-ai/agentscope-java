@@ -106,6 +106,19 @@ HarnessAgent.builder()
 
 框架自动构建的本地子 Agent 也继承父级 `disableWebTools()` 配置。默认工厂和按声明构建的工厂都会应用该设置，`general-purpose` 也不例外，因此委派任务不会重新启用父级关闭的 Web 工具。若任务需要联网，应在已授权的父级配置中解决限制，而不是通过子 Agent 绕过。
 
+### 带实例身份的自定义工厂
+
+当本地自定义工厂需要获知当前创建的子 Agent 实例身份时，使用 `HarnessAgent.Builder#subagentSpawnFactory`：
+
+```java
+builder.subagentSpawnFactory(
+        declaration,
+        parent -> createWorker(parent),
+        spawn -> createWorkerForInstance(spawn.parentRuntimeContext(), spawn.sessionId()));
+```
+
+`SubagentSpawnContext` 暴露了 `agentId`、`agentKey`、子会话 ID（`sessionId`）、规范化后的 `label`（若提供）以及 `depth`（派生深度）。从持久化记录恢复实例时，工厂会收到相同的实例身份。仅接收父级上下文的回退工厂用于处理不带 spawn 身份的创建路径；已有的工厂注册方式继续保持兼容。
+
 ### 内置 `general-purpose`
 
 不需要写声明文件，总是可用。它的角色是"通用兜底"——能力和主 agent 一致（同样的模型、工具、技能），共享主工作区。适合"主 agent 想隔离上下文跑一个子任务但又懒得专门写 spec"。
