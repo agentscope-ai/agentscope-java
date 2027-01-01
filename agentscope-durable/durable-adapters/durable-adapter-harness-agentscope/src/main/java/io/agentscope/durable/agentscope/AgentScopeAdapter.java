@@ -74,6 +74,7 @@ import io.agentscope.durable.codec.agentscope.AgentScopeCheckpointCodec;
 import io.agentscope.durable.codec.agentscope.DurableEventSchemas;
 import io.agentscope.harness.agent.HarnessAgent;
 import io.agentscope.harness.agent.middleware.MemoryFlushMiddleware;
+import io.agentscope.harness.agent.middleware.RepeatedFailureGuard;
 import io.agentscope.harness.agent.subagent.AsyncSubagent;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -730,6 +731,9 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                         .build();
         if (context.settings().hasModelLimits())
             runtimeContext.put(ModelCallPolicy.CONTEXT_KEY, new ModelBudget(context));
+        // Each resume builds a new Agent, so the guard needs the Turn boundary to keep counting.
+        if (inputMessageId != null)
+            runtimeContext.put(RepeatedFailureGuard.TURN_INPUT_CONTEXT_KEY, inputMessageId);
         ThreadJournalStore logs =
                 (key, ignored) -> {
                     if (!Objects.equals(

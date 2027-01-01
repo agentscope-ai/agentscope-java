@@ -34,8 +34,10 @@ import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolErrorKind;
 import io.agentscope.core.message.ToolErrorMetadata;
+import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolResultState;
 import io.agentscope.core.message.ToolUseBlock;
+import io.agentscope.core.message.UserMessage;
 import io.agentscope.core.middleware.ActingInput;
 import io.agentscope.core.middleware.AgentInput;
 import io.agentscope.core.middleware.ReasoningInput;
@@ -1138,6 +1140,68 @@ class RepeatedFailureGuardTest {
                         .contains(
                                 io.agentscope.core.middleware.MiddlewareBase.ExtensionPoint
                                         .ON_ACTING));
+    }
+
+    @Test
+    void aResumedTurnIsRestoredFromItsOwnResultsAndCountsRedeliveryOnce() {
+        List<Msg> messages = new ArrayList<>();
+        messages.add(UserMessage.builder().id("previous").textContent("earlier").build());
+        addResult(messages, "old");
+        messages.add(UserMessage.builder().id("current").textContent("now").build());
+        addResult(messages, "call-1");
+        addResult(messages, "call-2");
+        // The result of call-2 is delivered again as resume input.
+        List<Msg> redelivered = List.of(messages.get(messages.size() - 1));
+
+        assertTrue(resume("current", messages, redelivered).isEmpty());
+        assertEquals(1, resume("previous", messages, redelivered).size());
+        assertTrue(resume("unknown", messages, redelivered).isEmpty());
+
+        addResult(messages, "call-3");
+        assertEquals(1, resume("current", messages, List.of()).size());
+        // The request that produced call-4 already carried the first reminder.
+        addResult(messages, "call-4");
+        assertTrue(resume("current", messages, List.of()).isEmpty());
+    }
+
+    private static void addResult(List<Msg> messages, String id) {
+        messages.add(
+                Msg.builder()
+                        .role(MsgRole.ASSISTANT)
+                        .content(new ToolUseBlock(id, TOOL, Map.of("path", "a")))
+                        .build());
+        messages.add(
+                Msg.builder()
+                        .role(MsgRole.TOOL)
+                        .content(
+                                ToolResultBlock.text("same")
+                                        .withIdAndName(id, TOOL)
+                                        .withState(ToolResultState.SUCCESS))
+                        .build());
+    }
+
+    /** Resumes the turn on a fresh guard, as a rebuilt agent does, and returns the reminders. */
+    private static List<Msg> resume(String turnInput, List<Msg> context, List<Msg> input) {
+        RuntimeContext ctx =
+                RuntimeContext.builder()
+                        .sessionId("resumed")
+                        .put(RepeatedFailureGuard.TURN_INPUT_CONTEXT_KEY, turnInput)
+                        .build();
+        AgentState state = AgentState.builder().build();
+        state.contextMutable().addAll(context);
+        RepeatedFailureGuard fresh = new RepeatedFailureGuard();
+        fresh.onAgentStateReady(null, ctx, state, input);
+        List<Msg> messages = new ArrayList<>();
+        fresh.onReasoning(
+                        null,
+                        ctx,
+                        new ReasoningInput(List.of(), List.of(), null),
+                        next -> {
+                            messages.addAll(next.messages());
+                            return Flux.empty();
+                        })
+                .blockLast();
+        return messages;
     }
 
     @Test
