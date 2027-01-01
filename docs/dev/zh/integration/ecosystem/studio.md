@@ -43,6 +43,24 @@ ReActAgent agent = ReActAgent.builder()
 agent.call(msg).block();
 ```
 
+## 为链路上报配置鉴权
+
+默认情况下，Studio 将链路数据上报到 `{studioUrl}/v1/traces`，不添加自定义请求头。使用独立的 OTLP/HTTP 采集器时，将 `tracingUrl` 设为完整的链路上报地址，通过 `tracingHeaders` 传入所需的请求头。例如，先将环境变量 `OTLP_AUTHORIZATION` 设为完整的 `Authorization` 值，包含 `Bearer` 或 `Basic` 前缀：
+
+```java
+import io.agentscope.core.studio.StudioManager;
+import java.util.Map;
+
+StudioManager.init()
+    .studioUrl("http://localhost:8000")
+    .tracingUrl("https://collector.example.com/v1/traces")
+    .tracingHeaders(Map.of("Authorization", System.getenv("OTLP_AUTHORIZATION")))
+    .initialize()
+    .block();
+```
+
+只有链路上报请求会携带这些请求头。注册运行、推送消息和建立 WebSocket 连接仍使用 `studioUrl`，不携带这些请求头。
+
 ## 生命周期
 
 不再需要 Studio 集成时，调用 `StudioManager.shutdown()`。它会注销并停用自动消息 Hook，已有 Agent 持有的 Hook 引用也会停止转发。重新初始化会复用该 Hook，且只有最新一次初始化成功后才切换到新客户端；旧初始化不能提前启用尚未就绪的客户端，也不能关闭较新的初始化。失败或取消的初始化会释放自己创建的客户端。激活前被关闭或被新初始化取代的初始化会返回 `IllegalStateException`，而非成功完成，因此不会执行成功续接。WebSocket 握手等待期间，关闭或被新初始化取代会立即中止该尝试，无须等待网络超时；晚到的连接确认也不能将其激活。清理只释放 Studio 自己安装的 tracer；激活前取消初始化，或外部替换全局 tracer，都不会关闭该外部 tracer。

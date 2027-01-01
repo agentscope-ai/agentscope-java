@@ -16,6 +16,7 @@
 package io.agentscope.core.studio;
 
 import java.time.Duration;
+import java.util.Map;
 import java.util.UUID;
 
 /**
@@ -41,6 +42,7 @@ import java.util.UUID;
 public class StudioConfig {
     private final String studioUrl;
     private final String tracingUrl;
+    private final Map<String, String> tracingHeaders;
     private final String project;
     private final String runName;
     private final String runId;
@@ -51,7 +53,9 @@ public class StudioConfig {
 
     private StudioConfig(Builder builder) {
         this.studioUrl = builder.studioUrl;
-        this.tracingUrl = builder.tracingUrl;
+        this.tracingUrl =
+                builder.tracingUrl != null ? builder.tracingUrl : studioUrl + "/v1/traces";
+        this.tracingHeaders = builder.tracingHeaders;
         this.project = builder.project;
         this.runName = builder.runName;
         this.runId = builder.runId;
@@ -81,6 +85,11 @@ public class StudioConfig {
      */
     public String getTracingUrl() {
         return tracingUrl;
+    }
+
+    // Keep potential credentials out of public bean properties.
+    Map<String, String> getTracingHeaders() {
+        return tracingHeaders;
     }
 
     /**
@@ -149,6 +158,7 @@ public class StudioConfig {
     public static class Builder {
         private String studioUrl = "http://localhost:3000";
         private String tracingUrl;
+        private Map<String, String> tracingHeaders = Map.of();
         private String project = "UnnamedProject";
         private String runName = "run_" + System.currentTimeMillis();
         private String runId = UUID.randomUUID().toString();
@@ -164,6 +174,18 @@ public class StudioConfig {
 
         public Builder tracingUrl(String tracingUrl) {
             this.tracingUrl = tracingUrl;
+            return this;
+        }
+
+        /**
+         * Replaces the headers sent only to the OTLP HTTP trace endpoint.
+         *
+         * @param headers header names and values to copy, or an empty map to clear them
+         * @return this builder
+         * @throws NullPointerException if the map or any name or value is null
+         */
+        public Builder tracingHeaders(Map<String, String> headers) {
+            this.tracingHeaders = Map.copyOf(headers);
             return this;
         }
 
@@ -203,9 +225,6 @@ public class StudioConfig {
         }
 
         public StudioConfig build() {
-            if (tracingUrl == null) {
-                tracingUrl = studioUrl + "/v1/traces";
-            }
             return new StudioConfig(this);
         }
     }

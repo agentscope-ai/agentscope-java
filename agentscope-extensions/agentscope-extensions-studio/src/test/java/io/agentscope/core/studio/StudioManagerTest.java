@@ -658,6 +658,40 @@ class StudioManagerTest {
     }
 
     @Test
+    void testTracingHeadersOnlyReachOtlpCollector() throws Exception {
+        try (LocalStudio studio = new LocalStudio();
+                MockWebServer collector = new MockWebServer()) {
+            collector.start();
+            collector.enqueue(new MockResponse().setResponseCode(200));
+            studio.acknowledgeConnection();
+            StudioManager.init()
+                    .studioUrl(studio.server.url("").toString().replaceAll("/$", ""))
+                    .tracingUrl(collector.url("/otel/v1/traces").toString())
+                    .tracingHeaders(
+                            Map.of("Authorization", "Bearer test-token", "X-Tenant", "demo"))
+                    .initialize()
+                    .block(Duration.ofSeconds(5));
+
+            new TestAgent().call(postCallEvent().getFinalMessage()).block(Duration.ofSeconds(5));
+            studio.assertMessageRunId(StudioManager.getConfig().getRunId());
+            StudioManager.shutdown(); // Flush the batch span processor before inspecting requests.
+
+            RecordedRequest trace = collector.takeRequest(5, TimeUnit.SECONDS);
+            assertNotNull(trace);
+            assertEquals("POST", trace.getMethod());
+            assertEquals("/otel/v1/traces", trace.getPath());
+            assertEquals("Bearer test-token", trace.getHeader("Authorization"));
+            assertEquals("demo", trace.getHeader("X-Tenant"));
+            for (int i = studio.server.getRequestCount(); i > 0; i--) {
+                RecordedRequest request = studio.server.takeRequest(5, TimeUnit.SECONDS);
+                assertNotNull(request);
+                assertNull(request.getHeader("Authorization"), request.getPath());
+                assertNull(request.getHeader("X-Tenant"), request.getPath());
+            }
+        }
+    }
+
+    @Test
     void testShutdownResetsOwnedTracer() throws Exception {
         try (LocalStudio studio = new LocalStudio()) {
             CompletableFuture<Void> initialization = studio.initialize();
