@@ -60,6 +60,7 @@ import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.ModelContextWindows;
 import io.agentscope.core.model.transport.ProxyConfig;
 import java.io.ByteArrayInputStream;
+import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.URI;
@@ -481,6 +482,109 @@ class GeminiInteractionsChatModelTest {
                 .thenCancel()
                 .verify();
         assertTrue(stream.isClosed());
+    }
+
+    @Test
+    void testPrematureEofRetriesBeforeVisibleContent() {
+        EventStream<InteractionSSEStreamEvent> emptyStream = sseStream();
+        EventStream<InteractionSSEStreamEvent> completeStream =
+                sseStream(
+                        StepStart.builder()
+                                .index(0)
+                                .step(ModelOutputStep.builder().build())
+                                .build(),
+                        StepDelta.builder()
+                                .index(0)
+                                .delta(TextDelta.builder().text("recovered").build())
+                                .build(),
+                        StepStop.builder().index(0).build(),
+                        InteractionCompletedEvent.builder()
+                                .interaction(
+                                        InteractionSseEventInteraction.builder()
+                                                .id("ix_recovered")
+                                                .status(
+                                                        InteractionSseEventInteractionStatus
+                                                                .COMPLETED)
+                                                .build())
+                                .build());
+        AtomicInteger attempts = new AtomicInteger();
+        GeminiInteractionsChatModel model =
+                new GeminiInteractionsChatModel(
+                        "key",
+                        null,
+                        MODEL,
+                        true,
+                        streamingRetryOptions(),
+                        null,
+                        req ->
+                                streamResponse(
+                                        attempts.incrementAndGet() == 1
+                                                ? emptyStream
+                                                : completeStream));
+
+        StepVerifier.create(model.stream(List.of(userMsg("retry")), List.of(), null))
+                .expectNextMatches(
+                        chunk ->
+                                chunk.getContent().get(0) instanceof TextBlock text
+                                        && "recovered".equals(text.getText()))
+                .expectNextMatches(chunk -> "completed".equals(chunk.getFinishReason()))
+                .expectComplete()
+                .verify(Duration.ofSeconds(5));
+        assertEquals(2, attempts.get());
+        assertTrue(emptyStream.isClosed());
+    }
+
+    @Test
+    void testPrematureEofDoesNotRetryAfterVisibleContent() {
+        EventStream<InteractionSSEStreamEvent> partialStream =
+                sseStream(
+                        StepStart.builder()
+                                .index(0)
+                                .step(ModelOutputStep.builder().build())
+                                .build(),
+                        StepDelta.builder()
+                                .index(0)
+                                .delta(TextDelta.builder().text("partial").build())
+                                .build());
+        AtomicInteger attempts = new AtomicInteger();
+        GeminiInteractionsChatModel model =
+                new GeminiInteractionsChatModel(
+                        "key",
+                        null,
+                        MODEL,
+                        true,
+                        streamingRetryOptions(),
+                        null,
+                        req -> {
+                            attempts.incrementAndGet();
+                            return streamResponse(partialStream);
+                        });
+
+        StepVerifier.create(model.stream(List.of(userMsg("partial")), List.of(), null))
+                .expectNextMatches(
+                        chunk ->
+                                chunk.getContent().get(0) instanceof TextBlock text
+                                        && "partial".equals(text.getText()))
+                .expectErrorSatisfies(
+                        error -> {
+                            GeminiInteractionsModelException ex =
+                                    assertInstanceOf(GeminiInteractionsModelException.class, error);
+                            assertTrue(ex.isRetryable());
+                            assertInstanceOf(EOFException.class, ex.getCause());
+                        })
+                .verify(Duration.ofSeconds(5));
+        assertEquals(1, attempts.get());
+    }
+
+    private static GenerateOptions streamingRetryOptions() {
+        return GenerateOptions.builder()
+                .executionConfig(
+                        ExecutionConfig.builder()
+                                .maxAttempts(2)
+                                .initialBackoff(Duration.ofMillis(5))
+                                .maxBackoff(Duration.ofMillis(10))
+                                .build())
+                .build();
     }
 
     private static Msg userMsg(String text) {

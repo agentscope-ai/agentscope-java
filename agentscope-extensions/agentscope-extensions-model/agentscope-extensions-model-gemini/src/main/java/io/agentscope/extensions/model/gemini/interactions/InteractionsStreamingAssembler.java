@@ -53,6 +53,7 @@ import io.agentscope.core.message.ThinkingBlock;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.tool.ToolValidator;
+import java.io.EOFException;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -106,6 +107,12 @@ public final class InteractionsStreamingAssembler {
                                                         "Gemini Interactions stream ended with"
                                                                 + " status=failed",
                                                         modelName));
+                                    }
+                                    if (!state.terminalEmitted) {
+                                        return Flux.error(
+                                                new EOFException(
+                                                        "Gemini Interactions stream ended before"
+                                                                + " interaction.completed"));
                                     }
                                     return Flux.empty();
                                 }))

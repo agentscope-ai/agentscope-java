@@ -54,6 +54,7 @@ import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.FinishReasons;
 import java.io.ByteArrayInputStream;
+import java.io.EOFException;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.List;
@@ -485,6 +486,124 @@ class InteractionsStreamingAssemblerTest {
                 (List<Map<String, Object>>)
                         thinking.getMetadata().get(GeminiInteractionsConstants.METADATA_THOUGHTS);
         assertEquals("sig_live_1", thoughts.get(0).get("signature"));
+    }
+
+    @Test
+    void rejectsPrematureEofAfterText() throws Exception {
+        EventStream<InteractionSSEStreamEvent> stream =
+                eventStreamOf(
+                        StepStart.builder()
+                                .index(0)
+                                .step(ModelOutputStep.builder().build())
+                                .build(),
+                        StepDelta.builder()
+                                .index(0)
+                                .delta(TextDelta.builder().text("partial").build())
+                                .build());
+
+        StepVerifier.create(InteractionsStreamingAssembler.assemble(stream, Instant.now(), MODEL))
+                .expectNextMatches(
+                        chunk ->
+                                ((TextBlock) chunk.getContent().get(0)).getText().equals("partial"))
+                .expectErrorSatisfies(InteractionsStreamingAssemblerTest::assertPrematureEof)
+                .verify();
+        assertTrue(stream.isClosed());
+    }
+
+    @Test
+    void rejectsEmptyStreamWithoutCompletion() throws Exception {
+        EventStream<InteractionSSEStreamEvent> stream = eventStreamOf();
+        StepVerifier.create(InteractionsStreamingAssembler.assemble(stream, Instant.now(), MODEL))
+                .expectErrorSatisfies(InteractionsStreamingAssemblerTest::assertPrematureEof)
+                .verify();
+        assertTrue(stream.isClosed());
+    }
+
+    @Test
+    void rejectsCompletedStatusUpdateWithoutCompletionEvent() throws Exception {
+        EventStream<InteractionSSEStreamEvent> stream =
+                eventStreamOf(
+                        StepStart.builder()
+                                .index(0)
+                                .step(ModelOutputStep.builder().build())
+                                .build(),
+                        StepDelta.builder()
+                                .index(0)
+                                .delta(TextDelta.builder().text("partial").build())
+                                .build(),
+                        StepStop.builder().index(0).build(),
+                        InteractionStatusUpdate.builder()
+                                .interactionId("ix")
+                                .status(InteractionStatusUpdateStatus.COMPLETED)
+                                .build());
+        StepVerifier.create(InteractionsStreamingAssembler.assemble(stream, Instant.now(), MODEL))
+                .expectNextMatches(
+                        chunk ->
+                                ((TextBlock) chunk.getContent().get(0)).getText().equals("partial"))
+                .expectErrorSatisfies(InteractionsStreamingAssemblerTest::assertPrematureEof)
+                .verify();
+        assertTrue(stream.isClosed());
+    }
+
+    @Test
+    void acceptsServerCancelledCompletionEvent() throws Exception {
+        EventStream<InteractionSSEStreamEvent> stream =
+                eventStreamOf(
+                        InteractionCompletedEvent.builder()
+                                .interaction(
+                                        InteractionSseEventInteraction.builder()
+                                                .id("ix_cancelled")
+                                                .status(
+                                                        InteractionSseEventInteractionStatus
+                                                                .CANCELLED)
+                                                .build())
+                                .build());
+        StepVerifier.create(InteractionsStreamingAssembler.assemble(stream, Instant.now(), MODEL))
+                .expectNextMatches(chunk -> "cancelled".equals(chunk.getFinishReason()))
+                .verifyComplete();
+        assertTrue(stream.isClosed());
+    }
+
+    @Test
+    void rejectsDoneSentinelWithoutCompletionEvent() {
+        EventStream<InteractionSSEStreamEvent> stream =
+                new EventStream<>(
+                        new ByteArrayInputStream(
+                                "data: [DONE]\n\n".getBytes(StandardCharsets.UTF_8)),
+                        new TypeReference<>() {},
+                        JSON.getMapper(),
+                        Optional.of("[DONE]"));
+        StepVerifier.create(InteractionsStreamingAssembler.assemble(stream, Instant.now(), MODEL))
+                .expectErrorSatisfies(InteractionsStreamingAssemblerTest::assertPrematureEof)
+                .verify();
+        assertTrue(stream.isClosed());
+    }
+
+    @Test
+    void preservesFailedStatusErrorAtEof() throws Exception {
+        EventStream<InteractionSSEStreamEvent> stream =
+                eventStreamOf(
+                        InteractionStatusUpdate.builder()
+                                .interactionId("ix_failed")
+                                .status(InteractionStatusUpdateStatus.FAILED)
+                                .build());
+        StepVerifier.create(InteractionsStreamingAssembler.assemble(stream, Instant.now(), MODEL))
+                .expectErrorSatisfies(
+                        error -> {
+                            GeminiInteractionsModelException ex =
+                                    assertInstanceOf(GeminiInteractionsModelException.class, error);
+                            assertFalse(ex.isRetryable());
+                            assertTrue(ex.getMessage().contains("status=failed"));
+                        })
+                .verify();
+        assertTrue(stream.isClosed());
+    }
+
+    private static void assertPrematureEof(Throwable error) {
+        GeminiInteractionsModelException ex =
+                assertInstanceOf(GeminiInteractionsModelException.class, error);
+        assertTrue(ex.isRetryable());
+        assertInstanceOf(EOFException.class, ex.getCause());
     }
 
     private static EventStream<InteractionSSEStreamEvent> eventStreamOf(
