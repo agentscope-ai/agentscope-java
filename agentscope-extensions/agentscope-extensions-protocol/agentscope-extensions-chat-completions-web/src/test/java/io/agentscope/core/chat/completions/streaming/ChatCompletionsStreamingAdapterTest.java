@@ -37,6 +37,7 @@ import io.agentscope.core.chat.completions.builder.ChatCompletionsResponseBuilde
 import io.agentscope.core.chat.completions.model.ChatCompletionsChunk;
 import io.agentscope.core.chat.completions.model.ChatCompletionsRequest;
 import io.agentscope.core.event.AgentEvent;
+import io.agentscope.core.event.AgentResultEvent;
 import io.agentscope.core.event.TextBlockDeltaEvent;
 import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.GenerateReason;
@@ -46,6 +47,7 @@ import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolUseBlock;
+import io.agentscope.core.middleware.AgentInput;
 import io.agentscope.core.middleware.FinalAnswerDecision;
 import io.agentscope.core.middleware.FinalAnswerInput;
 import io.agentscope.core.middleware.FinishReason;
@@ -536,6 +538,69 @@ class ChatCompletionsStreamingAdapterTest {
                     "I noticed that you have interrupted me. What can I do for you?");
         }
 
+        @Test
+        void agentMiddlewareCanMaskReturnDirectOutputWithoutLeakingToolProgress() {
+            Toolkit toolkit = new Toolkit();
+            toolkit.registerTool(
+                    new Object() {
+                        @Tool(description = "Answer directly", returnDirect = true)
+                        public ToolResultBlock direct(ToolEmitter emitter) {
+                            emitter.emit(ToolResultBlock.text("RAW progress"));
+                            return ToolResultBlock.text("RAW result");
+                        }
+                    });
+            var model =
+                    modelReturning(
+                            () ->
+                                    Flux.just(
+                                            response(
+                                                    ToolUseBlock.builder()
+                                                            .id("tool")
+                                                            .name("direct")
+                                                            .build())));
+            MiddlewareBase mask =
+                    new MiddlewareBase() {
+                        @Override
+                        public Flux<AgentEvent> onAgent(
+                                Agent agent,
+                                RuntimeContext ctx,
+                                AgentInput input,
+                                Function<AgentInput, Flux<AgentEvent>> next) {
+                            return next.apply(input)
+                                    .map(
+                                            event -> {
+                                                if (event instanceof AgentResultEvent result) {
+                                                    assertEquals(
+                                                            GenerateReason.TOOL_RETURN_DIRECT,
+                                                            result.getResult().getGenerateReason());
+                                                    assertEquals(
+                                                            "RAW result",
+                                                            result.getResult().getTextContent());
+                                                    return new AgentResultEvent(
+                                                            result.getResult()
+                                                                    .withContent(
+                                                                            List.of(
+                                                                                    TextBlock
+                                                                                            .builder()
+                                                                                            .text(
+                                                                                                    "MASKED")
+                                                                                            .build())));
+                                                }
+                                                return event;
+                                            });
+                        }
+                    };
+            assertStreamMatchesCall(
+                    () ->
+                            ReActAgent.builder()
+                                    .name("test")
+                                    .model(model)
+                                    .toolkit(toolkit)
+                                    .middleware(mask)
+                                    .build(),
+                    "MASKED");
+        }
+
         private void assertStreamMatchesCall(Supplier<ReActAgent> agents, String expectedBody) {
             var input = List.of(Msg.builder().role(MsgRole.USER).textContent("hello").build());
             try (var callAgent = agents.get();
@@ -558,7 +623,9 @@ class ChatCompletionsStreamingAdapterTest {
                                 choice -> {
                                     String delta = choice.getDelta().getContent();
                                     if (delta != null) body.append(delta);
-                                    assertTrue(expectedBody.startsWith(body.toString()));
+                                    assertTrue(
+                                            expectedBody.startsWith(body.toString()),
+                                            body::toString);
                                 })
                         .assertNext(
                                 choice -> {

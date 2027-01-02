@@ -119,13 +119,13 @@ public class ChatCompletionsStreamingAdapter {
                             // null identifies the root. Track only unfinished reasoning turns.
                             Set<EventSource> incrementalSources = new HashSet<>();
                             StreamToolCalls toolCalls = new StreamToolCalls();
-                            boolean gated =
-                                    !agent.middlewaresAt(ExtensionPoint.ON_FINAL_ANSWER).isEmpty();
-                            boolean deferRootText =
-                                    gated
-                                            || !agent.middlewaresAt(ExtensionPoint.ON_MODEL_CALL)
-                                                    .isEmpty()
+                            boolean deferDirect =
+                                    !agent.middlewaresAt(ExtensionPoint.ON_FINAL_ANSWER).isEmpty()
                                             || !agent.middlewaresAt(ExtensionPoint.ON_AGENT)
+                                                    .isEmpty();
+                            boolean deferRootText =
+                                    deferDirect
+                                            || !agent.middlewaresAt(ExtensionPoint.ON_MODEL_CALL)
                                                     .isEmpty();
                             AtomicBoolean awaitingFinalSummary = new AtomicBoolean();
                             AtomicReference<Msg> streamedRootReply = new AtomicReference<>();
@@ -165,11 +165,11 @@ public class ChatCompletionsStreamingAdapter {
                                                     deferText
                                                             || !sameReply(
                                                                     streamedRootReply.get(), reply);
-                                            // Ungated returnDirect results already stream as tool
-                                            // output.
+                                            // Model middleware does not wrap direct tool output.
                                             if (reply.getGenerateReason()
                                                     == GenerateReason.TOOL_RETURN_DIRECT) {
-                                                includeBody = gated || awaitingFinalSummary.get();
+                                                includeBody =
+                                                        deferDirect || awaitingFinalSummary.get();
                                             }
                                             return resultChunks(
                                                     reply,

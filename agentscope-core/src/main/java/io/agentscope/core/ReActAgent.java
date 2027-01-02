@@ -4958,9 +4958,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             // success is known only after execution, and a returnDirect batch that
             // fails and feeds the model simply does so without streamed content (the
             // result itself still reaches the model, memory, and the journal audit).
-            boolean withholdCandidateContent =
-                    finalAnswerGateEngine.active()
-                            && ungranted.isEmpty()
+            boolean directCandidate =
+                    ungranted.isEmpty()
                             && deniedIds.isEmpty()
                             && approved.stream().allMatch(this::isReturnDirectDeclaration);
 
@@ -5019,7 +5018,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                                                 sink,
                                                                 parentCtx,
                                                                 resultHolder,
-                                                                withholdCandidateContent);
+                                                                directCandidate);
                                                 Disposable toolCallsDisposable =
                                                         executeToolCalls(approved, callback)
                                                                 .contextWrite(
@@ -5381,6 +5380,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
              */
             private final boolean withholdContent;
 
+            private final boolean withholdLegacyContent;
+
             /** Results resolved before batch settlement, by call id. */
             private final ConcurrentHashMap<String, ToolResultBlock> combineResolvedResults =
                     new ConcurrentHashMap<>();
@@ -5393,12 +5394,13 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                     FluxSink<AgentEvent> sink,
                     reactor.util.context.ContextView parentContext,
                     AtomicReference<List<Map.Entry<ToolUseBlock, ToolResultBlock>>> resultHolder,
-                    boolean withholdContent) {
+                    boolean directCandidate) {
                 this.replyId = replyId;
                 this.sink = sink;
                 this.parentContext = parentContext;
                 this.resultHolder = resultHolder;
-                this.withholdContent = withholdContent;
+                this.withholdContent = directCandidate && finalAnswerGateEngine.active();
+                this.withholdLegacyContent = directCandidate && deferDirectHookOutput();
             }
 
             private void emit(AgentEvent event) {
@@ -5423,7 +5425,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                     }
                 }
                 hookDispatcher
-                        .fireActingChunk(call, progress, toolkit, withholdContent)
+                        .fireActingChunk(call, progress, toolkit, withholdLegacyContent)
                         .contextWrite(ctx -> ctx.putAll(parentContext))
                         .subscribe();
             }
@@ -5760,7 +5762,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                             updatedResult,
                             toolkit,
                             toolMsg,
-                            returnDirect && finalAnswerGateEngine.active())
+                            returnDirect && deferDirectHookOutput())
                     .doOnNext(
                             e -> {
                                 if (e.getToolResult() != updatedResult
@@ -5816,6 +5818,13 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         private boolean isReturnDirectToolCall(Map.Entry<ToolUseBlock, ToolResultBlock> entry) {
             return isReturnDirectDeclaration(entry.getKey())
                     && entry.getValue().completedState() == ToolResultState.SUCCESS;
+        }
+
+        // The legacy streaming hook runs before onAgent can replace the terminal reply.
+        // Keep the typed event stream available to the middleware itself.
+        private boolean deferDirectHookOutput() {
+            return finalAnswerGateEngine.active()
+                    || !middlewaresAt(MiddlewareBase.ExtensionPoint.ON_AGENT).isEmpty();
         }
 
         /**
