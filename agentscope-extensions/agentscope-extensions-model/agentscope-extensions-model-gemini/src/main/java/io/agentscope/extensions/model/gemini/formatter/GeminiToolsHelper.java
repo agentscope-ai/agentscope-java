@@ -112,7 +112,8 @@ public class GeminiToolsHelper {
             }
 
             if (toolSchema.getParameters() != null && !toolSchema.getParameters().isEmpty()) {
-                builder.parametersJsonSchema(toolSchema.getParameters());
+                builder.parametersJsonSchema(
+                        GeminiToolSchema.normalize(toolSchema.getParameters()));
             }
 
             functionDeclarations.add(builder.build());
