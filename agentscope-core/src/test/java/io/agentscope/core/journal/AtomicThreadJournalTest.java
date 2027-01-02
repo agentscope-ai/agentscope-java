@@ -23,6 +23,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import io.agentscope.core.agent.ThreadKey;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -146,6 +147,63 @@ class AtomicThreadJournalTest {
         log.commit(writer, "b", 0, List.of(event(1, "run/start")));
         storage.values.keySet().removeIf(path -> path.contains("/commits/"));
         assertThrows(JournalException.class, () -> log.readAfter(0, 10));
+    }
+
+    @Test
+    void replayBatchesDistinctPayloadsAndRejectsMissingOrCorruptBlobs() {
+        class Storage implements AtomicJournalStorage {
+            final Map<String, Value> values = new HashMap<>();
+            int batches;
+
+            public Value read(String path) {
+                return values.get(path);
+            }
+
+            public Map<String, Value> readAll(Collection<String> paths) {
+                batches++;
+                assertEquals(2, paths.size());
+                return AtomicJournalStorage.super.readAll(paths);
+            }
+
+            public boolean compareAndSet(String path, long version, byte[] bytes) {
+                var old = values.get(path);
+                if ((old == null ? 0 : old.version()) != version) return false;
+                values.put(path, new Value(version + 1, bytes));
+                return true;
+            }
+        }
+        var storage = new Storage();
+        var log = new AtomicThreadJournal(storage, "test");
+        var writer = log.acquire("w", Duration.ofMinutes(2));
+        var batch = List.of(largeEvent(1, "a"), largeEvent(2, "b"), largeEvent(3, "a"));
+        log.commit(writer, "batch", 0, batch);
+
+        assertEquals(batch, log.readAfter(0, 3));
+        assertEquals(1, storage.batches);
+
+        String blob =
+                storage.values.keySet().stream()
+                        .filter(k -> k.contains("/blobs/"))
+                        .findFirst()
+                        .orElseThrow();
+        storage.values.remove(blob);
+        assertThrows(JournalException.class, () -> log.readAfter(0, 3));
+        storage.values.put(blob, new AtomicJournalStorage.Value(1, new byte[] {0}));
+        assertThrows(JournalException.class, () -> log.readAfter(0, 3));
+    }
+
+    private JournalEvent largeEvent(long seq, String text) {
+        String json = "{\"text\":\"" + text.repeat(65536) + "\"}";
+        return new JournalEvent(
+                JournalEvent.SCHEMA_VERSION,
+                "e" + seq,
+                seq,
+                1,
+                "model/chunk",
+                "r",
+                "t",
+                true,
+                json);
     }
 
     @Test

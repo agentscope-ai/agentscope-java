@@ -269,12 +269,23 @@ public final class AtomicThreadJournal implements ThreadJournal {
         if (value == null) throw new JournalException("Missing committed segment: " + id);
         var c = parse(value.bytes(), Commit.class);
         if (c.payloadBlobs() != null && !c.payloadBlobs().isEmpty()) {
+            // SQLite opens a connection per read. Batch only this commit's referenced blobs.
+            Map<String, AtomicJournalStorage.Value> payloads = null;
+            if (c.payloadBlobs().size() > 1) {
+                var paths =
+                        c.payloadBlobs().values().stream()
+                                .distinct()
+                                .map(blob -> path("blobs/" + blob))
+                                .toList();
+                payloads = storage.readAll(paths);
+            }
             var hydrated = new ArrayList<JournalEvent>();
             for (var event : c.events()) {
                 String blob = c.payloadBlobs().get(event.eventId());
                 if (blob == null) hydrated.add(event);
                 else {
-                    var payload = storage.read(path("blobs/" + blob));
+                    String key = path("blobs/" + blob);
+                    var payload = payloads == null ? storage.read(key) : payloads.get(key);
                     if (payload == null || !hash(payload.bytes()).equals(blob))
                         throw new JournalException("Missing or corrupt committed payload blob");
                     hydrated.add(
