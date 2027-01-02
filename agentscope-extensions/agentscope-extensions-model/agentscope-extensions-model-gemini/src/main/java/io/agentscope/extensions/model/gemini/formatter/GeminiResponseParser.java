@@ -81,6 +81,9 @@ public class GeminiResponseParser {
     /** Metadata key marking a tool block as Gemini code execution. */
     static final String METADATA_CODE_EXECUTION = "gemini.codeExecution";
 
+    /** Metadata key indicating that a code-execution identifier is internal, not provider-supplied. */
+    static final String METADATA_CODE_EXECUTION_ID_ABSENT = "gemini.codeExecution.idAbsent";
+
     /** Metadata key carrying the Gemini code-execution outcome. */
     static final String METADATA_CODE_EXECUTION_OUTCOME = "gemini.codeExecution.outcome";
 
@@ -263,7 +266,7 @@ public class GeminiResponseParser {
                                 () ->
                                         fallbackId != null
                                                 ? fallbackId
-                                                : "code_execution_" + System.currentTimeMillis());
+                                                : "code_execution_" + UUID.randomUUID());
 
         Map<String, Object> input = new HashMap<>();
         executableCode
@@ -275,6 +278,9 @@ public class GeminiResponseParser {
         Map<String, Object> metadata = new HashMap<>();
         metadata.put(ToolUseBlock.METADATA_SERVER_TOOL, true);
         metadata.put(METADATA_CODE_EXECUTION, true);
+        if (executableCode.id().isEmpty()) {
+            metadata.put(METADATA_CODE_EXECUTION_ID_ABSENT, true);
+        }
         if (thoughtSignature != null) {
             metadata.put(ToolUseBlock.METADATA_THOUGHT_SIGNATURE, thoughtSignature);
         }
@@ -306,7 +312,7 @@ public class GeminiResponseParser {
                                 () ->
                                         fallbackId != null
                                                 ? fallbackId
-                                                : "code_execution_" + System.currentTimeMillis());
+                                                : "code_execution_" + UUID.randomUUID());
 
         Map<String, Object> metadata = new HashMap<>();
         metadata.put(ToolResultBlock.METADATA_SERVER_TOOL, true);

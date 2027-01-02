@@ -265,7 +265,13 @@ public class GeminiMessageConverter {
     }
 
     private Part.Builder buildExecutableCodePart(ToolUseBlock toolUse) {
-        ExecutableCode.Builder executableCodeBuilder = ExecutableCode.builder().id(toolUse.getId());
+        ExecutableCode.Builder executableCodeBuilder = ExecutableCode.builder();
+        // An internal correlation ID must not introduce an ID the provider omitted.
+        if (!Boolean.TRUE.equals(
+                toolUse.getMetadata()
+                        .get(GeminiResponseParser.METADATA_CODE_EXECUTION_ID_ABSENT))) {
+            executableCodeBuilder.id(toolUse.getId());
+        }
 
         Object code = toolUse.getInput().get("code");
         if (code instanceof String codeText) {
