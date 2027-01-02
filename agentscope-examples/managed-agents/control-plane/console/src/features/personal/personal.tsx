@@ -763,20 +763,25 @@ export default function ChatSessions({
   const [submitting, setSubmitting] = useState(false);
   const [createError, setCreateError] = useState("");
   const creating = initializing || submitting;
-  const pendingCreate = useRef<{ signature: string; requestId: string }>();
+  const lastCreate = useRef<{ signature: string; requestId: string }>();
+  const createVersion = useRef(0);
   const [panel, show] = useState<"session">();
   const [info, setInfo] = useState<{ id: string; model: ManagedView["model"] }>();
   const [revision, bump] = useState(0);
   const personal = agents.find((a) => a.agentKey === PERSONAL_AGENT);
   const selected =
     agents.find((a) => a.id === agent)?.id || personal?.id || agents[0]?.id;
-  function discardCreate() {
-    if (!pendingCreate.current) return;
-    pendingCreate.current = undefined;
+  function invalidateReply() {
+    createVersion.current++;
     setSubmitting(false);
     setCreateError("");
   }
-  useLayoutEffect(() => discardCreate, [client, selected, location.key]);
+  function discardCreate() {
+    lastCreate.current = undefined;
+    invalidateReply();
+  }
+  useLayoutEffect(() => discardCreate, [client, location.key]);
+  useLayoutEffect(() => invalidateReply, [selected]);
   const [shared, setShared] = useState(false);
   const [inbound, setInbound] = useState(false);
   const [onlyUnread, setUnread] = useState(false);
@@ -896,27 +901,28 @@ export default function ChatSessions({
     const form = e.currentTarget;
     const definition = sessionDefinition(form);
     const signature = JSON.stringify(definition);
-    let intent = pendingCreate.current;
+    const version = ++createVersion.current;
+    let intent = lastCreate.current;
     setSubmitting(true);
     setCreateError("");
     try {
       if (intent?.signature !== signature) {
         intent = { signature, requestId: crypto.randomUUID() };
-        pendingCreate.current = intent;
+        lastCreate.current = intent;
       }
       const session = await client.createSession({ ...definition, requestId: intent.requestId });
-      if (pendingCreate.current !== intent) return;
+      if (version !== createVersion.current) return;
       // Client guides keep the form mounted, and device revocation can change it without a DOM change event.
       if (form.closest("[hidden]") || signature !== JSON.stringify(sessionDefinition(form))) return;
       discardCreate();
       setShared(false);
       choose(session.sessionId, "active");
     } catch (e) {
-      if (pendingCreate.current === intent && signature === JSON.stringify(sessionDefinition(form))) {
+      if (version === createVersion.current && signature === JSON.stringify(sessionDefinition(form))) {
         setCreateError(reason(e));
       }
     } finally {
-      if (pendingCreate.current === intent) setSubmitting(false);
+      if (version === createVersion.current) setSubmitting(false);
     }
   }
   return (
@@ -1116,8 +1122,8 @@ export default function ChatSessions({
         ) : (
           <div className="new">
             <form onSubmit={start} onChange={e => {
-              const intent = pendingCreate.current;
-              if (intent && intent.signature !== JSON.stringify(sessionDefinition(e.currentTarget))) discardCreate();
+              const intent = lastCreate.current;
+              if (intent && intent.signature !== JSON.stringify(sessionDefinition(e.currentTarget))) invalidateReply();
             }}>
               <h1>开始一段对话</h1>
               <p className="text-sm">与同一个 Agent 跨端协作，在网页、终端、编辑器或手机上接着处理任务。</p>

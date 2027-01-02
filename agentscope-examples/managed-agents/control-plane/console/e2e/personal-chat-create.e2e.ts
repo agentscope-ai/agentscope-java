@@ -78,6 +78,8 @@ test('personal Chat retries a lost create response with the same key and starts 
   expect(first.key).toBeTruthy();
   expect(first.body).toMatchObject({ agent: 'writer', title: 'Daily review' });
 
+  await title.fill('Unsubmitted edit');
+  await title.fill('Daily review');
   await create.click();
   await expect.poll(() => attempts.length).toBe(2);
   expect(attempts[1]).toEqual(first);
@@ -109,6 +111,17 @@ async function startWithDelayedReply(page: Page, prepare?: () => Promise<unknown
   }
   return { ...form, deliverReply };
 }
+
+test('restoring the original Agent retries its request without accepting its late receipt', async ({ page }) => {
+  const { agent, create, attempts, deliverReply } = await startWithDelayedReply(page);
+  await agent.selectOption('reviewer');
+  await agent.selectOption('writer');
+  await deliverReply();
+  await create.click();
+  await expect(page).toHaveURL(url => url.searchParams.get('session') === 'created-1');
+  expect(attempts).toHaveLength(2);
+  expect(attempts[1]).toEqual(attempts[0]);
+});
 
 test('changing the personal Chat Agent while creating preserves the new target and uses a fresh key', async ({ page }) => {
   const { agent, create, attempts, deliverReply } = await startWithDelayedReply(page);
