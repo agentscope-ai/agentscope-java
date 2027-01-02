@@ -276,6 +276,17 @@ class OpenAIDecisionsMiddlewareTest {
                 select(selector, new ReasoningInput(MESSAGES, List.of(tool("delete")), null))
                         .tools()
                         .isEmpty());
+
+        var restricted =
+                new ReasoningInput(
+                        MESSAGES,
+                        List.of(tool("weather"), tool("delete")),
+                        GenerateOptions.builder()
+                                .toolChoice(new ToolChoice.Auto(List.of("weather")))
+                                .build());
+        assertEquals(
+                List.of("weather"),
+                select(selector, restricted).tools().stream().map(ToolSchema::getName).toList());
     }
 
     @Test

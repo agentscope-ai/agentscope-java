@@ -25,6 +25,7 @@ import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.Model;
 import io.agentscope.core.model.ModelRequestObserver;
 import io.agentscope.core.model.ModelSchedulers;
+import io.agentscope.core.model.ToolChoice;
 import io.agentscope.core.model.ToolSchema;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -62,6 +63,10 @@ public final class RecordedModels {
 
         public int getContextWindowSize() {
             return delegate.getContextWindowSize();
+        }
+
+        public ToolChoice getDefaultToolChoice() {
+            return delegate.getDefaultToolChoice();
         }
 
         public Flux<ChatResponse> stream(

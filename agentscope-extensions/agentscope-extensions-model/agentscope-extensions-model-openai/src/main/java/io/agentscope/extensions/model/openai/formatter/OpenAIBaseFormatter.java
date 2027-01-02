@@ -26,10 +26,14 @@ import io.agentscope.extensions.model.openai.dto.OpenAIContentPart;
 import io.agentscope.extensions.model.openai.dto.OpenAIMessage;
 import io.agentscope.extensions.model.openai.dto.OpenAIRequest;
 import io.agentscope.extensions.model.openai.dto.OpenAIResponse;
+import io.agentscope.extensions.model.openai.dto.OpenAITool;
 import java.time.Instant;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -169,13 +173,94 @@ public abstract class OpenAIBaseFormatter
                 OpenAIRequest.builder().model(model).messages(messages).stream(stream).build();
 
         applyOptions(request, options, defaultOptions);
-        applyTools(request, tools);
+        ToolChoice effectiveToolChoice =
+                resolveBuildRequestToolChoice(toolChoice, options, defaultOptions);
+        if (effectiveToolChoice != null && !effectiveToolChoice.allowedTools().isEmpty()) {
+            validateNoConflictingBodyParams(request.getExtraParams());
+        }
+        List<ToolSchema> effectiveTools =
+                ToolChoice.validateAndFilterTools(tools, effectiveToolChoice, true);
+        applyTools(request, effectiveTools);
 
-        if (toolChoice != null) {
-            applyToolChoice(request, toolChoice);
+        if (effectiveToolChoice != null) {
+            applyToolChoice(request, effectiveToolChoice);
         }
 
         return request;
+    }
+
+    private static ToolChoice resolveBuildRequestToolChoice(
+            ToolChoice explicitToolChoice,
+            GenerateOptions options,
+            GenerateOptions defaultOptions) {
+        if (explicitToolChoice != null) {
+            return explicitToolChoice;
+        }
+        ToolChoice fromOptions =
+                options != null && options.getToolChoice() != null
+                        ? options.getToolChoice()
+                        : (defaultOptions != null ? defaultOptions.getToolChoice() : null);
+        if (fromOptions != null && !fromOptions.allowedTools().isEmpty()) {
+            return fromOptions;
+        }
+        return null;
+    }
+
+    /**
+     * Rejects conflicting raw {@code tools} or {@code tool_choice} overrides when a tool subset
+     * whitelist is active.
+     *
+     * @param bodyParams additional body parameters to inspect (may be null)
+     * @throws IllegalArgumentException if {@code tools} or {@code tool_choice} is present
+     */
+    public static void validateNoConflictingBodyParams(Map<String, Object> bodyParams) {
+        if (bodyParams != null
+                && (bodyParams.containsKey("tools") || bodyParams.containsKey("tool_choice"))) {
+            throw new IllegalArgumentException(
+                    "Additional body parameters 'tools' and 'tool_choice' conflict with"
+                            + " ToolChoice.allowedTools()");
+        }
+    }
+
+    /**
+     * Validates {@code toolChoice} against the tools currently on {@code request} and filters them
+     * to {@link ToolChoice#allowedTools()} while preserving original tool order.
+     *
+     * @param request the OpenAI request to validate and filter
+     * @param toolChoice the requested tool choice (may be null)
+     * @throws IllegalArgumentException if any referenced tool name is unknown, conflicts with the
+     *     subset, or conflicts with raw body parameter overrides
+     */
+    protected static void validateAndFilterRequestTools(
+            OpenAIRequest request, ToolChoice toolChoice) {
+        if (toolChoice == null) {
+            return;
+        }
+        List<String> allowedTools = toolChoice.allowedTools();
+        if (!allowedTools.isEmpty()) {
+            validateNoConflictingBodyParams(request.getExtraParams());
+        }
+        List<OpenAITool> currentTools = request.getTools();
+        List<String> available =
+                currentTools == null
+                        ? List.of()
+                        : currentTools.stream()
+                                .filter(t -> t != null && t.getFunction() != null)
+                                .map(t -> t.getFunction().getName())
+                                .filter(Objects::nonNull)
+                                .toList();
+        ToolChoice.validateToolChoice(toolChoice, available);
+        if (!allowedTools.isEmpty() && currentTools != null && !currentTools.isEmpty()) {
+            Set<String> allowed = new HashSet<>(allowedTools);
+            request.setTools(
+                    currentTools.stream()
+                            .filter(
+                                    t ->
+                                            t != null
+                                                    && t.getFunction() != null
+                                                    && allowed.contains(t.getFunction().getName()))
+                            .toList());
+        }
     }
 
     static void setCacheControlOnContent(OpenAIMessage message) {

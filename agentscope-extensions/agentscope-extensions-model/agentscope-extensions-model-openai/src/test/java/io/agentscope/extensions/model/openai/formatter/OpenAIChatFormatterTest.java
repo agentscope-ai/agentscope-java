@@ -19,6 +19,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
@@ -41,6 +42,12 @@ import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.ToolChoice;
 import io.agentscope.core.model.ToolSchema;
 import io.agentscope.core.util.JsonSchemaUtils;
+import io.agentscope.extensions.model.openai.compat.glm.GLMFormatter;
+import io.agentscope.extensions.model.openai.compat.glm.GLMMultiAgentFormatter;
+import io.agentscope.extensions.model.openai.compat.kimi.KimiFormatter;
+import io.agentscope.extensions.model.openai.compat.kimi.KimiMultiAgentFormatter;
+import io.agentscope.extensions.model.openai.compat.minimax.MiniMaxFormatter;
+import io.agentscope.extensions.model.openai.compat.minimax.MiniMaxMultiAgentFormatter;
 import io.agentscope.extensions.model.openai.dto.OpenAIChoice;
 import io.agentscope.extensions.model.openai.dto.OpenAIMessage;
 import io.agentscope.extensions.model.openai.dto.OpenAIRequest;
@@ -787,6 +794,130 @@ class OpenAIChatFormatterTest {
     @Nested
     @DisplayName("Tool Choice Tests")
     class ToolChoiceTests {
+
+        private final List<ToolSchema> subsetTools =
+                List.of(
+                        ToolSchema.builder().name("a").description("first").build(),
+                        ToolSchema.builder().name("b").description("second").build());
+
+        @Test
+        void buildRequestHonorsSubsetsWithoutChangingLegacyNullChoice() {
+            var defaults =
+                    GenerateOptions.builder()
+                            .toolChoice(new ToolChoice.Required(List.of("b")))
+                            .build();
+            var request =
+                    formatter.buildRequest(
+                            "gpt-4", List.of(), false, null, defaults, subsetTools, null);
+            assertEquals(1, request.getTools().size());
+            assertEquals("b", request.getTools().get(0).getFunction().getName());
+            assertEquals("required", request.getToolChoice());
+
+            var legacy = GenerateOptions.builder().toolChoice(new ToolChoice.None()).build();
+            var original =
+                    formatter.buildRequest(
+                            "gpt-4", List.of(), false, null, legacy, subsetTools, null);
+            assertNull(original.getToolChoice());
+            assertEquals(2, original.getTools().size());
+        }
+
+        @Test
+        void directToolChoiceValidatesNamesAndKeepsOriginalSchemaOrder() {
+            var request = formatter.buildRequest("gpt-4", List.of(), false);
+            formatter.applyTools(request, subsetTools);
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () -> formatter.applyToolChoice(request, new ToolChoice.Specific("x")));
+
+            formatter.applyToolChoice(request, new ToolChoice.Auto(List.of("b", "a")));
+            assertEquals(
+                    List.of("a", "b"),
+                    request.getTools().stream().map(tool -> tool.getFunction().getName()).toList());
+
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () ->
+                            formatter.applyToolChoice(
+                                    request, new ToolChoice.Auto(List.of("x")), null, "gpt-4"));
+        }
+
+        @Test
+        void conflictingExtraParametersRequireAnExplicitSubset() {
+            for (String key : List.of("tools", "tool_choice")) {
+                var unrestricted =
+                        GenerateOptions.builder().additionalBodyParam(key, "value").build();
+                var built =
+                        formatter.buildRequest(
+                                "gpt-4", List.of(), false, unrestricted, null, subsetTools, null);
+                assertEquals("value", built.getExtraParams().get(key));
+
+                var restricted =
+                        GenerateOptions.builder()
+                                .additionalBodyParam(key, "value")
+                                .toolChoice(new ToolChoice.Auto(List.of("b")))
+                                .build();
+                assertThrows(
+                        IllegalArgumentException.class,
+                        () ->
+                                formatter.buildRequest(
+                                        "gpt-4",
+                                        List.of(),
+                                        false,
+                                        restricted,
+                                        null,
+                                        subsetTools,
+                                        null));
+            }
+        }
+
+        @Test
+        void directFilteringSurvivesProviderDowngradesAndNoneDropsToolsOnCompatProviders() {
+            assertSubset(formatter, "gpt-4", "required");
+            assertSubset(new OpenAIMultiAgentFormatter(), "gpt-4", "required");
+            assertSubset(new GLMFormatter(), "glm-5", "auto");
+            assertSubset(new GLMMultiAgentFormatter(), "glm-5", "auto");
+            assertSubset(
+                    new io.agentscope.extensions.model.openai.formatter.GLMFormatter(),
+                    "glm-4",
+                    "auto");
+            assertSubset(new KimiFormatter(), "kimi-k2.5", "auto");
+            assertSubset(new KimiMultiAgentFormatter(), "kimi-k2.5", "auto");
+            assertSubset(new MiniMaxFormatter(), "MiniMax-M2", null);
+            assertSubset(new MiniMaxMultiAgentFormatter(), "MiniMax-M2", null);
+
+            var multiAgentBuilt =
+                    new OpenAIMultiAgentFormatter()
+                            .buildRequest(
+                                    "gpt-4",
+                                    List.of(),
+                                    false,
+                                    null,
+                                    null,
+                                    subsetTools,
+                                    new ToolChoice.Auto(List.of("b")));
+            assertEquals(1, multiAgentBuilt.getTools().size());
+            assertEquals("b", multiAgentBuilt.getTools().get(0).getFunction().getName());
+            assertEquals("auto", multiAgentBuilt.getToolChoice());
+
+            for (OpenAIBaseFormatter provider :
+                    List.of(new GLMFormatter(), new MiniMaxFormatter())) {
+                var req = provider.buildRequest("glm-5", List.of(), false);
+                provider.applyTools(req, subsetTools);
+                provider.applyToolChoice(req, new ToolChoice.None(List.of("b")));
+                assertNull(req.getTools());
+                assertNull(req.getToolChoice());
+            }
+        }
+
+        private void assertSubset(OpenAIBaseFormatter provider, String model, String expectedMode) {
+            var request = provider.buildRequest(model, List.of(), false);
+            var choice = new ToolChoice.Required(List.of("b"));
+            provider.applyTools(request, subsetTools, null, model);
+            provider.applyToolChoice(request, choice, null, model);
+            assertEquals(1, request.getTools().size());
+            assertEquals("b", request.getTools().get(0).getFunction().getName());
+            assertEquals(expectedMode, request.getToolChoice());
+        }
 
         @Test
         @DisplayName("Should apply tool choice required")

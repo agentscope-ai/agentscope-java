@@ -233,6 +233,7 @@ public class OpenAIChatFormatter extends OpenAIBaseFormatter {
 
     @Override
     public void applyToolChoice(OpenAIRequest request, ToolChoice toolChoice) {
+        validateAndFilterRequestTools(request, toolChoice);
         // Only apply tool_choice if tools are present
         if (request.getTools() == null || request.getTools().isEmpty()) {
             return;

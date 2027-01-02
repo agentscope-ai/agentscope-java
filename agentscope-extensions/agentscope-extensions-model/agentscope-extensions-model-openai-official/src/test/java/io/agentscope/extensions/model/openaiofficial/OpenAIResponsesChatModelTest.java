@@ -48,6 +48,8 @@ import io.agentscope.core.model.ExecutionConfig;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.ModelException;
 import io.agentscope.core.model.ModelUtils;
+import io.agentscope.core.model.ToolChoice;
+import io.agentscope.core.model.ToolSchema;
 import io.agentscope.core.model.transport.ProxyConfig;
 import io.agentscope.extensions.model.openaiofficial.tool.OpenAIServerTool;
 import java.nio.file.Files;
@@ -71,6 +73,7 @@ import reactor.core.Exceptions;
 import reactor.core.publisher.Flux;
 import reactor.core.scheduler.Scheduler;
 import reactor.core.scheduler.Schedulers;
+import reactor.test.StepVerifier;
 
 class OpenAIResponsesChatModelTest {
 
@@ -634,6 +637,67 @@ class OpenAIResponsesChatModelTest {
             model.stream(simpleMessages(), null, null).collectList().block();
 
             verify(svc).createStreaming(any(ResponseCreateParams.class));
+        }
+
+        @Test
+        void allowedToolsPropagatesAndRejectsUnknownBeforeSdkCall() {
+            OpenAIClient client = mockClientWithResponseService();
+            ResponseService svc = client.responses();
+            when(svc.create(any(ResponseCreateParams.class)))
+                    .thenReturn(TestSdkFixtures.textResponse("ok"));
+
+            var tools =
+                    List.of(
+                            ToolSchema.builder().name("a").description("first").build(),
+                            ToolSchema.builder().name("b").description("second").build());
+            GenerateOptions defaults =
+                    GenerateOptions.builder().apiKey(API_KEY).modelName(MODEL_NAME).stream(false)
+                            .toolChoice(new ToolChoice.Auto(List.of("b")))
+                            .build();
+            OpenAIResponsesChatModel model =
+                    new OpenAIResponsesChatModel(
+                            client, defaults, API_KEY, null, null, null, null, null);
+
+            model.stream(simpleMessages(), tools, null).collectList().block();
+            ArgumentCaptor<ResponseCreateParams> captor =
+                    ArgumentCaptor.forClass(ResponseCreateParams.class);
+            verify(svc).create(captor.capture());
+            assertEquals(2, captor.getValue().tools().orElseThrow().size());
+            assertTrue(captor.getValue().toolChoice().orElseThrow().isAllowed());
+
+            // Valid per-call override replaces default subset and mode.
+            GenerateOptions perCallSubset =
+                    GenerateOptions.builder()
+                            .toolChoice(new ToolChoice.Required(List.of("a")))
+                            .build();
+            model.stream(simpleMessages(), tools, perCallSubset).collectList().block();
+            verify(svc, times(2)).create(captor.capture());
+            assertTrue(captor.getValue().toolChoice().orElseThrow().isAllowed());
+            assertEquals(
+                    "required",
+                    captor.getValue()
+                            .toolChoice()
+                            .orElseThrow()
+                            .asAllowed()
+                            .mode()
+                            .orElseThrow()
+                            .asString());
+
+            // Per-call unrestricted choice clears default allowed_tools back to plain auto.
+            GenerateOptions unrestricted =
+                    GenerateOptions.builder().toolChoice(new ToolChoice.Auto()).build();
+            model.stream(simpleMessages(), tools, unrestricted).collectList().block();
+            verify(svc, times(3)).create(captor.capture());
+            assertTrue(captor.getValue().toolChoice().orElseThrow().isOptions());
+
+            GenerateOptions invalid =
+                    GenerateOptions.builder()
+                            .toolChoice(new ToolChoice.Required(List.of("missing")))
+                            .build();
+            StepVerifier.create(model.stream(simpleMessages(), tools, invalid))
+                    .expectError(IllegalArgumentException.class)
+                    .verify();
+            verify(svc, times(3)).create(any(ResponseCreateParams.class));
         }
     }
 

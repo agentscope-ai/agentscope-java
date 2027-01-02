@@ -178,10 +178,12 @@ public class OllamaChatModel extends ChatModelBase {
             List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
         boolean effectiveStream =
                 options != null && options.getStream() != null ? options.getStream() : this.stream;
+        ToolChoice toolChoice = options != null ? options.getToolChoice() : null;
+        List<ToolSchema> effectiveTools = prepareToolsForToolChoice(tools, toolChoice, true);
         return streamWithHttpClient(
                 messages,
-                tools,
-                options != null ? options.getToolChoice() : null,
+                effectiveTools,
+                toolChoice,
                 OllamaOptions.fromGenerateOptions(options),
                 effectiveStream);
     }

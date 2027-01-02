@@ -46,6 +46,26 @@ AgentScope Core 自带 Reactor Netty 作为默认 HTTP 传输。OpenAI 通过它
 
 可从 `OpenAIChatModel.httpTransportDefaults()` 开始定制 `.httpTransportConfig(...)`。PING 间隔设为零可关闭 PING。通过 `.proxy(...)` 配置 HTTP 代理时，代理需支持 CONNECT 隧道。显式传入的 `.httpTransport(...)` 优先，应用级工厂覆盖在 builder 使用默认传输时生效。
 
+## 限制可用函数
+
+在 `tools` 中传入完整的工具定义，并在 `ToolChoice` 上直接指定 `allowedTools` 子集：
+
+```java
+import io.agentscope.core.model.GenerateOptions;
+import io.agentscope.core.model.ToolChoice;
+import java.util.List;
+
+GenerateOptions options = GenerateOptions.builder()
+    .toolChoice(new ToolChoice.Auto(List.of("weather", "search")))
+    .build();
+
+var responses = model.stream(messages, tools, options);
+```
+
+Chat Completions（及其他非 Responses 模型适配器）会按原始顺序过滤发送出去的工具定义。使用 `new ToolChoice.Required(List.of("weather", "search"))` 可要求模型至少从子集中调用一个工具；GLM、Kimi、MiniMax 等兼容格式化器在保留既有模式降级规则的同时继续生效白名单过滤。模型支持强制调用时，可使用 `new ToolChoice.Specific("weather")` 指定单个函数。
+
+当白名单非空时，请勿在 `additionalBodyParams` 中同时设置原始 `tools` 或 `tool_choice` 字段，以免冲突报错。子集为 `null` 或空时不额外限制。白名单包含未知工具名，或 `Specific` 指定的函数不在白名单内时，会在发送请求前抛出 `IllegalArgumentException`。
+
 ## 工具参数 Schema
 
 发送工具前，`OpenAIChatFormatter` 会检查每个工具的参数 schema：当其中含有 `$defs` / `definitions` 定义块时，把可解析的本地 `$ref` 引用内联展开并移除定义块——许多 OpenAI 兼容端点不接受带引用的 schema。不含定义块的 schema 原样发送。从 Java 类生成的 schema（如 Jackson、victools）普遍使用 `$defs`，因此无需手工预处理。

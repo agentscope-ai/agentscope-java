@@ -23,6 +23,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.sun.net.httpserver.HttpServer;
 import io.agentscope.core.ReActAgent;
 import io.agentscope.core.message.Msg;
@@ -92,6 +93,88 @@ class ModelWorkerTest {
                 .maxAttempts(3)
                 .retryOn(ExecutionConfig.RETRYABLE_ERRORS)
                 .build();
+    }
+
+    @Test
+    void queuedChoicesPreserveSubsetsLegacyPayloadsAndNullToolsNode() {
+        var names = List.of("second", "first");
+        for (ToolChoice choice :
+                List.of(
+                        new ToolChoice.Auto(names),
+                        new ToolChoice.Required(names),
+                        new ToolChoice.None(names),
+                        new ToolChoice.Specific("first", names))) {
+            var options = GenerateOptions.builder().toolChoice(choice).build();
+            var queued =
+                    QueuedModelRequest.prepare(
+                            THREAD, "turn", "call", "fixture", List.of(), List.of(), options);
+            var decoded = queued.decodeOptions();
+            assertEquals(choice, decoded.getToolChoice());
+            assertEquals(names, decoded.getToolChoice().allowedTools());
+        }
+
+        var legacyOptions = GenerateOptions.builder().toolChoice(new ToolChoice.Auto()).build();
+        var legacyQueued =
+                QueuedModelRequest.prepare(
+                        THREAD, "turn", "call", "fixture", List.of(), List.of(), legacyOptions);
+        assertFalse(legacyQueued.options().path("toolChoice").has("tools"));
+
+        // Persisted JSON with explicit "tools": null must decode cleanly without NPE.
+        var withNullTools = (ObjectNode) legacyQueued.options().deepCopy();
+        ((ObjectNode) withNullTools.get("toolChoice")).putNull("tools");
+        var decodedNullTools =
+                new QueuedModelRequest(
+                                legacyQueued.thread(),
+                                legacyQueued.turnId(),
+                                legacyQueued.callId(),
+                                legacyQueued.model(),
+                                legacyQueued.messages(),
+                                legacyQueued.tools(),
+                                withNullTools,
+                                null)
+                        .decodeOptions();
+        assertEquals(new ToolChoice.Auto(), decodedNullTools.getToolChoice());
+        assertTrue(decodedNullTools.getToolChoice().allowedTools().isEmpty());
+
+        // Corrupted persisted JSON with null entry inside "tools" fails with
+        // IllegalArgumentException.
+        var withNullEntry = (ObjectNode) legacyQueued.options().deepCopy();
+        ((ObjectNode) withNullEntry.get("toolChoice")).putArray("tools").add("first").addNull();
+        assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                        new QueuedModelRequest(
+                                        legacyQueued.thread(),
+                                        legacyQueued.turnId(),
+                                        legacyQueued.callId(),
+                                        legacyQueued.model(),
+                                        legacyQueued.messages(),
+                                        legacyQueued.tools(),
+                                        withNullEntry,
+                                        null)
+                                .decodeOptions());
+
+        // Distinct allowedTools subsets produce distinct request digests, while legacy JSON shape
+        // without "allowedTools" remains byte-identical.
+        assertNotEquals(
+                digest(GenerateOptions.builder().toolChoice(new ToolChoice.Auto()).build()),
+                digest(
+                        GenerateOptions.builder()
+                                .toolChoice(new ToolChoice.Auto(List.of("first")))
+                                .build()));
+        assertNotEquals(
+                digest(
+                        GenerateOptions.builder()
+                                .toolChoice(new ToolChoice.Auto(List.of("first")))
+                                .build()),
+                digest(
+                        GenerateOptions.builder()
+                                .toolChoice(new ToolChoice.Auto(List.of("second")))
+                                .build()));
+        assertEquals("{}", DurableJson.value(new ToolChoice.Auto()).toString());
+        assertEquals(
+                "{\"toolName\":\"first\"}",
+                DurableJson.value(new ToolChoice.Specific("first")).toString());
     }
 
     @Test

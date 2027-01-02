@@ -128,11 +128,33 @@ public class AnthropicToolsHelper {
         List<ToolSchema> clientTools = tools != null ? tools : List.of();
         List<AnthropicServerTool> anthropicServerTools =
                 serverTools != null ? serverTools : List.of();
+        if (!clientTools.isEmpty() || !anthropicServerTools.isEmpty()) {
+            validateToolNames(clientTools, anthropicServerTools);
+        }
+        ToolChoice toolChoice = options != null ? options.getToolChoice() : null;
+        if (toolChoice != null) {
+            if (!toolChoice.allowedTools().isEmpty()) {
+                if (clientTools.isEmpty() && !anthropicServerTools.isEmpty()) {
+                    throw new IllegalArgumentException(
+                            "Invalid tool name '"
+                                    + toolChoice.allowedTools().get(0)
+                                    + "' in toolChoice.allowedTools. Available tools: []");
+                }
+                clientTools = ToolChoice.validateAndFilterTools(clientTools, toolChoice, true);
+            } else if (toolChoice instanceof ToolChoice.Specific) {
+                List<String> availableNames = new ArrayList<>();
+                for (ToolSchema tool : clientTools) {
+                    availableNames.add(tool.getName());
+                }
+                for (AnthropicServerTool serverTool : anthropicServerTools) {
+                    availableNames.add(serverTool.getName());
+                }
+                ToolChoice.validateToolChoice(toolChoice, availableNames);
+            }
+        }
         if (clientTools.isEmpty() && anthropicServerTools.isEmpty()) {
             return;
         }
-
-        validateToolNames(clientTools, anthropicServerTools);
 
         boolean cacheControlEnabled =
                 options != null && Boolean.TRUE.equals(options.getCacheControl());
@@ -171,7 +193,6 @@ public class AnthropicToolsHelper {
 
         // Resolve effective parallelToolCalls and toolChoice
         Boolean parallelToolCalls = options != null ? options.getParallelToolCalls() : null;
-        ToolChoice toolChoice = options != null ? options.getToolChoice() : null;
 
         if (toolChoice != null) {
             // Explicit tool choice — pass parallelToolCalls along

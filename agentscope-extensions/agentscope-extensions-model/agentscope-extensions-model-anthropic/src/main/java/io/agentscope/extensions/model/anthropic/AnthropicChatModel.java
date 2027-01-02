@@ -31,6 +31,7 @@ import io.agentscope.core.model.ModelContextWindows;
 import io.agentscope.core.model.ModelException;
 import io.agentscope.core.model.ModelSchedulers;
 import io.agentscope.core.model.ModelUtils;
+import io.agentscope.core.model.ToolChoice;
 import io.agentscope.core.model.ToolSchema;
 import io.agentscope.core.model.transport.ProxyConfig;
 import io.agentscope.core.tool.search.ToolSearchMode;
@@ -89,6 +90,11 @@ public class AnthropicChatModel extends ChatModelBase {
     @Override
     public boolean supportsToolChoiceSpecific() {
         return true;
+    }
+
+    @Override
+    public ToolChoice getDefaultToolChoice() {
+        return defaultOptions != null ? defaultOptions.getToolChoice() : null;
     }
 
     public AnthropicChatModel(

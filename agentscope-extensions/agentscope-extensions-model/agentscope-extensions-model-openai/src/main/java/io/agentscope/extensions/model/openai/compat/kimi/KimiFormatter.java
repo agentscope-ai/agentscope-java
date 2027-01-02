@@ -262,6 +262,7 @@ public class KimiFormatter extends OpenAIChatFormatter {
      * @param toolChoice the requested tool choice
      */
     protected static void applyKimiToolChoice(OpenAIRequest request, ToolChoice toolChoice) {
+        validateAndFilterRequestTools(request, toolChoice);
         if (request.getTools() == null || request.getTools().isEmpty()) {
             return;
         }

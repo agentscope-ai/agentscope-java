@@ -462,8 +462,10 @@ public class DashScopeChatFormatter
 
         DashScopeRequest request = buildRequest(model, messages, stream);
 
+        List<ToolSchema> effectiveTools =
+                ToolChoice.validateAndFilterTools(tools, toolChoice, true);
         applyOptions(request, options, defaultOptions);
-        applyTools(request, tools);
+        applyTools(request, effectiveTools);
         applyToolChoice(request, toolChoice);
 
         return request;

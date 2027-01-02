@@ -42,6 +42,26 @@ OpenAIResponsesChatModel model = OpenAIResponsesChatModel.builder()
     .build();
 ```
 
+## 限制可调用的函数
+
+在 `tools` 中传入全部函数定义。Responses 会保留完整的工具列表以维持提示缓存前缀稳定，并将 `ToolChoice` 的工具子集映射为原生 `allowed_tools`：
+
+```java
+import io.agentscope.core.model.GenerateOptions;
+import io.agentscope.core.model.ToolChoice;
+import java.util.List;
+
+GenerateOptions options = GenerateOptions.builder()
+    .toolChoice(new ToolChoice.Auto(List.of("weather", "search")))
+    .build();
+
+var responses = model.stream(messages, tools, options);
+```
+
+使用 `new ToolChoice.Required(List.of("weather", "search"))` 可要求模型至少从白名单中调用一个工具。`Auto` 允许直接回答；`None` 始终发送纯字符串 `"none"`（不会包进 `allowed_tools`）；`Specific` 发送指定函数。子集中的重复名称会按传入顺序去重。白名单仅支持函数工具名称，服务端内置工具定义保留在请求中。
+
+子集为 `null` 或空时不额外限制。白名单包含未知工具名，或 `Specific` 指定的函数不在白名单内时，会在发送请求前抛出 `IllegalArgumentException`。
+
 ## 服务端内置工具
 
 OpenAI 官方文档: https://developers.openai.com/api/docs/guides/tools#available-tools

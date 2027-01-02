@@ -106,6 +106,21 @@ public interface Model {
     }
 
     /**
+     * Returns the model-level default {@link ToolChoice} configured on this model, or {@code null}
+     * if none is configured.
+     *
+     * <p>Allows core components such as {@link io.agentscope.core.tool.search.ToolSearchMiddleware}
+     * and structured-output retry paths in {@link io.agentscope.core.ReActAgent} to remain aware of
+     * model-level tool choices and {@link ToolChoice#allowedTools()} whitelists when per-call
+     * options leave {@code toolChoice} unset.
+     *
+     * @return the default {@link ToolChoice}, or {@code null}
+     */
+    default ToolChoice getDefaultToolChoice() {
+        return null;
+    }
+
+    /**
      * Returns the model's context window size in tokens, or {@code 0} if unknown.
      *
      * <p>Used by the harness-layer compaction middleware to dynamically compute when to trigger
