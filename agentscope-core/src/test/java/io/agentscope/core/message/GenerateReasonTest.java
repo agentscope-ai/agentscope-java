@@ -75,6 +75,27 @@ class GenerateReasonTest {
     }
 
     @Test
+    @DisplayName("Setting a generate reason should not change the source message")
+    void testGenerateReasonWithReusedMetadata() {
+        Msg original =
+                AssistantMessage.builder()
+                        .textContent("Done")
+                        .metadata(Map.of("traceId", "t1"))
+                        .build();
+
+        Msg next =
+                AssistantMessage.builder()
+                        .textContent("Waiting for a tool")
+                        .metadata(original.getMetadata())
+                        .generateReason(GenerateReason.TOOL_SUSPENDED)
+                        .build();
+
+        assertEquals(GenerateReason.TOOL_SUSPENDED, next.getGenerateReason());
+        assertEquals("t1", next.getMetadata().get("traceId"));
+        assertEquals(GenerateReason.MODEL_STOP, original.getGenerateReason());
+    }
+
+    @Test
     @DisplayName("Should get GenerateReason from Msg via withGenerateReason")
     void testWithGenerateReason() {
         Msg original = Msg.builder().role(MsgRole.ASSISTANT).textContent("Hello").build();

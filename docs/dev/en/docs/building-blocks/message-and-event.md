@@ -104,6 +104,8 @@ UserMessage msg =
                 .build();
 ```
 
+To reuse metadata from an earlier reply, call `metadata(previous.getMetadata())` before `generateReason(...)`. The new reason applies only to the new message. The previous reply keeps its original reason.
+
 ### Accessing content
 
 `Msg` provides helpers for extracting specific block types:
