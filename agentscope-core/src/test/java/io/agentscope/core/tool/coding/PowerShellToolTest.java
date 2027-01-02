@@ -49,6 +49,7 @@ import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledOnOs;
@@ -294,6 +295,76 @@ class PowerShellToolTest {
                 child.destroyForcibly();
             }
         }
+    }
+
+    @Test
+    @EnabledOnOs({OS.LINUX, OS.MAC})
+    void cancelledColdStartWaiterDoesNotLaunchACommand() throws Exception {
+        Path fake = posixScript("fake-pwsh", "echo started >> starts");
+        var probing = new CountDownLatch(1);
+        var releaseProbe = new CountDownLatch(1);
+        var waiting = new CountDownLatch(1);
+        var interrupted = new CountDownLatch(1);
+        var probes = new AtomicInteger();
+        var tool =
+                new PowerShellTool(
+                        tempDir,
+                        null,
+                        null,
+                        candidate -> {
+                            probes.incrementAndGet();
+                            probing.countDown();
+                            return releaseProbe.await(15, TimeUnit.SECONDS);
+                        }) {
+                    @Override
+                    String resolveExecutable() throws IOException, InterruptedException {
+                        if (probing.getCount() == 0) {
+                            waiting.countDown();
+                        }
+                        try {
+                            super.resolveExecutable();
+                            return fake.toString();
+                        } catch (InterruptedException e) {
+                            interrupted.countDown();
+                            throw e;
+                        }
+                    }
+                };
+        var call = ToolCallParam.builder().input(Map.of("command", "Get-Date")).build();
+        var owner = tool.callAsync(call).toFuture();
+        try {
+            assertTrue(probing.await(5, TimeUnit.SECONDS));
+            var waiter = tool.callAsync(call).subscribe();
+            try {
+                assertTrue(waiting.await(5, TimeUnit.SECONDS));
+            } finally {
+                waiter.dispose();
+            }
+            assertTrue(interrupted.await(5, TimeUnit.SECONDS), "Waiter must not await the probe");
+        } finally {
+            releaseProbe.countDown();
+        }
+        assertEquals(ToolResultState.SUCCESS, owner.get(5, TimeUnit.SECONDS).getState());
+        assertEquals(1, probes.get());
+        assertEquals(List.of("started"), Files.readAllLines(tempDir.resolve("starts")));
+    }
+
+    @Test
+    void interruptionBetweenResolutionAndLaunchDoesNotStartProcess() {
+        var tool =
+                new PowerShellTool(tempDir, "missing-executable") {
+                    @Override
+                    String resolveExecutable() throws IOException, InterruptedException {
+                        String resolved = super.resolveExecutable();
+                        Thread.currentThread().interrupt();
+                        return resolved;
+                    }
+                };
+        var result = call(tool, Map.of("command", "Get-Date"));
+
+        assertEquals(ToolResultState.ERROR, result.getState());
+        assertEquals(
+                "Command failed: Get-Date\nError: Command execution was interrupted", text(result));
     }
 
     @Test

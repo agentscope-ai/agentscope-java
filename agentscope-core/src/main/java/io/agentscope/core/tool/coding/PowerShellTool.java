@@ -39,6 +39,7 @@ import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.ReentrantLock;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import reactor.core.publisher.Mono;
@@ -57,8 +58,9 @@ import reactor.core.scheduler.Schedulers;
  * local shell path) can pass that executable explicitly to the constructor instead of relying on
  * detection.
  *
- * <p>Every invocation self-checks with {@link PermissionBehavior#ASK} because PowerShell command
- * validation is not enabled; allow rules and bypass modes may still override that decision.
+ * <p>In the agent's permission flow this tool returns {@link PermissionBehavior#ASK} because
+ * PowerShell command validation is not enabled; allow rules and bypass modes may still override
+ * that decision. Hosts calling {@link #callAsync} directly must authorize the command themselves.
  */
 public class PowerShellTool extends ToolBase {
 
@@ -170,7 +172,7 @@ public class PowerShellTool extends ToolBase {
     private final String configuredExecutable;
     private final Integer maxOutputChars;
     private final ExecutableProbe probe;
-    private final Object resolutionLock = new Object();
+    private final ReentrantLock resolutionLock = new ReentrantLock();
     private volatile String resolvedExecutable;
 
     /** Creates a tool using the current directory and the detected PowerShell executable. */
@@ -382,7 +384,8 @@ public class PowerShellTool extends ToolBase {
         if (resolved != null) {
             return resolved;
         }
-        synchronized (resolutionLock) {
+        resolutionLock.lockInterruptibly();
+        try {
             resolved = resolvedExecutable;
             if (resolved != null) {
                 return resolved;
@@ -393,6 +396,8 @@ public class PowerShellTool extends ToolBase {
                     return candidate;
                 }
             }
+        } finally {
+            resolutionLock.unlock();
         }
         // Failures are not cached so installing PowerShell later works without a restart.
         throw new IOException(
@@ -426,6 +431,9 @@ public class PowerShellTool extends ToolBase {
         ProcessBuilder builder = new ProcessBuilder(command);
         if (useWorkingDirectory && workingDirectory != null) {
             builder.directory(workingDirectory.toFile());
+        }
+        if (Thread.interrupted()) {
+            throw new InterruptedException();
         }
         Process process = builder.start();
         try {
