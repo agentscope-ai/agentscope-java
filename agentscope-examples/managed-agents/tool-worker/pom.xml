@@ -29,6 +29,7 @@
     <dependencies>
         <dependency><groupId>io.ma.managed</groupId><artifactId>managed-agents-common</artifactId><version>${revision}</version></dependency>
         <dependency><groupId>io.agentscope</groupId><artifactId>agentscope-extensions-durable-rocketmq</artifactId><version>${revision}</version></dependency>
+        <dependency><groupId>org.apache.rocketmq</groupId><artifactId>rocketmq-client-java</artifactId></dependency>
         <dependency><groupId>io.agentscope</groupId><artifactId>agentscope-extensions-durable-sandbox</artifactId><version>${revision}</version></dependency>
         <dependency><groupId>io.agentscope</groupId><artifactId>agentscope-extensions-durable-mcp</artifactId><version>${revision}</version></dependency>
         <dependency><groupId>io.agentscope</groupId><artifactId>agentscope-extensions-durable-jdbc</artifactId><version>${revision}</version></dependency>

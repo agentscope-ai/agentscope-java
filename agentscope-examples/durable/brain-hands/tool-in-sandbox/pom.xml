@@ -27,6 +27,9 @@
     <artifactId>agentscope-durable-example-brain-hands-tool-in-sandbox</artifactId>
     <name>AgentScope Durable - Brain Hands Tool in Sandbox Example</name>
     <description>RocketMQ Brain and Sandbox Hands in separate processes</description>
+    <properties>
+        <rocketmq-client-java.version>5.2.2</rocketmq-client-java.version>
+    </properties>
     <dependencies>
         <dependency>
             <groupId>io.agentscope</groupId>
@@ -52,6 +55,11 @@
             <groupId>io.agentscope</groupId>
             <artifactId>agentscope-extensions-durable-rocketmq</artifactId>
             <version>${revision}</version>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.rocketmq</groupId>
+            <artifactId>rocketmq-client-java</artifactId>
+            <version>${rocketmq-client-java.version}</version>
         </dependency>
         <dependency>
             <groupId>io.agentscope</groupId>
