@@ -26,6 +26,7 @@ import io.agentscope.core.agent.SubagentEventBus;
 import io.agentscope.core.event.AgentEndEvent;
 import io.agentscope.core.event.AgentEvent;
 import io.agentscope.core.event.AgentEventEmitter;
+import io.agentscope.core.event.AgentResultEvent;
 import io.agentscope.core.event.AgentStartEvent;
 import io.agentscope.core.event.SubagentExposedEvent;
 import io.agentscope.core.formatter.DocumentReferenceRenderer;
@@ -79,6 +80,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import reactor.core.Disposable;
@@ -1381,7 +1383,8 @@ public class AgentSpawnTool implements AutoCloseable {
             String userId,
             String prompt,
             SpawnedAgent spawned,
-            RuntimeContext parentCtx) {
+            RuntimeContext parentCtx,
+            String taskId) {
         return Mono.deferContextual(
                         ctxView -> {
                             DefaultAgentManager manager = managerFor(parentCtx);
@@ -1393,22 +1396,33 @@ public class AgentSpawnTool implements AutoCloseable {
                                 String sourcePath = buildSourcePath(spawned, parentCtx);
                                 String replyId = UUID.randomUUID().toString().replace("-", "");
                                 AgentEventEmitter taggedEmitter =
-                                        event -> parentEmitter.emit(event.withSource(sourcePath));
+                                        event ->
+                                                parentEmitter.emit(
+                                                        tagForwardedEvent(
+                                                                event, sourcePath, taskId));
 
                                 parentEmitter.emit(
-                                        new AgentStartEvent(
+                                        tagForwardedEvent(
+                                                new AgentStartEvent(
                                                         spawned.sessionId(),
                                                         replyId,
-                                                        spawned.agentId())
-                                                .withSource(sourcePath));
+                                                        spawned.agentId()),
+                                                sourcePath,
+                                                taskId));
 
                                 AtomicBoolean endEmitted = new AtomicBoolean();
-                                Runnable emitEnd =
-                                        () -> {
+                                Consumer<String> emitEnd =
+                                        outcome -> {
                                             if (endEmitted.compareAndSet(false, true)) {
                                                 parentEmitter.emit(
-                                                        new AgentEndEvent(replyId)
-                                                                .withSource(sourcePath));
+                                                        tagForwardedEvent(
+                                                                new AgentEndEvent(replyId)
+                                                                        .withMetadataEntry(
+                                                                                AgentEndEvent
+                                                                                        .METADATA_INVOCATION_OUTCOME,
+                                                                                outcome),
+                                                                sourcePath,
+                                                                taskId));
                                             }
                                         };
 
@@ -1423,15 +1437,26 @@ public class AgentSpawnTool implements AutoCloseable {
                                         // Emit before success or error reaches the parent, which
                                         // may
                                         // otherwise complete its event sink before doFinally runs.
-                                        .doOnSuccess(ignored -> emitEnd.run())
-                                        .doOnError(ignored -> emitEnd.run())
+                                        .doOnSuccess(
+                                                result -> {
+                                                    if (result != null) {
+                                                        parentEmitter.emit(
+                                                                tagForwardedEvent(
+                                                                        new AgentResultEvent(
+                                                                                result),
+                                                                        sourcePath,
+                                                                        taskId));
+                                                    }
+                                                    emitEnd.accept("success");
+                                                })
+                                        .doOnError(ignored -> emitEnd.accept("error"))
                                         // Preserve best-effort cancellation signaling without
                                         // emitting a
                                         // duplicate if cancellation races with normal termination.
                                         .doFinally(
                                                 signal -> {
                                                     if (signal == SignalType.CANCEL) {
-                                                        emitEnd.run();
+                                                        emitEnd.accept("cancelled");
                                                     }
                                                 });
                             }
@@ -1537,6 +1562,7 @@ public class AgentSpawnTool implements AutoCloseable {
                             childInterruptContext(runtimeContext, spawned.sessionId());
                     CompletableFuture<Msg> bridge = new CompletableFuture<>();
                     bridge.whenComplete((ignored, error) -> lease.close());
+                    String taskId = "task_" + UUID.randomUUID();
                     RuntimeContext invocationContext =
                             RuntimeContext.builder(runtimeContext)
                                     .put(
@@ -1555,7 +1581,8 @@ public class AgentSpawnTool implements AutoCloseable {
                                                                 : null,
                                                         task,
                                                         spawned,
-                                                        invocationContext)
+                                                        invocationContext,
+                                                        taskId)
                                                 .contextWrite(
                                                         c ->
                                                                 reactor.util.context.Context.of(
@@ -1608,6 +1635,7 @@ public class AgentSpawnTool implements AutoCloseable {
                                                         header,
                                                         timeoutMs,
                                                         spawned.agentId(),
+                                                        taskId,
                                                         sink,
                                                         forceSync,
                                                         wakeOnCompletion,
@@ -1683,6 +1711,7 @@ public class AgentSpawnTool implements AutoCloseable {
             String header,
             long timeoutMs,
             String agentId,
+            String taskId,
             reactor.core.publisher.MonoSink<ToolResultBlock> sink,
             boolean forceSync,
             Boolean wakeOnCompletion,
@@ -1709,7 +1738,6 @@ public class AgentSpawnTool implements AutoCloseable {
                                 .withState(ToolResultState.ERROR));
                 return;
             }
-            String taskId = "task_" + UUID.randomUUID();
             String parentSessionId = runtimeContext != null ? runtimeContext.getSessionId() : null;
             CompletableFuture<String> textFuture = bridge.thenApply(AgentSpawnTool::textOf);
             submitTask(
@@ -1924,6 +1952,17 @@ public class AgentSpawnTool implements AutoCloseable {
         String child = agentId != null && !agentId.isBlank() ? agentId : "remote";
         String invocation = taskId != null && !taskId.isBlank() ? taskId.trim() : "task";
         return parent + "/" + child + "/" + invocation;
+    }
+
+    static AgentEvent tagForwardedEvent(AgentEvent event, String sourcePath, String taskId) {
+        if (event == null) {
+            return null;
+        }
+        event.withSource(sourcePath);
+        if (taskId != null && !taskId.isBlank()) {
+            event.withMetadataEntry(AgentEvent.METADATA_TASK_ID, taskId);
+        }
+        return event;
     }
 
     /**

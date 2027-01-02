@@ -1006,16 +1006,111 @@ class AguiMessageConverterTest {
     }
 
     @Test
-    void testConvertToolMessageWithNullToolCallId() {
-        // Tool message without toolCallId - should still convert properly
+    void testConvertToolMessageWithoutToolCallIdRemainsBackwardCompatible() {
         AguiMessage aguiMsg =
                 new AguiMessage("msg-1", "tool", new MessageContent.Text("Result"), null, null);
 
         Msg msg = converter.toMsg(aguiMsg);
 
         assertEquals(MsgRole.TOOL, msg.getRole());
-        // Without toolCallId, content is just text
         assertTrue(msg.hasContentBlocks(TextBlock.class));
+        assertEquals("Result", msg.getFirstContentBlock(TextBlock.class).getText());
+    }
+
+    @Test
+    void testConvertToolMessageWithBlankToolCallIdRemainsBackwardCompatible() {
+        AguiMessage aguiMsg =
+                new AguiMessage("msg-1", "tool", new MessageContent.Text("Result"), null, "   ");
+
+        Msg msg = converter.toMsg(aguiMsg);
+
+        assertEquals(MsgRole.TOOL, msg.getRole());
+        assertTrue(msg.hasContentBlocks(TextBlock.class));
+        assertFalse(msg.hasContentBlocks(ToolResultBlock.class));
+    }
+
+    @Test
+    void testConvertStructuredToolMessageWithoutToolCallIdRemainsContent() {
+        AguiMessage aguiMsg =
+                new AguiMessage(
+                        "msg-1",
+                        "tool",
+                        new MessageContent.Blocks(List.of(new TextInputContent("Result"))),
+                        null,
+                        null);
+
+        Msg msg = converter.toMsg(aguiMsg);
+
+        assertEquals(MsgRole.TOOL, msg.getRole());
+        assertTrue(msg.hasContentBlocks(TextBlock.class));
+        assertFalse(msg.hasContentBlocks(ToolResultBlock.class));
+    }
+
+    @Test
+    void testConvertToolMessageStatusExtension() {
+        AguiMessage aguiMsg =
+                new AguiMessage(
+                        "msg-1", "tool", new MessageContent.Text("failed"), null, "tc-1", "error");
+
+        ToolResultBlock result =
+                converter.toMsg(aguiMsg).getFirstContentBlock(ToolResultBlock.class);
+
+        assertEquals(ToolResultState.ERROR, result.getState());
+    }
+
+    @Test
+    void testConvertToolMessageWithUnknownStatusFallsBackToError() {
+        AguiMessage aguiMsg =
+                new AguiMessage(
+                        "msg-1",
+                        "tool",
+                        new MessageContent.Text("out"),
+                        null,
+                        "tc-1",
+                        null,
+                        "failed");
+
+        ToolResultBlock result =
+                converter.toMsg(aguiMsg).getFirstContentBlock(ToolResultBlock.class);
+
+        assertEquals(ToolResultState.ERROR, result.getState());
+    }
+
+    @Test
+    void testConvertToolMessageWithoutToolCallIdPreservesStatusMetadata() {
+        AguiMessage aguiMsg =
+                new AguiMessage(
+                        "msg-1",
+                        "tool",
+                        new MessageContent.Text("out"),
+                        null,
+                        null,
+                        null,
+                        "failed");
+
+        Msg msg = converter.toMsg(aguiMsg);
+
+        assertEquals(MsgRole.TOOL, msg.getRole());
+        assertFalse(msg.hasContentBlocks(ToolResultBlock.class));
+        assertEquals(Map.of("agui.toolResultStatus", "failed"), msg.getMetadata());
+    }
+
+    @Test
+    void testConvertStructuredToolMessageWithStatusExtensionPreservesMetadata() {
+        AguiMessage aguiMsg =
+                new AguiMessage(
+                        "msg-1",
+                        "tool",
+                        new MessageContent.Blocks(List.of(new TextInputContent("out"))),
+                        null,
+                        "  ",
+                        null,
+                        "interrupted");
+
+        Msg msg = converter.toMsg(aguiMsg);
+
+        assertFalse(msg.hasContentBlocks(ToolResultBlock.class));
+        assertEquals(Map.of("agui.toolResultStatus", "interrupted"), msg.getMetadata());
     }
 
     @Test
@@ -1400,6 +1495,58 @@ class AguiMessageConverterTest {
         assertTrue(msg.hasContentBlocks(TextBlock.class));
         TextBlock tb = msg.getFirstContentBlock(TextBlock.class);
         assertEquals("Hello from blocks", tb.getText());
+    }
+
+    @Test
+    void testConvertAssistantBlocksContent() {
+        AguiMessage aguiMsg =
+                AguiMessage.blocksMessage(
+                        "msg-1",
+                        "assistant",
+                        List.of(
+                                new ImageInputContent(
+                                        new InputContentUrlSource("https://example.com/img.png"),
+                                        null)),
+                        null,
+                        null);
+
+        Msg msg = converter.toMsg(aguiMsg);
+
+        assertEquals(MsgRole.ASSISTANT, msg.getRole());
+        assertTrue(msg.hasContentBlocks(ImageBlock.class));
+        // Non-user/non-tool media is rendered as a text reference on the outbound side.
+        AguiMessage roundTrip = converter.toAguiMessage(msg);
+        assertEquals("assistant", roundTrip.getRole());
+        assertFalse(roundTrip.hasBlocks());
+        assertEquals("[image: https://example.com/img.png]", roundTrip.getTextContent());
+    }
+
+    @Test
+    void testConvertToolBlocksContentPreservesToolResultId() {
+        AguiMessage aguiMsg =
+                AguiMessage.blocksMessage(
+                        "msg-1",
+                        "tool",
+                        List.of(
+                                new AudioInputContent(
+                                        new InputContentUrlSource("https://example.com/audio.mp3"),
+                                        null)),
+                        null,
+                        "tc-1");
+
+        Msg msg = converter.toMsg(aguiMsg);
+
+        assertEquals(MsgRole.TOOL, msg.getRole());
+        ToolResultBlock result = msg.getFirstContentBlock(ToolResultBlock.class);
+        assertNotNull(result);
+        assertEquals("tc-1", result.getId());
+        assertEquals(ToolResultState.SUCCESS, result.getState());
+        assertTrue(result.getOutput().stream().anyMatch(AudioBlock.class::isInstance));
+
+        AguiMessage roundTrip = converter.toAguiMessage(msg);
+        assertEquals("tool", roundTrip.getRole());
+        assertEquals("tc-1", roundTrip.getToolCallId());
+        assertTrue(roundTrip.hasBlocks());
     }
 
     @Test
