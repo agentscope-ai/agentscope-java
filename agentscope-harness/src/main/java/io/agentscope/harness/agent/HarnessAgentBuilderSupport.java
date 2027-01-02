@@ -347,6 +347,7 @@ final class HarnessAgentBuilderSupport {
         final boolean capturedDisableToolResultEviction = b.disableToolResultEviction;
         final boolean capturedDisableRepeatedFailureGuard = b.disableRepeatedFailureGuard;
         final boolean capturedAgentTracingLogEnabled = b.agentTracingLogEnabled;
+        final String capturedKnowledgeFile = b.knowledgeFile;
         final List<String> capturedAdditionalContextFiles = List.copyOf(b.additionalContextFiles);
         final int capturedMaxContextTokens = b.maxContextTokens;
         // Propagate the parent's (distributed) state store so an exposed subagent can be
@@ -375,6 +376,7 @@ final class HarnessAgentBuilderSupport {
                             .contextPolicy(capturedContextPolicy)
                             .enableAgentTracingLog(capturedAgentTracingLogEnabled)
                             .readFileMaxChars(capturedReadFileMaxChars)
+                            .knowledgeFile(capturedKnowledgeFile)
                             .maxContextTokens(capturedMaxContextTokens);
 
             // Long-term memory is opt-in: only pass the config when the parent opted in, because
@@ -505,6 +507,7 @@ final class HarnessAgentBuilderSupport {
         final CompactionConfig capturedCompactionConfig = b.compactionConfig;
         final boolean capturedDisableCompaction = b.disableCompaction;
         final boolean capturedDisableRepeatedFailureGuard = b.disableRepeatedFailureGuard;
+        final String capturedKnowledgeFile = b.knowledgeFile;
         // See buildGeneralPurposeFactory: propagate the parent's (distributed) state store so the
         // subagent's conversation survives cross-node re-materialization. Null in local defaults.
         final io.agentscope.core.state.AgentStateStore capturedStateStore = b.stateStoreOverride;
@@ -565,6 +568,9 @@ final class HarnessAgentBuilderSupport {
                 sub.generateOptions(capturedGenOpts);
             }
 
+            if (decl.getWorkspaceMode() == WorkspaceMode.SHARED) {
+                sub.knowledgeFile(capturedKnowledgeFile);
+            }
             var childTools = childToolsConfig(capturedToolsConfig, decl.getTools());
             if (childTools != null) sub.toolsConfig(childTools);
             capturedRoutes.forEach(sub::filesystemRoute);
