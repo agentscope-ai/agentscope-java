@@ -126,7 +126,7 @@ public class OpenAIResponsesChatModel extends ChatModelBase {
     private Flux<ChatResponse> doStream0(
             List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
 
-        GenerateOptions effectiveOptions = GenerateOptions.mergeOptions(options, configuredOptions);
+        GenerateOptions effectiveOptions = mergeModelOptions(options, configuredOptions);
         return Flux.defer(
                         () -> {
                             validateConnectionFields(effectiveOptions);
@@ -141,7 +141,10 @@ public class OpenAIResponsesChatModel extends ChatModelBase {
 
                             Function<List<Msg>, List<ResponseInputItem>> historyMapper =
                                     formatter != null
-                                            ? formatter::formatHistory
+                                            ? history ->
+                                                    formatter.formatHistory(
+                                                            history,
+                                                            modelInputTypes(effectiveOptions))
                                             : ResponsesRequestMapper::mapHistory;
 
                             ResponseCreateParams params =
@@ -423,10 +426,10 @@ public class OpenAIResponsesChatModel extends ChatModelBase {
                             formatter,
                             serverTools);
 
-            model.setContextWindowSize(
-                    contextWindowSize >= 0
-                            ? contextWindowSize
-                            : ModelContextWindows.resolve(modelName, ModelContextWindows.OPENAI));
+            model.configureModelCard(OpenAIOfficialConstants.PROVIDER_ID, modelName);
+            model.configureContextWindow(
+                    contextWindowSize,
+                    ModelContextWindows.resolve(modelName, ModelContextWindows.OPENAI));
 
             model.applyNativeStructuredOutputDefaults();
 

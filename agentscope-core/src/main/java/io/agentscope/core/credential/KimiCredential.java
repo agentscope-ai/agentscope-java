@@ -40,7 +40,7 @@ public final class KimiCredential extends CredentialBase {
     private final String baseUrl;
 
     private KimiCredential(String id, String apiKey, String baseUrl) {
-        super(id);
+        super(id, "kimi");
         this.apiKey = Objects.requireNonNull(apiKey, "apiKey must not be null");
         this.baseUrl = baseUrl == null ? DEFAULT_BASE_URL : baseUrl;
     }

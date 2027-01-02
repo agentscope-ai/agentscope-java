@@ -15,6 +15,7 @@
  */
 package io.agentscope.core.model;
 
+import io.agentscope.core.credential.ModelCard;
 import io.agentscope.core.model.spi.ModelProvider;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -38,6 +39,8 @@ import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import reactor.core.publisher.Mono;
+import reactor.core.scheduler.Schedulers;
 
 /**
  * Registry for resolving {@link Model} instances from string identifiers. User-registered
@@ -158,6 +161,26 @@ public final class ModelRegistry {
     private static volatile List<ModelProvider> serviceProviders;
 
     private ModelRegistry() {}
+
+    /**
+     * List classpath model cards for a provider id such as {@code glm}, even when it has no
+     * credential class. No model is constructed. Missing catalogs emit an empty list.
+     *
+     * @param providerId the provider id, not a full model id
+     * @return cards sorted by model name, with the first definition of each name retained
+     */
+    public static Mono<List<ModelCard>> listModels(String providerId) {
+        return Mono.defer(
+                () -> {
+                    // Keep the caller's classpath when moving local I/O off the event loop.
+                    ClassLoader context = Thread.currentThread().getContextClassLoader();
+                    return Mono.fromCallable(
+                                    () ->
+                                            ModelCatalog.load(
+                                                    providerId, context, providersFor(context)))
+                            .subscribeOn(Schedulers.boundedElastic());
+                });
+    }
 
     /**
      * Registers a whole {@link Model} instance under a unique {@code modelInstanceId}. {@link #resolve(String)} returns this instance
@@ -998,6 +1021,10 @@ public final class ModelRegistry {
 
     /** Returns the cached provider list, lazily discovering it from TCCL plus this class's loader. */
     private static List<ModelProvider> loadServiceProviders() {
+        return providersFor(Thread.currentThread().getContextClassLoader());
+    }
+
+    private static List<ModelProvider> providersFor(ClassLoader context) {
         List<ModelProvider> providers = serviceProviders;
         if (providers != null) {
             return providers;
@@ -1006,8 +1033,7 @@ public final class ModelRegistry {
             providers = serviceProviders;
             if (providers == null) {
                 providers = new ArrayList<>();
-                providers.addAll(
-                        loadServiceProviders(Thread.currentThread().getContextClassLoader()));
+                providers.addAll(loadServiceProviders(context));
                 Collection<ModelProvider> fallback =
                         loadServiceProviders(ModelRegistry.class.getClassLoader());
                 for (ModelProvider provider : fallback) {

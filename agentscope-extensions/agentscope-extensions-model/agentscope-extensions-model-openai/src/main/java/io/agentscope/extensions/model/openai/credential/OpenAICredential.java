@@ -36,7 +36,7 @@ public final class OpenAICredential extends CredentialBase {
     private final String baseUrl;
 
     private OpenAICredential(String id, String apiKey, String organization, String baseUrl) {
-        super(id);
+        super(id, "openai");
         this.apiKey = Objects.requireNonNull(apiKey, "apiKey must not be null");
         this.organization = organization;
         this.baseUrl = baseUrl;

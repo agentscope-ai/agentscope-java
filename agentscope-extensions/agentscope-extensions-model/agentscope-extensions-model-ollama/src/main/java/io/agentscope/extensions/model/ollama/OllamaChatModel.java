@@ -98,8 +98,14 @@ public class OllamaChatModel extends ChatModelBase {
             HttpTransport httpTransport,
             boolean stream) {
         this.modelName = modelName;
+        configureModelCard("ollama", modelName);
+        GenerateOptions catalog =
+                modelCardDefaults(
+                        defaultOptions != null ? defaultOptions.toGenerateOptions() : null);
         this.defaultOptions =
-                defaultOptions != null ? defaultOptions : OllamaOptions.builder().build();
+                catalog != null
+                        ? OllamaOptions.fromGenerateOptions(catalog).merge(defaultOptions)
+                        : defaultOptions != null ? defaultOptions : OllamaOptions.builder().build();
         this.formatter = formatter != null ? formatter : new OllamaChatFormatter();
         this.stream = stream;
         setNativeStructuredOutput(true);
@@ -199,7 +205,11 @@ public class OllamaChatModel extends ChatModelBase {
         // Calculate merged options for ModelUtils.applyTimeoutAndRetry
         OllamaOptions mergedOptions = this.defaultOptions.merge(options);
 
-        List<OllamaMessage> formattedMessages = formatter.format(messages);
+        List<String> inputTypes = modelInputTypes(null);
+        List<OllamaMessage> formattedMessages =
+                inputTypes.isEmpty()
+                        ? formatter.format(messages)
+                        : formatter.format(messages, mergedOptions.toGenerateOptions(), inputTypes);
 
         OllamaRequest request;
         if (formatter instanceof OllamaChatFormatter chatFormatter) {

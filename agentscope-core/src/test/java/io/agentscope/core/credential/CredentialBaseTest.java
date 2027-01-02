@@ -21,7 +21,13 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.net.URL;
+import java.net.URLClassLoader;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import reactor.test.StepVerifier;
 
 class CredentialBaseTest {
@@ -48,11 +54,53 @@ class CredentialBaseTest {
     }
 
     @Test
-    void listModelsDefaultThrowsUnsupported() {
-        StubCredential c = new StubCredential();
-        StepVerifier.create(c.listModels())
-                .expectErrorSatisfies(e -> assertTrue(e instanceof UnsupportedOperationException))
-                .verify();
+    void missingCatalogEmitsEmptyList() {
+        StepVerifier.create(new StubCredential().listModels())
+                .expectNext(List.of())
+                .verifyComplete();
+    }
+
+    @Test
+    void discoversCardsWithoutCallingGetChatModelClass(@TempDir Path root) throws Exception {
+        Path cards = Files.createDirectories(root.resolve("models/deepseek"));
+        Files.writeString(
+                cards.resolve("sample.yaml"),
+                "model_name: demo\ndisplay_name: Demo\ncontext_size: 4096\n");
+        DeepSeekCredential credential = DeepSeekCredential.builder().apiKey("test").build();
+        assertThrows(UnsupportedOperationException.class, credential::getChatModelClass);
+        Thread thread = Thread.currentThread();
+        ClassLoader previous = thread.getContextClassLoader();
+        try (URLClassLoader loader =
+                new URLClassLoader(new URL[] {root.toUri().toURL()}, previous)) {
+            thread.setContextClassLoader(loader);
+            ModelCard expected = new ModelCard("demo", "Demo", 4096);
+            StepVerifier.create(credential.listModels())
+                    .expectNextMatches(
+                            models ->
+                                    models.stream()
+                                            .anyMatch(
+                                                    card ->
+                                                            expected.modelName()
+                                                                            .equals(
+                                                                                    card
+                                                                                            .modelName())
+                                                                    && expected.contextSize()
+                                                                            .equals(
+                                                                                    card
+                                                                                            .contextSize())))
+                    .verifyComplete();
+            StepVerifier.create(KimiCredential.builder().apiKey("test").build().listModels())
+                    .expectNextMatches(
+                            models ->
+                                    models.stream()
+                                            .noneMatch(
+                                                    card ->
+                                                            expected.modelName()
+                                                                    .equals(card.modelName())))
+                    .verifyComplete();
+        } finally {
+            thread.setContextClassLoader(previous);
+        }
     }
 
     @Test

@@ -141,6 +141,7 @@ public class GeminiChatModel extends ChatModelBase {
                 defaultOptions != null ? defaultOptions : GenerateOptions.builder().build();
         this.formatter = formatter != null ? formatter : new GeminiChatFormatter();
         this.serverTools = serverTools != null ? List.copyOf(serverTools) : List.of();
+        configureModelCard("gemini", modelName);
 
         this.client =
                 GeminiClientFactory.createClient(
@@ -259,18 +260,20 @@ public class GeminiChatModel extends ChatModelBase {
     GenerateContentConfig buildGenerateContentConfig(
             List<ToolSchema> tools, GenerateOptions options) {
         GenerateContentConfig.Builder configBuilder = GenerateContentConfig.builder();
+        GenerateOptions explicit = GenerateOptions.mergeOptions(options, defaultOptions);
+        GenerateOptions requestDefaults =
+                GenerateOptions.mergeOptions(defaultOptions, modelCardDefaults(explicit));
+        GenerateOptions effectiveOptions = GenerateOptions.mergeOptions(options, requestDefaults);
 
         if (tools != null && !tools.isEmpty()) {
             formatter.applyTools(configBuilder, tools);
-            GenerateOptions effectiveOptions =
-                    GenerateOptions.mergeOptions(options, defaultOptions);
             if (effectiveOptions.getToolChoice() != null) {
                 formatter.applyToolChoice(configBuilder, effectiveOptions.getToolChoice());
             }
         }
 
-        formatter.applyOptions(configBuilder, options, defaultOptions);
-        applyThinkingConfig(configBuilder, GenerateOptions.mergeOptions(options, defaultOptions));
+        formatter.applyOptions(configBuilder, options, requestDefaults);
+        applyThinkingConfig(configBuilder, effectiveOptions);
         return GeminiToolsHelper.mergeServerTools(configBuilder.build(), serverTools);
     }
 
@@ -338,7 +341,14 @@ public class GeminiChatModel extends ChatModelBase {
                             try {
                                 // Use formatter to convert Msg to Gemini
                                 // Content
-                                List<Content> formattedMessages = formatter.format(messages);
+                                List<String> inputTypes = modelInputTypes(null);
+                                List<Content> formattedMessages =
+                                        inputTypes.isEmpty()
+                                                ? formatter.format(messages)
+                                                : formatter.format(
+                                                        messages,
+                                                        mergeModelOptions(options, defaultOptions),
+                                                        inputTypes);
 
                                 GenerateContentConfig config =
                                         buildGenerateContentConfig(tools, options);
@@ -660,10 +670,9 @@ public class GeminiChatModel extends ChatModelBase {
                             ModelUtils.ensureDefaultExecutionConfig(defaultOptions),
                             formatter,
                             serverTools);
-            model.setContextWindowSize(
-                    contextWindowSize >= 0
-                            ? contextWindowSize
-                            : ModelContextWindows.resolve(modelName, ModelContextWindows.GEMINI));
+            model.configureContextWindow(
+                    contextWindowSize,
+                    ModelContextWindows.resolve(modelName, ModelContextWindows.GEMINI));
             return model;
         }
     }

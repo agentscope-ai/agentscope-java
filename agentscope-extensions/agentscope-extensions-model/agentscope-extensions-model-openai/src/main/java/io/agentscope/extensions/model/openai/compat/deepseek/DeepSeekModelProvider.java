@@ -68,7 +68,11 @@ public final class DeepSeekModelProvider implements ModelProvider {
         boolean officialEndpoint = DEFAULT_BASE_URL.equals(baseUrl);
 
         OpenAIChatModel.Builder builder =
-                OpenAIChatModel.builder().apiKey(apiKey).modelName(modelName).stream(stream)
+                OpenAIChatModel.builder()
+                        .catalogProviderId(providerId())
+                        .apiKey(apiKey)
+                        .modelName(modelName)
+                        .stream(stream)
                         .baseUrl(baseUrl)
                         .endpointPath(endpointPath)
                         .formatter(new DeepSeekFormatter())

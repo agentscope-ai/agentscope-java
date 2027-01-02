@@ -16,10 +16,13 @@
 
 package io.agentscope.core.model;
 
+import io.agentscope.core.credential.ModelCard;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.tracing.TracerRegistry;
 import java.util.List;
 import java.util.Map;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import reactor.core.publisher.Flux;
 
 /**
@@ -29,7 +32,11 @@ import reactor.core.publisher.Flux;
  */
 public abstract class ChatModelBase implements Model {
 
+    private static final Logger logger = LoggerFactory.getLogger(ChatModelBase.class);
+
     private int contextWindowSize;
+    private String catalogProviderId;
+    private ModelCard modelCard;
 
     private Boolean nativeStructuredOutput;
 
@@ -44,6 +51,81 @@ public abstract class ChatModelBase implements Model {
 
     protected void setContextWindowSize(int contextWindowSize) {
         this.contextWindowSize = contextWindowSize;
+    }
+
+    /**
+     * Looks up local metadata for an already-configured model, without calling a provider.
+     * Concrete adapters call this after setting the bare model name.
+     */
+    protected final void configureModelCard(String providerId, String modelName) {
+        catalogProviderId = providerId;
+        if (modelName == null || modelName.isBlank()) {
+            return;
+        }
+        try {
+            modelCard =
+                    ModelCatalog.load(
+                                    providerId,
+                                    Thread.currentThread().getContextClassLoader(),
+                                    List.of(),
+                                    getClass().getClassLoader())
+                            .stream()
+                            .filter(card -> modelName.equals(card.modelName()))
+                            .findFirst()
+                            .orElse(null);
+            if (modelCard != null) {
+                contextWindowSize = modelCard.contextSize();
+            }
+        } catch (RuntimeException | LinkageError e) {
+            logger.debug("Cannot read model metadata for {}:{}", providerId, modelName, e);
+        }
+    }
+
+    /** An explicit context window wins; a built-in window is the fallback when no card matched. */
+    protected final void configureContextWindow(int explicit, int fallback) {
+        setContextWindowSize(
+                explicit >= 0 ? explicit : modelCard != null ? modelCard.contextSize() : fallback);
+    }
+
+    /**
+     * Gives adapters the declared supported input MIME types without mutating shared formatters.
+     * Empty means unknown. A per-request model-name override cannot reuse the configured card.
+     */
+    protected final List<String> modelInputTypes(GenerateOptions options) {
+        ModelCard card = matchingCard(options);
+        return card == null || card.inputTypes() == null ? List.of() : card.inputTypes();
+    }
+
+    /** Returns the catalog's optional default for the adapter's model-level thinking switch. */
+    protected final Boolean modelCardThinkingEnabled() {
+        Object value = ModelCardParameters.defaultValue(modelCard, "thinking_enable");
+        return value instanceof Boolean enable ? enable : null;
+    }
+
+    /** Catalog defaults are separate from user-set defaults and are always lowest priority. */
+    protected final GenerateOptions modelCardDefaults(GenerateOptions explicit) {
+        return modelCardDefaults(explicit, true);
+    }
+
+    /** Variant for a model whose thinking budget is only valid when thinking is enabled. */
+    protected final GenerateOptions modelCardDefaults(
+            GenerateOptions explicit, boolean allowThinkingBudget) {
+        return ModelCardParameters.runtimeDefaults(
+                matchingCard(explicit), catalogProviderId, explicit, allowThinkingBudget);
+    }
+
+    /** Merges the request, the caller's configured options, and lastly the model card's defaults. */
+    protected final GenerateOptions mergeModelOptions(
+            GenerateOptions request, GenerateOptions configured) {
+        GenerateOptions explicit = GenerateOptions.mergeOptions(request, configured);
+        return GenerateOptions.mergeOptions(explicit, modelCardDefaults(explicit));
+    }
+
+    private ModelCard matchingCard(GenerateOptions options) {
+        String name = options != null ? options.getModelName() : null;
+        return modelCard != null && (name == null || name.equals(modelCard.modelName()))
+                ? modelCard
+                : null;
     }
 
     @Override

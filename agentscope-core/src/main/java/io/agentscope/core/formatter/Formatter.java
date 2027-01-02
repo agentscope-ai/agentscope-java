@@ -78,6 +78,20 @@ public interface Formatter<TReq, TResp, TParams> {
     }
 
     /**
+     * Format with the matched model card's input MIME types. The default keeps existing
+     * formatting behavior; custom formatters can adapt their media conversions without sharing
+     * mutable capability state across models.
+     *
+     * @param msgs list of AgentScope messages
+     * @param options request-scoped options; may be {@code null}
+     * @param inputTypes supported input MIME types, or an empty list if unknown
+     * @return list of provider-specific request messages
+     */
+    default List<TReq> format(List<Msg> msgs, GenerateOptions options, List<String> inputTypes) {
+        return format(msgs, options);
+    }
+
+    /**
      * Parse provider-specific response to AgentScope ChatResponse.
      *
      * @param response Provider-specific response object

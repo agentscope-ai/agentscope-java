@@ -38,7 +38,7 @@ public final class OllamaCredential extends CredentialBase {
     private final String host;
 
     private OllamaCredential(String id, String host) {
-        super(id);
+        super(id, "ollama");
         this.host = host;
     }
 

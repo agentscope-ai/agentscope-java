@@ -214,6 +214,15 @@ public abstract class AnthropicBaseFormatter
                         .build());
     }
 
+    /** Formats this request with the model card's input MIME types. */
+    public List<MessageParam> format(
+            List<Msg> messages,
+            GenerateOptions options,
+            int reservedMarkers,
+            List<String> inputTypes) {
+        return format(messages, options, reservedMarkers);
+    }
+
     /**
      * Format AgentScope messages using request-scoped generation options while accounting for
      * cache-control breakpoints already reserved on tools and system prompts.

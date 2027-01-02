@@ -23,8 +23,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.google.genai.types.GenerateContentConfig;
 import com.google.genai.types.ThinkingConfig;
 import io.agentscope.core.model.GenerateOptions;
+import java.net.URL;
+import java.net.URLClassLoader;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 @DisplayName("Gemini thinkingConfig tests")
 class GeminiThinkingConfigTest {
@@ -137,5 +142,59 @@ class GeminiThinkingConfigTest {
 
         assertFalse(config.includeThoughts().orElseThrow());
         assertEquals("HIGH", config.thinkingLevel().orElseThrow().toString());
+    }
+
+    @Test
+    void catalogDefaultsAreBelowExplicitThinkingOptions(@TempDir Path root) throws Exception {
+        Path directory = Files.createDirectories(root.resolve("models/gemini"));
+        Files.writeString(
+                directory.resolve("fixture.yaml"),
+                """
+                name: gemini-4-catalog-fixture
+                context_size: 54321
+                output_size: 2000
+                output_types: [text/plain, application/x-thinking]
+                parameter_overrides:
+                  thinking_level: {default: medium}
+                  thinking_enable: {default: true}
+                  max_tokens: {default: 61}
+                """);
+
+        GeminiChatModel model;
+        Thread thread = Thread.currentThread();
+        ClassLoader previous = thread.getContextClassLoader();
+        try (URLClassLoader resources =
+                new URLClassLoader(new URL[] {root.toUri().toURL()}, previous)) {
+            thread.setContextClassLoader(resources);
+            model =
+                    GeminiChatModel.builder()
+                            .apiKey("test-key")
+                            .modelName("gemini-4-catalog-fixture")
+                            .build();
+        } finally {
+            thread.setContextClassLoader(previous);
+        }
+
+        assertEquals(54321, model.getContextWindowSize());
+        var catalog = model.buildGenerateContentConfig(null, null);
+        assertEquals(61, catalog.maxOutputTokens().orElseThrow());
+        assertEquals(
+                "MEDIUM",
+                catalog.thinkingConfig().orElseThrow().thinkingLevel().orElseThrow().toString());
+        assertTrue(catalog.thinkingConfig().orElseThrow().includeThoughts().orElseThrow());
+
+        var explicit =
+                model.buildGenerateContentConfig(
+                        null,
+                        GenerateOptions.builder()
+                                .includeThoughts(false)
+                                .reasoningEffort("low")
+                                .maxTokens(28)
+                                .build());
+        assertEquals(28, explicit.maxOutputTokens().orElseThrow());
+        assertEquals(
+                "LOW",
+                explicit.thinkingConfig().orElseThrow().thinkingLevel().orElseThrow().toString());
+        assertFalse(explicit.thinkingConfig().orElseThrow().includeThoughts().orElseThrow());
     }
 }
