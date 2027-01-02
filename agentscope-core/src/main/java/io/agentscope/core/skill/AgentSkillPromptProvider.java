@@ -303,6 +303,15 @@ public class AgentSkillPromptProvider {
      *
      * @param codeExecutionInstruction the custom template, or {@code null}/blank for default
      */
+    /**
+     * Whether a custom code-execution instruction template depends on the upload directory path
+     * (contains a {@code %s} placeholder), so the path must be initialised even when no skill
+     * files are materialised.
+     */
+    boolean customInstructionNeedsUploadDir() {
+        return codeExecutionInstruction != null && codeExecutionInstruction.contains("%s");
+    }
+
     public void setCodeExecutionInstruction(String codeExecutionInstruction) {
         this.codeExecutionInstruction =
                 codeExecutionInstruction == null || codeExecutionInstruction.isBlank()
