@@ -17,9 +17,13 @@ package io.agentscope.core.state;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.agentscope.core.message.UserMessage;
+import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import org.junit.jupiter.api.BeforeEach;
@@ -55,6 +59,62 @@ class InMemoryAgentStateStoreTest {
         assertTrue(loaded.isPresent());
         assertEquals("test_value", loaded.get().value());
         assertEquals(42, loaded.get().count());
+    }
+
+    @Test
+    void savedAgentStateIsIndependentOfTheWriterAndEachReader() {
+        AgentState state = AgentState.builder().summary("saved").build();
+        stateStore.save("u", "s", "key", state);
+        state.setSummary("unsaved");
+        assertEquals(
+                "saved",
+                stateStore.get("u", "s", "key", AgentState.class).orElseThrow().getSummary());
+
+        var edit = stateStore.get("u", "s", "key", AgentState.class).orElseThrow();
+        edit.getPlanModeContext().setPlanActive(true);
+        var saved = stateStore.getVersioned("u", "s", "key", AgentState.class);
+        assertFalse(saved.value().getPlanModeContext().isPlanActive());
+        assertEquals(1L, saved.version());
+    }
+
+    @Test
+    void versionedReadsPreserveMessageTypesAndIsolateMetadata() {
+        var message =
+                UserMessage.builder()
+                        .textContent("hello")
+                        .metadata(Map.of("sent", Instant.EPOCH))
+                        .build();
+        var state = AgentState.builder().addMessage(message).build();
+        stateStore.save("u", "s", "key", state);
+        message.getMetadata().put("sent", Instant.MAX);
+        var read = stateStore.getVersioned("u", "s", "key", AgentState.class);
+        read.value().getContext().get(0).getMetadata().clear();
+
+        var saved = stateStore.getVersioned("u", "s", "key", AgentState.class);
+        var stored = assertInstanceOf(UserMessage.class, saved.value().getContext().get(0));
+        assertEquals(message.getId(), stored.getId());
+        assertEquals(Instant.EPOCH, stored.getMetadata().get("sent"));
+        assertEquals(read.version(), saved.version());
+    }
+
+    @Test
+    void rejectedSaveCannotMutateTheAcceptedVersion() {
+        var state = AgentState.builder().addMessage(new UserMessage("first")).build();
+        long first = stateStore.saveIfVersion("u", "s", "key", state, AgentStateStore.UNVERSIONED);
+        var stale = stateStore.getVersioned("u", "s", "key", AgentState.class);
+        state.contextMutable().add(new UserMessage("second"));
+        assertEquals(1, stale.value().getContext().size());
+        assertEquals(2L, stateStore.saveIfVersion("u", "s", "key", state, first));
+
+        state.contextMutable().clear();
+        stale.value().getToolContext().addActivatedGroups(List.of("stale"));
+        assertEquals(
+                AgentStateStore.UNVERSIONED,
+                stateStore.saveIfVersion("u", "s", "key", stale.value(), stale.version()));
+        var saved = stateStore.getVersioned("u", "s", "key", AgentState.class);
+        assertEquals(2L, saved.version());
+        assertEquals(2, saved.value().getContext().size());
+        assertTrue(saved.value().getToolContext().getActivatedGroups().isEmpty());
     }
 
     @Test

@@ -16,7 +16,7 @@
 package io.agentscope.core.agent;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import io.agentscope.core.ReActAgent;
@@ -44,6 +44,9 @@ import reactor.core.publisher.Flux;
  * for the next CAS, and ordinary slots always persist with known versions.
  */
 class ReActAgentUnknownVersionPersistTest {
+    private static final String STATE_KEY =
+            new ThreadKey("u", "unconditional-persist", "s", "main").stateEntry("agent_state");
+
     private static ReActAgent agent(AgentStateStore store) {
         return ReActAgent.builder()
                 .name("unconditional-persist")
@@ -106,19 +109,10 @@ class ReActAgentUnknownVersionPersistTest {
         assertThrows(
                 ConcurrentSessionModificationException.class, () -> agent.saveAgentState("u", "s"));
         assertEquals(1, agent.getStateConflictCount());
-        assertSame(
-                store.other,
-                store.getVersioned(
-                                "u",
-                                "s",
-                                new ThreadKey(
-                                                null,
-                                                "unconditional-persist",
-                                                "unused-bucket",
-                                                "main")
-                                        .stateEntry("agent_state"),
-                                AgentState.class)
-                        .value());
+        var saved = store.getVersioned("u", "s", STATE_KEY, AgentState.class);
+        assertEquals(2L, saved.version());
+        assertNotSame(store.other, saved.value());
+        assertEquals(store.other.getReplyId(), saved.value().getReplyId());
     }
 
     @Test
@@ -150,19 +144,9 @@ class ReActAgentUnknownVersionPersistTest {
         agent.saveAgentState("u", "s");
         assertEquals(1, store.plainSaves);
         assertEquals(List.of(), store.expectedVersions);
-        assertSame(
-                mine,
-                store.getVersioned(
-                                "u",
-                                "s",
-                                new ThreadKey(
-                                                null,
-                                                "unconditional-persist",
-                                                "unused-bucket",
-                                                "main")
-                                        .stateEntry("agent_state"),
-                                AgentState.class)
-                        .value());
+        var saved = store.getVersioned("u", "s", STATE_KEY, AgentState.class);
+        assertNotSame(mine, saved.value());
+        assertEquals(mine.getReplyId(), saved.value().getReplyId());
     }
 
     /**

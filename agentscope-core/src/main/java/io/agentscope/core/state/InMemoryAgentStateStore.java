@@ -29,6 +29,9 @@ import java.util.concurrent.ConcurrentHashMap;
  * <p>This implementation stores agent state in memory using a {@link ConcurrentHashMap}. It is
  * suitable for single-process applications where persistence across restarts is not required.
  *
+ * <p>Single {@link AgentState} values are snapshotted on write. Each read returns a separate
+ * working copy so an edit cannot change a stored version before a successful save.
+ *
  * <p><b>Slot key:</b> the {@code (userId, sessionId)} pair is the storage slot. {@code null}
  * userId is mapped to the literal {@code "__anon__"} bucket so anonymous sessions don't
  * collide with users actually named {@code ""}.
@@ -217,7 +220,19 @@ public class InMemoryAgentStateStore implements AgentStateStore {
         return sessionId;
     }
 
-    private record VersionedEntry(State value, long version) {}
+    private record VersionedEntry(State stored, long version) {
+        VersionedEntry {
+            stored = snapshot(stored);
+        }
+
+        State value() {
+            return snapshot(stored);
+        }
+
+        private static State snapshot(State value) {
+            return value instanceof AgentState state ? new AgentState(state) : value;
+        }
+    }
 
     /** Internal class to hold session data. */
     private static class SessionData {
