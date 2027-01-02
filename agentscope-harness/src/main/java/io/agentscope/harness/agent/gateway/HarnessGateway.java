@@ -27,6 +27,8 @@ import io.agentscope.harness.agent.HarnessAgent;
 import io.agentscope.harness.agent.bus.MessageBus;
 import io.agentscope.harness.agent.filesystem.remote.store.BaseStore;
 import io.agentscope.harness.agent.filesystem.remote.store.StoreItem;
+import io.agentscope.harness.agent.gateway.channel.ChannelConfig;
+import io.agentscope.harness.agent.gateway.channel.ChannelRouter;
 import io.agentscope.harness.agent.gateway.channel.ChannelRuntimeContextRequest;
 import io.agentscope.harness.agent.gateway.channel.ChannelRuntimeContextResolver;
 import io.agentscope.harness.agent.gateway.channel.InboundMessage;
@@ -180,6 +182,46 @@ public final class HarnessGateway implements Gateway, WakeupDispatcher.WakeupTar
     public HarnessAgent findAgent(String agentId) {
         if (agentId == null) return null;
         return agentRegistry.get(agentId);
+    }
+
+    /** Accepts a routed inbound turn and returns the provider's admission receipt. */
+    @FunctionalInterface
+    public interface TurnIntake<R> {
+        R submit(String requestId, String agentId, RuntimeContext context, InboundMessage message);
+    }
+
+    /**
+     * Routes a channel message for admission on subscription. Supply the same request ID when
+     * retrying the same input. The intake owns ordering and execution, so this path neither
+     * acquires the local turn gate nor invokes a local agent. Use one execution path per session.
+     * The receipt confirms admission only, not completion or outbound delivery.
+     */
+    public <R> Mono<R> submit(
+            ChannelConfig config, InboundMessage message, String requestId, TurnIntake<R> intake) {
+        return Mono.fromCallable(
+                        () -> {
+                            if (requestId == null || requestId.isBlank()) {
+                                throw new IllegalArgumentException("requestId required");
+                            }
+                            if (!config.channelId().equals(message.channelId())) {
+                                throw new IllegalArgumentException("Channel ID mismatch");
+                            }
+                            var route =
+                                    new ChannelRouter(defaultAgentId).resolveRoute(config, message);
+                            String key = route.context().canonicalKey();
+                            RuntimeContext context =
+                                    buildRuntimeContext(
+                                            route.context(),
+                                            route.outboundAddress(),
+                                            message.runtimeContext(),
+                                            message,
+                                            generateSessionId(key),
+                                            key);
+                            return Objects.requireNonNull(
+                                    intake.submit(requestId, route.agentId(), context, message),
+                                    "admission receipt");
+                        })
+                .subscribeOn(Schedulers.boundedElastic());
     }
 
     @Override

@@ -210,6 +210,25 @@ public interface SessionBackend extends AutoCloseable {
 
     Optional<TurnReceipt> admission(ThreadKey thread, String requestId);
 
+    /** EXPIRED refers to the previous owner's lease. The Turn remains eligible for recovery. */
+    enum ReceiptPhase {
+        QUEUED,
+        CLAIMED,
+        ACTIVE,
+        WAITING,
+        EXPIRED,
+        FINISHED
+    }
+
+    /** Storage-time ownership and execution state for one admitted Turn. */
+    record ReceiptStatus(ReceiptPhase phase, TurnView turn) {}
+
+    /** Verify the receipt and read the lease and native invocation in one snapshot. */
+    default ReceiptStatus resolveReceipt(TurnReceipt receipt) {
+        throw new DurableException(
+                DurableException.Code.INCOMPATIBLE, "Receipt resolution requires local storage");
+    }
+
     List<SessionView> sessions(String after, int limit);
 
     /** Ready candidates are ordered by storage time, not Session enumeration order. */
