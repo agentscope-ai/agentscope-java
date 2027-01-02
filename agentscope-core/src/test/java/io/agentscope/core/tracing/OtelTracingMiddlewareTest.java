@@ -17,6 +17,7 @@ package io.agentscope.core.tracing;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -36,8 +37,10 @@ import io.agentscope.core.middleware.ActingInput;
 import io.agentscope.core.middleware.AgentInput;
 import io.agentscope.core.middleware.ModelCallInput;
 import io.agentscope.core.model.ChatUsage;
+import io.agentscope.core.util.JsonUtils;
 import io.opentelemetry.api.GlobalOpenTelemetry;
 import io.opentelemetry.api.OpenTelemetry;
+import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.trace.Span;
 import io.opentelemetry.api.trace.StatusCode;
 import io.opentelemetry.api.trace.TracerProvider;
@@ -481,6 +484,115 @@ class OtelTracingMiddlewareTest {
         assertNotNull(callIds);
         assertTrue(callIds.contains("call-a"));
         assertTrue(callIds.contains("call-b"));
+    }
+
+    @Test
+    void onActing_keepsInterleavedResultsKeyedByCallWithinOneSpan() {
+        var tracing = new OtelTracingMiddleware(openTelemetrySdk, true);
+        var a = ToolUseBlock.builder().name("lookup").id("a").input(Map.of("key", 1)).build();
+        var b = ToolUseBlock.builder().name("lookup").id("b").input(Map.of("key", 2)).build();
+        var data = io.agentscope.core.message.ThinkingBlock.builder().thinking("hidden").build();
+        var events =
+                List.of(
+                        toolText("a", "first"),
+                        toolText("b", "other"),
+                        toolText("a", "forwarded").withSource("child"),
+                        new ToolResultEndEvent("reply", "b", "lookup", ToolResultState.SUCCESS),
+                        toolText("a", "last"),
+                        new io.agentscope.core.event.ToolResultDataDeltaEvent(
+                                "reply", "a", "lookup", data),
+                        new ToolResultEndEvent("reply", "a", "lookup", ToolResultState.SUCCESS));
+        assertEquals(
+                events,
+                tracing.onActing(
+                                stubAgent("agent", "id"),
+                                null,
+                                new ActingInput(List.of(a, b)),
+                                in -> Flux.fromIterable(events))
+                        .collectList()
+                        .block());
+
+        var spans = spanExporter.getFinishedSpanItems();
+        assertEquals(1, spans.size());
+        var attrs = spans.get(0).getAttributes();
+        assertEquals(2L, attrs.get(AttributeKey.longKey("gen_ai.tool.call.count")));
+        var codec = JsonUtils.getJsonCodec();
+        var args =
+                codec.fromJson(
+                        attrs.get(AttributeKey.stringKey("gen_ai.tool.call.arguments")),
+                        JsonNode.class);
+        var output =
+                codec.fromJson(
+                        attrs.get(AttributeKey.stringKey("gen_ai.tool.call.result")),
+                        JsonNode.class);
+        assertEquals(1, args.at("/a/key").asInt());
+        assertEquals(2, args.at("/b/key").asInt());
+        assertEquals("first", output.at("/a/0/text").asText());
+        assertEquals("last", output.at("/a/1/text").asText());
+        assertEquals("ThinkingBlock", output.at("/a/2/type").asText());
+        assertEquals(1, output.at("/a/2").size());
+        assertEquals("other", output.at("/b/0/text").asText());
+    }
+
+    @Test
+    void onActing_capturesSingleCallOnlyWhenEnabled() {
+        var call =
+                ToolUseBlock.builder().name("lookup").id("a").input(Map.of("q", "query")).build();
+        var input = new ActingInput(List.of(call));
+        var end = new ToolResultEndEvent("reply", "a", "lookup", ToolResultState.SUCCESS);
+        for (var tracing : List.of(middleware, new OtelTracingMiddleware(true))) {
+            tracing.onActing(
+                            stubAgent("agent", "id"),
+                            null,
+                            input,
+                            in -> Flux.just(toolText("a", "answer"), end))
+                    .blockLast();
+        }
+        var spans = spanExporter.getFinishedSpanItems();
+        assertEquals(2, spans.size());
+        var args = AttributeKey.stringKey("gen_ai.tool.call.arguments");
+        var result = AttributeKey.stringKey("gen_ai.tool.call.result");
+        assertNull(spans.get(0).getAttributes().get(args));
+        assertNull(spans.get(0).getAttributes().get(result));
+        assertEquals("{\"q\":\"query\"}", spans.get(1).getAttributes().get(args));
+        var blocks =
+                JsonUtils.getJsonCodec()
+                        .fromJson(spans.get(1).getAttributes().get(result), JsonNode.class);
+        assertEquals("answer", blocks.at("/0/text").asText());
+    }
+
+    @Test
+    void onActing_omitsOversizedAndUnfinishedContentWithoutFailingTheCall() {
+        var tracing = new OtelTracingMiddleware(true);
+        var huge = "x".repeat(ToolSpanContent.MAX_CHARS + 1);
+        var call = ToolUseBlock.builder().name("lookup").id("a").input(Map.of("q", huge)).build();
+        var end = new ToolResultEndEvent("reply", "a", "lookup", ToolResultState.SUCCESS);
+        var input = new ActingInput(List.of(call));
+        var agent = stubAgent("agent", "id");
+        assertSame(
+                end,
+                tracing.onActing(agent, null, input, in -> Flux.just(toolText("a", huge), end))
+                        .blockLast());
+        tracing.onActing(
+                        agent,
+                        null,
+                        input,
+                        in -> Flux.just(toolText("a", "partial")).concatWith(Flux.never()))
+                .take(1)
+                .blockLast();
+        var spans = spanExporter.getFinishedSpanItems();
+        assertEquals(2, spans.size());
+        for (var span : spans) {
+            assertNull(
+                    span.getAttributes().get(AttributeKey.stringKey("gen_ai.tool.call.arguments")));
+            assertNull(span.getAttributes().get(AttributeKey.stringKey("gen_ai.tool.call.result")));
+        }
+        assertEquals(StatusCode.OK, spans.get(0).getStatus().getStatusCode());
+        assertEquals(StatusCode.ERROR, spans.get(1).getStatus().getStatusCode());
+    }
+
+    private static AgentEvent toolText(String id, String value) {
+        return new io.agentscope.core.event.ToolResultTextDeltaEvent("reply", id, "lookup", value);
     }
 
     @Test
