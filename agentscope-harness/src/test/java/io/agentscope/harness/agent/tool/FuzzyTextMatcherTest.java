@@ -291,4 +291,55 @@ class FuzzyTextMatcherTest {
         MatchRange m = r.matches().get(0);
         return document.substring(0, m.start()) + replacement + document.substring(m.end());
     }
+
+    @Test
+    @DisplayName("Collapsed match ending in LF preserves the following line's indentation")
+    void collapsedLfPreservesFollowingIndentation() {
+        String document = "if  ready:\n    run()\n";
+        String needle = "if ready:\n";
+        SearchResult r = FuzzyTextMatcher.search(document, needle);
+        assertEquals(Level.WHITESPACE_COLLAPSED, r.level());
+        assertEquals("if enabled:\n    run()\n", patchOnce(document, needle, "if enabled:\n"));
+        assertEquals("if  ready:\n", document.substring(0, r.matches().get(0).end()));
+    }
+
+    @Test
+    @DisplayName("Collapsed match ending in CRLF preserves the following line's indentation")
+    void collapsedCrlfPreservesFollowingIndentation() {
+        String document = "if  ready:\r\n    run()\r\n";
+        String needle = "if ready:\n";
+        SearchResult r = FuzzyTextMatcher.search(document, needle);
+        assertEquals(Level.WHITESPACE_COLLAPSED, r.level());
+        assertEquals(
+                "if enabled:\r\n    run()\r\n", patchOnce(document, needle, "if enabled:\r\n"));
+        assertEquals("if  ready:\r\n", document.substring(0, r.matches().get(0).end()));
+    }
+
+    @Test
+    @DisplayName("Collapsed match does not consume an unmatched blank line in its suffix")
+    void collapsedNewlinePreservesBlankSuffixLine() {
+        String document = "alpha  beta\n\n    gamma\n";
+        String needle = "alpha beta\n";
+        assertEquals(Level.WHITESPACE_COLLAPSED, FuzzyTextMatcher.search(document, needle).level());
+        assertEquals("ALPHA\n\n    gamma\n", patchOnce(document, needle, "ALPHA\n"));
+    }
+
+    @Test
+    @DisplayName("Trailing-whitespace match preserves spaces on the following blank line")
+    void trailingWhitespaceMatchPreservesFollowingBlankLine() {
+        String document = "alpha   \n   \n beta\n";
+        String needle = "alpha\n";
+        assertEquals(Level.TRAILING_WS_STRIPPED, FuzzyTextMatcher.search(document, needle).level());
+        assertEquals("ALPHA\n   \n beta\n", patchOnce(document, needle, "ALPHA\n"));
+    }
+
+    @Test
+    @DisplayName(
+            "Collapsed match ending in a newline preserves an omitted whitespace-only EOF suffix")
+    void collapsedNewlinePreservesEofSuffix() {
+        String document = "alpha  beta\n    ";
+        String needle = "alpha beta\n";
+        assertEquals(Level.WHITESPACE_COLLAPSED, FuzzyTextMatcher.search(document, needle).level());
+        assertEquals("ALPHA\n    ", patchOnce(document, needle, "ALPHA\n"));
+    }
 }

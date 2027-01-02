@@ -33,6 +33,8 @@ import java.util.Map;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 class SkillManageToolTest {
 
@@ -410,6 +412,59 @@ class SkillManageToolTest {
                 raw.startsWith("---\r\nname: crlfpatch\r\ndescription: CRLF target.\r\n---\r\n"),
                 raw);
         assertTrue(raw.endsWith("# crlfpatch\nBody v2.\r\n"), raw);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false, false", "true, false", "false, true", "true, true"})
+    void fuzzyPatchPreservesFollowingIndentationAndLineEndings(boolean crlf, boolean replaceAll)
+            throws Exception {
+        String newline = crlf ? "\r\n" : "\n";
+        String name = "fuzzyindent";
+        ToolResultBlock created =
+                toolDraftDefault
+                        .callAsync(
+                                paramOf(
+                                        args(
+                                                "action",
+                                                "create",
+                                                "name",
+                                                name,
+                                                "content",
+                                                validSkillMd(name, "Fuzzy patch target."))))
+                        .block();
+        assertFalse(text(created).startsWith("Error:"), text(created));
+
+        Path skillMd = workspace.resolve("skills/_drafts").resolve(name).resolve("SKILL.md");
+        String snippet =
+                "```python\nif  ready:\n    print(ready)\n"
+                        + (replaceAll ? "if  ready:\n    print(other)\n" : "")
+                        + "```";
+        String original =
+                validSkillMd(name, "Fuzzy patch target.")
+                        .replace("Body.", snippet)
+                        .replace("\n", newline);
+        Files.writeString(skillMd, original);
+        ToolResultBlock result =
+                toolDraftDefault
+                        .callAsync(
+                                paramOf(
+                                        args(
+                                                "action",
+                                                "patch",
+                                                "name",
+                                                name,
+                                                "old_string",
+                                                "if ready:\n",
+                                                "new_string",
+                                                "if enabled:" + newline,
+                                                "replace_all",
+                                                replaceAll)))
+                        .block();
+        assertFalse(text(result).startsWith("Error:"), text(result));
+        assertTrue(text(result).contains("WHITESPACE_COLLAPSED"), text(result));
+        assertEquals(
+                original.replace("if  ready:" + newline, "if enabled:" + newline),
+                Files.readString(skillMd));
     }
 
     // ---- write_file / remove_file ----

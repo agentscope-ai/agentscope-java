@@ -45,8 +45,10 @@ import java.util.List;
  *
  * <p>CRLF terminators are folded to {@code '\n'} so a Windows-authored file matches an LF-only
  * needle. An emitted {@code '\n'} maps back to the {@code '\r'} that starts a CRLF terminator,
- * and both the leading and the trailing boundary resolve through that same map entry, so at the
- * normalising levels a span edge always lands on a terminator boundary and never splits one.
+ * so the leading boundary is at the start of the terminator. If a match ends with a newline,
+ * its trailing boundary is just after the complete terminator, not at the next emitted
+ * character (which may be after unmatched indentation or blank lines). A span edge at the
+ * normalising levels therefore never splits a terminator.
  * {@link Level#EXACT} carries no such guarantee: it is a raw {@code indexOf}, so a needle that
  * begins with a newline can open on the {@code '\n'} of a CRLF terminator and leave its
  * {@code '\r'} behind, exactly as it does before this change. Either way only the span itself is
@@ -160,7 +162,13 @@ final class FuzzyTextMatcher {
             int origStart = haystack.originalIndex[idx];
             int needleEndExcl = idx + needle.text.length();
             int origEnd;
-            if (needleEndExcl < haystack.originalIndex.length) {
+            if (needle.text.charAt(needle.text.length() - 1) == '\n') {
+                int terminatorStart = haystack.originalIndex[needleEndExcl - 1];
+                // A normalized newline consumes its own complete terminator, not whitespace
+                // that was skipped on subsequent lines.
+                origEnd =
+                        terminatorStart + (haystack.source.charAt(terminatorStart) == '\r' ? 2 : 1);
+            } else if (needleEndExcl < haystack.originalIndex.length) {
                 origEnd = haystack.originalIndex[needleEndExcl];
             } else {
                 origEnd = haystack.originalLength();
@@ -177,12 +185,10 @@ final class FuzzyTextMatcher {
      * the original string of the source character that emitted {@code text.charAt(i)}.
      *
      * <p>A folded terminator maps to the {@code '\r'} that <em>starts</em> it, never to the
-     * {@code '\n'} that ends it. Both span boundaries read this one map, so a match that opens or
-     * closes on a newline lands on a terminator boundary from either side, and no boundary can
-     * leave a stray {@code '\r'} behind. Resolving a leading newline forward to its {@code '\n'}
-     * instead would split the terminator: the replacement is spliced verbatim, so any patch whose
-     * text does not itself begin with a newline would strand the {@code '\r'} in the document and
-     * downgrade that line's terminator to LF.
+     * {@code '\n'} that ends it. A match ending with the folded newline advances past the entire
+     * terminator, while a match starting with it begins at the mapped index. Resolving a leading
+     * newline forward to its {@code '\n'} instead would split the terminator and leave a stray
+     * {@code '\r'} in the document when the replacement omits that newline.
      */
     private record Normalized(String source, String text, int[] originalIndex) {
         int originalLength() {
