@@ -23,6 +23,87 @@ Harness projects task state into transient TASK_STATE and loads MEMORY.md as ref
 These generated messages are not thereby appended to durable history. Plain ReActAgent does
 not automatically enable the Harness material and budget policies.
 
+## Limit the history sent by a standalone ReActAgent
+
+If a follow-up question only needs the previous turn, use `modelRequestPreparer` to select the
+messages for each model request. The example keeps system instructions, the previous turn and
+the current turn. It leaves the full history in `AgentState` intact.
+
+Build the agent with `RecentTurns.builder(model).build()`. Start each new user turn with
+`agent.call(List.of(RecentTurns.question(text)), ctx)`, using the same user and session IDs
+across turns. The application sets `app.turnStart` only on that first message,
+so a tool result, a confirmation or a framework reminder cannot start a new turn by accident.
+The `main` method demonstrates the selection locally with no model credentials.
+
+```java
+import io.agentscope.core.ReActAgent;
+import io.agentscope.core.message.AssistantMessage;
+import io.agentscope.core.message.Msg;
+import io.agentscope.core.message.MsgRole;
+import io.agentscope.core.message.SystemMessage;
+import io.agentscope.core.message.ToolResultMessage;
+import io.agentscope.core.message.ToolUseBlock;
+import io.agentscope.core.message.UserMessage;
+import io.agentscope.core.middleware.ModelCallInput;
+import io.agentscope.core.model.Model;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import reactor.core.publisher.Mono;
+
+class RecentTurns {
+    static UserMessage question(String text) {
+        return UserMessage.builder().textContent(text)
+                .metadata(Map.of("app.turnStart", true)).build();
+    }
+
+    static List<Msg> window(List<Msg> messages) {
+        int turns = 0;
+        for (int i = messages.size() - 1; i >= 0; i--) {
+            Msg msg = messages.get(i);
+            if (msg.getRole() == MsgRole.USER && msg.getMetadata() != null
+                    && Boolean.TRUE.equals(msg.getMetadata().get("app.turnStart"))) {
+                if (++turns == 2) {
+                    var kept = new ArrayList<>(messages);
+                    kept.subList(0, i).removeIf(m -> m.getRole() != MsgRole.SYSTEM);
+                    return kept;
+                }
+            }
+        }
+        return messages;
+    }
+
+    static ReActAgent.Builder builder(Model model) {
+        return ReActAgent.builder().name("assistant").model(model)
+                .modelRequestPreparer((agent, context, input, id, purpose) ->
+                        Mono.just(new ModelCallInput(window(input.messages()),
+                                input.tools(), input.options(), input.model())));
+    }
+
+    public static void main(String[] args) {
+        List<Msg> history = List.of(
+                new SystemMessage("Answer briefly."),
+                question("Hello"), new AssistantMessage("Hi"),
+                question("Which city?"), new AssistantMessage("Paris"),
+                question("Weather there?"),
+                new AssistantMessage(new ToolUseBlock("w1", "weather", Map.of("city", "Paris"))),
+                new ToolResultMessage("w1", "weather", "Sunny"));
+        System.out.println(window(history).stream().map(Msg::getRole).toList());
+    }
+}
+```
+
+The output is `[SYSTEM, USER, ASSISTANT, USER, ASSISTANT, TOOL]`. The greeting drops out.
+The model still sees which city “there” refers to, the weather question, the tool call and its
+matching result. Cutting at a fixed message count could separate a result from its call.
+
+A single large tool result can still exceed the model's token limit. Paginate large results and
+reserve space for instructions, tool schemas and the reply. If you use `HarnessAgent`, tune its
+built-in [request budget](/dev/en/docs/harness/context#budgets-and-diagnostics) with `contextPolicy`
+when the model window is unknown. Use `compaction(CompactionConfig)` to adjust when earlier history
+is summarized. Enable [long-term memory](/dev/en/docs/harness/memory) separately with
+`enableLongTermMemory()` to retain facts across sessions.
+
 ## Stateless Agent Engine
 
 `ReActAgent` and `HarnessAgent` separate model/tool configuration from conversation state. Configure a shared Builder at startup and build and close an independent Agent per request. Stable identity and storage continue a conversation without retaining the previous request's Java object. Lifecycle guidance and the shared-instance option are centralized in [Agent](/dev/en/docs/building-blocks/agent#instance-lifecycle).

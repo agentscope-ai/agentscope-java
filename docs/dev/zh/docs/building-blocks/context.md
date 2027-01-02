@@ -22,6 +22,85 @@ en_link: /dev/en/docs/building-blocks/context
 但这些临时消息不会因此追加到持久化会话历史。普通 ReActAgent 不自动启用
 Harness 的材料组织与预算策略。
 
+## 限制独立使用 ReActAgent 时发送的历史消息
+
+如果追问只需要参考上一轮对话，可以用 `modelRequestPreparer` 在每次请求模型前选择要发送的消息。
+下面的示例保留系统指令、上一轮和当前轮的全部消息，`AgentState` 中的完整历史保持不变。
+
+用 `RecentTurns.builder(model).build()` 构建智能体。每次用户发起新一轮对话时，调用
+`agent.call(List.of(RecentTurns.question(text)), ctx)`，各轮使用相同的用户和会话 ID。
+应用只给每轮的第一条消息加上 `app.turnStart` 标记，
+这样工具结果、审批回复和框架提醒都不会被误认为新一轮对话的起点。
+可以直接运行 `main` 在本地查看筛选结果，无需模型密钥。
+
+```java
+import io.agentscope.core.ReActAgent;
+import io.agentscope.core.message.AssistantMessage;
+import io.agentscope.core.message.Msg;
+import io.agentscope.core.message.MsgRole;
+import io.agentscope.core.message.SystemMessage;
+import io.agentscope.core.message.ToolResultMessage;
+import io.agentscope.core.message.ToolUseBlock;
+import io.agentscope.core.message.UserMessage;
+import io.agentscope.core.middleware.ModelCallInput;
+import io.agentscope.core.model.Model;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import reactor.core.publisher.Mono;
+
+class RecentTurns {
+    static UserMessage question(String text) {
+        return UserMessage.builder().textContent(text)
+                .metadata(Map.of("app.turnStart", true)).build();
+    }
+
+    static List<Msg> window(List<Msg> messages) {
+        int turns = 0;
+        for (int i = messages.size() - 1; i >= 0; i--) {
+            Msg msg = messages.get(i);
+            if (msg.getRole() == MsgRole.USER && msg.getMetadata() != null
+                    && Boolean.TRUE.equals(msg.getMetadata().get("app.turnStart"))) {
+                if (++turns == 2) {
+                    var kept = new ArrayList<>(messages);
+                    kept.subList(0, i).removeIf(m -> m.getRole() != MsgRole.SYSTEM);
+                    return kept;
+                }
+            }
+        }
+        return messages;
+    }
+
+    static ReActAgent.Builder builder(Model model) {
+        return ReActAgent.builder().name("assistant").model(model)
+                .modelRequestPreparer((agent, context, input, id, purpose) ->
+                        Mono.just(new ModelCallInput(window(input.messages()),
+                                input.tools(), input.options(), input.model())));
+    }
+
+    public static void main(String[] args) {
+        List<Msg> history = List.of(
+                new SystemMessage("Answer briefly."),
+                question("Hello"), new AssistantMessage("Hi"),
+                question("Which city?"), new AssistantMessage("Paris"),
+                question("Weather there?"),
+                new AssistantMessage(new ToolUseBlock("w1", "weather", Map.of("city", "Paris"))),
+                new ToolResultMessage("w1", "weather", "Sunny"));
+        System.out.println(window(history).stream().map(Msg::getRole).toList());
+    }
+}
+```
+
+输出为 `[SYSTEM, USER, ASSISTANT, USER, ASSISTANT, TOOL]`。最早的问候已被移除。
+模型仍然知道“那里”指巴黎，也能看到当前的天气问题、工具调用和对应结果。
+如果只按消息条数截取，可能会留下工具结果却丢掉对应的调用。
+
+单次工具返回的内容过大时，仍可能超出模型的 token 上限。可以分页返回结果，并为系统指令、
+工具定义和模型回复预留空间。如果使用 `HarnessAgent`，在模型窗口大小未知时可以通过
+`contextPolicy` 设置[请求预算](/dev/zh/docs/harness/context#配置预算与观测)，通过
+`compaction(CompactionConfig)` 调整何时将早期对话压缩为摘要。需要跨会话保存事实时，
+再用 `enableLongTermMemory()` 开启[长期记忆](/dev/zh/docs/harness/memory)。
+
 ## 无状态 Agent 引擎
 
 `ReActAgent` 和 `HarnessAgent` 将模型、工具等执行配置与会话状态分开。推荐在应用启动时配置共享 Builder，每次请求构建并关闭独立的 Agent；同一会话通过稳定身份与存储延续，不依赖保留上一次请求的 Java 对象。实例生命周期和共享实例的说明集中在[智能体](/dev/zh/docs/building-blocks/agent#实例生命周期)。
