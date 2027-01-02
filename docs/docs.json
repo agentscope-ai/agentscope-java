@@ -325,6 +325,7 @@
                     "group": "Channels",
                     "pages": [
                       "dev/en/integration/channel/index",
+                      "dev/en/integration/channel/discord",
                       "dev/en/integration/channel/dingtalk",
                       "dev/en/integration/channel/feishu",
                       "dev/en/integration/channel/github",
@@ -3881,6 +3882,7 @@
                     "group": "渠道接入",
                     "pages": [
                       "dev/zh/integration/channel/index",
+                      "dev/zh/integration/channel/discord",
                       "dev/zh/integration/channel/dingtalk",
                       "dev/zh/integration/channel/feishu",
                       "dev/zh/integration/channel/github",
