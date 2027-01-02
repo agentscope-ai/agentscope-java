@@ -257,7 +257,11 @@ public class SubAgentTool implements AgentTool {
                             sessionId,
                             ra.threadKey(childContext).stateEntry("agent_state"),
                             AgentState.class)
-                    .ifPresent(loaded -> applyLoadedState(ra.getAgentState(childContext), loaded));
+                    .ifPresent(
+                            loaded -> {
+                                applyLoadedState(ra.getAgentState(childContext), loaded);
+                                ra.refreshPermissionEngine(childContext);
+                            });
             logger.debug("Loaded sub-agent state for session: {}", sessionId);
         } catch (Exception e) {
             logger.warn(
@@ -291,7 +295,7 @@ public class SubAgentTool implements AgentTool {
         }
     }
 
-    private static void applyLoadedState(AgentState live, AgentState loaded) {
+    static void applyLoadedState(AgentState live, AgentState loaded) {
         if (live == null) {
             return;
         }
@@ -299,9 +303,21 @@ public class SubAgentTool implements AgentTool {
         live.contextMutable().addAll(loaded.getContext());
         live.setSummary(loaded.getSummary());
         live.setReplyId(loaded.getReplyId());
+        live.setReturnDirectTurn(loaded.getReturnDirectTurn());
+        live.setFinalAnswerRetry(
+                loaded.getFinalAnswerRetry() == null
+                        ? null
+                        : new ArrayList<>(loaded.getFinalAnswerRetry()));
         live.setCurIter(loaded.getCurIter());
         live.setShutdownInterrupted(loaded.isShutdownInterrupted());
+        if (loaded.getPermissionContext() != null) {
+            live.setPermissionContext(loaded.getPermissionContext());
+        }
         live.getToolContext().setActivatedGroups(loaded.getToolContext().getActivatedGroups());
+        live.getTasksContext().copyFrom(loaded.getTasksContext());
+        live.getPlanModeContext().setPlanActive(loaded.getPlanModeContext().isPlanActive());
+        live.getPlanModeContext()
+                .setCurrentPlanFile(loaded.getPlanModeContext().getCurrentPlanFile());
     }
 
     private static RuntimeContext childContext(RuntimeContext parent, String sessionId) {
