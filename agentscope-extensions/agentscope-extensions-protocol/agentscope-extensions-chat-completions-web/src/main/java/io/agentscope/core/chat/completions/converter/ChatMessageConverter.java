@@ -31,11 +31,10 @@ import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.message.URLSource;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Objects;
-import java.util.stream.Collectors;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -44,7 +43,7 @@ import org.slf4j.LoggerFactory;
  *
  * <p>This converter handles the transformation from HTTP request DTOs (with String roles) to
  * framework internal message objects (with MsgRole enum). Supported roles: user, assistant, system,
- * tool.
+ * developer, tool. Developer messages are mapped to {@link MsgRole#SYSTEM}.
  *
  * <p>Extended support for:
  *
@@ -88,7 +87,8 @@ public class ChatMessageConverter {
      * supporting full conversation history including tool calls.
      *
      * <p>This method converts HTTP request DTOs (ChatMessage with String role) to framework
-     * internal objects (Msg with MsgRole enum). Supported roles: user, assistant, system, tool.
+     * internal objects (Msg with MsgRole enum). Supported roles: user, assistant, system,
+     * developer, tool.
      *
      * @param chatMessages The chat messages from the HTTP request to convert
      * @return A list of converted {@link Msg} objects; returns an empty list if input is null or
@@ -100,10 +100,14 @@ public class ChatMessageConverter {
             return List.of();
         }
 
-        return chatMessages.stream()
-                .filter(Objects::nonNull)
-                .map(this::convertMessage)
-                .collect(Collectors.toList());
+        List<Msg> messages = new ArrayList<>(chatMessages.size());
+        Map<String, String> toolNames = new HashMap<>();
+        for (ChatMessage message : chatMessages) {
+            if (message != null) {
+                messages.add(convertMessage(message, toolNames));
+            }
+        }
+        return messages;
     }
 
     /**
@@ -113,7 +117,7 @@ public class ChatMessageConverter {
      * @return The converted Msg object
      * @throws IllegalArgumentException if an unsupported role is encountered
      */
-    private Msg convertMessage(ChatMessage chatMsg) {
+    private Msg convertMessage(ChatMessage chatMsg, Map<String, String> toolNames) {
         String roleStr = chatMsg.getRole();
         if (roleStr == null || roleStr.isBlank()) {
             log.warn("Message with null/empty role, defaulting to USER");
@@ -125,18 +129,21 @@ public class ChatMessageConverter {
 
         // Handle tool result messages specially
         if (role == MsgRole.TOOL) {
-            return convertToolResultMessage(chatMsg);
+            return convertToolResultMessage(chatMsg, toolNames);
         }
 
         // Handle assistant messages with tool calls
         if (role == MsgRole.ASSISTANT
                 && chatMsg.getToolCalls() != null
                 && !chatMsg.getToolCalls().isEmpty()) {
-            return convertAssistantWithToolCalls(chatMsg);
+            return convertAssistantWithToolCalls(chatMsg, toolNames);
         }
 
         // Regular message conversion
         if (chatMsg.getContentParts() != null) {
+            if (role == MsgRole.SYSTEM && chatMsg.getContentParts().isEmpty()) {
+                throw new IllegalArgumentException("system and developer messages require content");
+            }
             return Msg.builder()
                     .role(role)
                     .content(toContentBlocks(chatMsg.getContentParts()))
@@ -145,6 +152,9 @@ public class ChatMessageConverter {
 
         String content = chatMsg.getContent();
         if (content == null) {
+            if (role == MsgRole.SYSTEM) {
+                throw new IllegalArgumentException("system and developer messages require content");
+            }
             log.warn("Message with null content, using empty string");
             content = "";
         }
@@ -158,7 +168,7 @@ public class ChatMessageConverter {
      * @param chatMsg The assistant message containing tool calls
      * @return The converted Msg object with ToolUseBlocks
      */
-    private Msg convertAssistantWithToolCalls(ChatMessage chatMsg) {
+    private Msg convertAssistantWithToolCalls(ChatMessage chatMsg, Map<String, String> toolNames) {
         List<ContentBlock> contentBlocks = new ArrayList<>();
 
         // Add the message content if present
@@ -170,6 +180,12 @@ public class ChatMessageConverter {
 
         // Convert tool calls to ToolUseBlocks
         for (ToolCall toolCall : chatMsg.getToolCalls()) {
+            if (toolCall == null || toolCall.getFunction() == null) {
+                throw new IllegalArgumentException("Assistant tool call requires a function");
+            }
+            requireNonBlank(toolCall.getId(), "tool_calls[].id");
+            requireNonBlank(toolCall.getFunction().getName(), "tool_calls[].function.name");
+            toolNames.put(toolCall.getId(), toolCall.getFunction().getName());
             Map<String, Object> input = parseArguments(toolCall.getFunction().getArguments());
             contentBlocks.add(
                     ToolUseBlock.builder()
@@ -191,9 +207,10 @@ public class ChatMessageConverter {
      * @param chatMsg The tool result message
      * @return The converted Msg object with ToolResultBlock
      */
-    private Msg convertToolResultMessage(ChatMessage chatMsg) {
+    private Msg convertToolResultMessage(ChatMessage chatMsg, Map<String, String> toolNames) {
         String toolCallId = chatMsg.getToolCallId();
-        String name = chatMsg.getName();
+        requireNonBlank(toolCallId, "tool_call_id");
+        String name = chatMsg.getName() != null ? chatMsg.getName() : toolNames.get(toolCallId);
         String content = chatMsg.getContent() != null ? chatMsg.getContent() : "";
 
         // ToolResultBlock.output is List<ContentBlock>: map the content parts, or wrap the text in
@@ -205,6 +222,12 @@ public class ChatMessageConverter {
         ToolResultBlock resultBlock = new ToolResultBlock(toolCallId, name, output);
 
         return Msg.builder().role(MsgRole.TOOL).content(resultBlock).build();
+    }
+
+    private static void requireNonBlank(String value, String field) {
+        if (value == null || value.isBlank()) {
+            throw new IllegalArgumentException(field + " is required");
+        }
     }
 
     /**
@@ -266,17 +289,17 @@ public class ChatMessageConverter {
         return switch (roleStr.toLowerCase(Locale.ROOT)) {
             case "user" -> MsgRole.USER;
             case "assistant" -> MsgRole.ASSISTANT;
-            case "system" -> MsgRole.SYSTEM;
+            case "system", "developer" -> MsgRole.SYSTEM;
             case "tool" -> MsgRole.TOOL;
             default -> {
                 log.error(
                         "Unknown message role: '{}'. Supported roles: user, assistant, system,"
-                                + " tool",
+                                + " developer, tool",
                         roleStr);
                 throw new IllegalArgumentException(
                         String.format(
                                 "Unknown message role: '%s'. Supported roles: user, assistant,"
-                                        + " system, tool",
+                                        + " system, developer, tool",
                                 roleStr));
             }
         };

@@ -17,21 +17,27 @@ package io.agentscope.extensions.model.gemini;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.google.genai.types.ClientOptions;
+import com.google.genai.types.Content;
 import com.google.genai.types.FunctionCallingConfig;
 import com.google.genai.types.FunctionCallingConfigMode;
 import com.google.genai.types.GenerateContentConfig;
 import com.google.genai.types.GoogleSearch;
 import com.google.genai.types.HttpOptions;
+import com.google.genai.types.Part;
 import com.google.genai.types.ProxyOptions;
 import com.google.genai.types.Tool;
 import com.google.genai.types.ToolConfig;
 import com.google.genai.types.UrlContext;
 import io.agentscope.core.message.Msg;
+import io.agentscope.core.message.SystemMessage;
+import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.message.UserMessage;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.ExecutionConfig;
 import io.agentscope.core.model.GenerateOptions;
@@ -46,11 +52,14 @@ import io.agentscope.extensions.model.gemini.tool.GeminiServerTool;
 import java.lang.reflect.Field;
 import java.time.Duration;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import reactor.core.publisher.Flux;
 
 /**
@@ -73,6 +82,120 @@ class GeminiChatModelTest {
     @BeforeEach
     void setUp() {
         mockApiKey = ModelTestUtils.createMockApiKey();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void sendsLeadingSystemBlocksOnlyAsRequestInstructions(boolean multiAgent) {
+        var formatter = multiAgent ? new GeminiMultiAgentFormatter() : new GeminiChatFormatter();
+        GeminiChatModel model =
+                GeminiChatModel.builder().apiKey(mockApiKey).formatter(formatter).build();
+        try {
+            Msg prompt =
+                    new SystemMessage(
+                            TextBlock.builder().text("Server prompt").build(),
+                            TextBlock.builder().text("Request rule").build());
+            Msg user = new UserMessage("Question");
+            Msg reminder = new SystemMessage("Later reminder");
+            var request =
+                    model.buildRequest(
+                            List.of(prompt, new SystemMessage("Developer rule"), user, reminder),
+                            List.of(),
+                            null);
+
+            Content instruction = request.config().systemInstruction().orElseThrow();
+            assertEquals(
+                    List.of("Server prompt", "Request rule", "Developer rule"),
+                    instruction.parts().orElseThrow().stream()
+                            .map(part -> part.text().orElseThrow())
+                            .toList());
+            assertEquals(formatter.format(List.of(user, reminder)), request.contents());
+
+            var next = model.buildRequest(List.of(user), List.of(), null);
+            assertTrue(next.config().systemInstruction().isEmpty());
+            assertEquals(formatter.format(List.of(user)), next.contents());
+        } finally {
+            model.close();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void preservesSystemOnlyRequestContents(boolean multiAgent) {
+        var formatter = multiAgent ? new GeminiMultiAgentFormatter() : new GeminiChatFormatter();
+        List<Msg> messages =
+                List.of(new SystemMessage("First rule"), new SystemMessage("Second rule"));
+        GeminiChatModel model =
+                GeminiChatModel.builder().apiKey(mockApiKey).formatter(formatter).build();
+        try {
+            var request = model.buildRequest(messages, List.of(), null);
+            assertFalse(request.contents().isEmpty());
+            assertEquals(formatter.format(messages), request.contents());
+            assertTrue(request.config().systemInstruction().isEmpty());
+        } finally {
+            model.close();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void preservesSystemInContentsWhenFormattedUserTurnIsEmpty(boolean multiAgent) {
+        var formatter = multiAgent ? new GeminiMultiAgentFormatter() : new GeminiChatFormatter();
+        Msg emptyUser = multiAgent ? new UserMessage() : new UserMessage("");
+        List<Msg> messages = List.of(new SystemMessage("Server prompt"), emptyUser);
+        GeminiChatModel model =
+                GeminiChatModel.builder().apiKey(mockApiKey).formatter(formatter).build();
+        try {
+            var request = model.buildRequest(messages, List.of(), null);
+            assertTrue(request.config().systemInstruction().isEmpty());
+            assertEquals(formatter.format(messages), request.contents());
+        } finally {
+            model.close();
+        }
+    }
+
+    @Test
+    void customFormatterCanRenderSystemTemplateFromMetadata() {
+        Content configured = Content.fromParts(Part.fromText("Configured rule"));
+        Msg template =
+                new SystemMessage("Answer in {language}")
+                        .withMetadata(Map.of("language", "French"));
+        Msg user = new UserMessage("Question");
+        var formatter =
+                new GeminiChatFormatter() {
+                    @Override
+                    public List<Content> format(List<Msg> messages) {
+                        assertEquals(List.of(template, user), messages);
+                        Msg system = messages.get(0);
+                        String rendered =
+                                system.getTextContent()
+                                        .replace(
+                                                "{language}",
+                                                (String) system.getMetadata().get("language"));
+                        return super.format(List.of(new UserMessage(rendered), messages.get(1)));
+                    }
+
+                    @Override
+                    public void applyOptions(
+                            GenerateContentConfig.Builder config,
+                            GenerateOptions options,
+                            GenerateOptions defaults) {
+                        super.applyOptions(config, options, defaults);
+                        config.systemInstruction(configured);
+                    }
+                };
+        GeminiChatModel model =
+                GeminiChatModel.builder().apiKey(mockApiKey).formatter(formatter).build();
+        try {
+            var request = model.buildRequest(List.of(template, user), null, null);
+            assertEquals(configured, request.config().systemInstruction().orElseThrow());
+            assertEquals(
+                    new GeminiChatFormatter()
+                            .format(List.of(new UserMessage("Answer in French"), user)),
+                    request.contents());
+        } finally {
+            model.close();
+        }
     }
 
     @Test

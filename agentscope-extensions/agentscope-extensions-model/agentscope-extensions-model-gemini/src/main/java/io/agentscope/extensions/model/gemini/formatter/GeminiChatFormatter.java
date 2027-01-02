@@ -43,7 +43,9 @@ import java.util.function.Function;
  *
  * <p><b>Important Gemini API Behaviors:</b>
  * <ul>
- *   <li>System messages are converted to "user" role (Gemini doesn't support system role in contents)</li>
+ *   <li>With this built-in formatter, GeminiChatModel sends leading system messages as a native
+ *       system instruction when followed by conversation content. Custom formatters receive all
+ *       messages. System messages formatted as conversation turns use the "user" role.</li>
  *   <li>Local tool results are independent "user" role Content objects</li>
  *   <li>Server tool results remain inline in the original "model" Content</li>
  *   <li>Thinking content uses the "thought" flag on Part objects</li>

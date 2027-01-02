@@ -115,7 +115,7 @@ public class ChatMessage {
      * Jackson 3 would select it as a creator and bind {@code content} as a string only, rejecting
      * the array form of {@code content}.
      *
-     * @param role Message role (user, assistant, system, tool)
+     * @param role Message role (user, assistant, system, developer, tool)
      * @param content Message content
      */
     @JsonCreator(mode = JsonCreator.Mode.DISABLED)

@@ -40,7 +40,9 @@ import java.util.List;
  *
  * <p><b>Format Strategy:</b>
  * <ul>
- *   <li>System messages: Converted to user role (Gemini doesn't support system in contents)</li>
+ *   <li>With this built-in formatter, GeminiChatModel sends leading system messages as a native
+ *       system instruction when followed by conversation content. Custom formatters receive all
+ *       messages.</li>
  *   <li>Agent messages: Merged into single Content with {@code <history>} tags</li>
  *   <li>Tool sequences: Converted directly (assistant with tool calls + user with tool results)</li>
  * </ul>
