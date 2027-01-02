@@ -8,12 +8,13 @@ zh_link: /dev/zh/docs/building-blocks/middleware
 
 Agent middleware lets you inject custom logic (logging, tracing, input rewriting, access control, …) at key points in an agent's execution flow without modifying the agent or model code.
 
-In AgentScope Java, you can hook into 9 places — covering the full call lifecycle: state binding before the pipeline, the reply flow down to the raw model API call, event production, the final-answer boundary, and post-result completion:
+In AgentScope Java, you can hook into 10 places — covering the full call lifecycle: state binding before the pipeline, the reply flow down to the raw model API call, tool permission checks, event production, the final-answer boundary, and post-result completion:
 
 | Position | Type | Description |
 |----------|------|-------------|
 | `onAgent` | Onion | Wraps a full reply flow, covering all ReAct rounds, tool execution, and the final output |
 | `onReasoning` | Onion | Wraps one reasoning step in the ReAct loop (input assembly → model call → streaming decode) |
+| `onCheckPermission` | Onion | Wraps permission resolution for a single tool call (`PermissionEngine`, `ToolBase#checkPermissions`, and non-`ToolBase` `AgentTool`s), returning `Mono<PermissionDecision>` |
 | `onActing` | Onion | Wraps the execution of a single tool call |
 | `onModelCall` | Onion | Wraps a raw `ChatModel` API call — closest to the model |
 | `onSystemPrompt` | Transformer | Triggers when the system prompt is assembled; multiple middlewares run in sequence, each transforming the previous output |
@@ -38,7 +39,8 @@ onAgent/
 │   ├── onReasoning/
 │   │   ├── onSystemPrompt (assemble system prompt)
 │   │   └── onModelCall (model API call)
-│   └── onActing (per tool call)
+│   └── onActing/
+│       └── onCheckPermission (per tool call, before execution or HITL pause)
 ├── onFinalAnswer (final-answer exits: normal finish / maxIters summary / returnDirect)
 └── onAgentFinish (successful call complete, before journal checkpoint/writer release)
 
@@ -58,7 +60,7 @@ recordEvent: assign executionIdentity → onAgentEvent → outer BUFFER / forwar
 
 ## Equipping middleware
 
-AgentScope packs a set of hooks into a single `MiddlewareBase` implementation — one middleware class can implement any subset of the 9 hooks (onion/transformer hooks not implemented default to `next.apply(input)`; notification hooks default to a no-op / immediate completion; the gate hook defaults to accepting the candidate). Pass the instances to the builder's `middlewares(...)`:
+AgentScope packs a set of hooks into a single `MiddlewareBase` implementation — one middleware class can implement any subset of the 10 hooks (onion/transformer hooks not implemented default to `next.apply(input)`; notification hooks default to a no-op / immediate completion; the gate hook defaults to accepting the candidate). Pass the instances to the builder's `middlewares(...)`:
 
 ```java
 import io.agentscope.core.ReActAgent;
@@ -342,6 +344,7 @@ Input record types per hook (under `io.agentscope.core.middleware`):
 |------|--------------|--------|
 | `onAgent` | `AgentInput` | `msgs: List<Msg>` |
 | `onReasoning` | `ReasoningInput` | `messages: List<Msg>`, `tools: List<ToolSchema>`, `options: GenerateOptions` |
+| `onCheckPermission` | `CheckPermissionInput` | `toolCall: ToolUseBlock` (isolated copy), `tool: AgentTool` (resolved available tool), `toolInput: Map<String, Object>` (isolated validated copy); returns `Mono<PermissionDecision>` |
 | `onActing` | `ActingInput` | `toolCalls: List<ToolUseBlock>` |
 | `onModelCall` | `ModelCallInput` | `messages`, `tools`, `options`, `model: Model` |
 | `onSystemPrompt` | `String` | The current prompt |
@@ -353,6 +356,49 @@ Input record types per hook (under `io.agentscope.core.middleware`):
 To replace fields flowing into the next layer, construct a new input record, then call `next.apply(...)`.
 
 Runnable examples: `agentscope-examples/documentation/.../middleware/CustomizedMiddlewareExample.java`, `middleware/ModelCallMiddlewareExample.java`, `middleware/SystemPromptMiddlewareExample.java`.
+
+### Permission check interception (`onCheckPermission`)
+
+Use `onCheckPermission(Agent agent, RuntimeContext ctx, CheckPermissionInput input, Function<CheckPermissionInput, Mono<PermissionDecision>> next)` to apply cross-cutting tool permission policies across both `ToolBase` tools (engine and lightweight paths) and direct `AgentTool` implementations (such as `ShellCommandTool` and `SubAgentTool`).
+
+```java
+import io.agentscope.core.agent.Agent;
+import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.middleware.CheckPermissionInput;
+import io.agentscope.core.middleware.MiddlewareBase;
+import io.agentscope.core.permission.PermissionBehavior;
+import io.agentscope.core.permission.PermissionDecision;
+import java.util.EnumSet;
+import java.util.Set;
+import java.util.function.Function;
+import reactor.core.publisher.Mono;
+
+public class IdentityPermissionMiddleware implements MiddlewareBase {
+    @Override
+    public Set<ExtensionPoint> activePoints() {
+        return EnumSet.of(ExtensionPoint.ON_CHECK_PERMISSION);
+    }
+
+    @Override
+    public Mono<PermissionDecision> onCheckPermission(
+            Agent agent,
+            RuntimeContext ctx,
+            CheckPermissionInput input,
+            Function<CheckPermissionInput, Mono<PermissionDecision>> next) {
+        return next.apply(input)
+                .map(
+                        decision -> {
+                            if (decision.getBehavior() == PermissionBehavior.ASK
+                                    && "admin".equals(ctx.getUserId())) {
+                                return PermissionDecision.allow("Approved for admin");
+                            }
+                            return decision;
+                        });
+    }
+}
+```
+
+`input.toolCall()` and `input.toolInput()` are isolated deep copies (with tool availability and JSON Schema validated before entering the permission chain), so mutating them or forwarding a modified `CheckPermissionInput` to `next` affects downstream permission checks without mutating the eventual tool execution. Returning a decision without calling `next` short-circuits the built-in engine, returning `PermissionDecision.passthrough(...)` fails closed to `ASK` (or `DENY` under `PermissionMode.DONT_ASK`), and completing empty without a `PermissionDecision` fails the check closed with an `IllegalStateException`. Calls already confirmed by the user (`ToolCallState.ALLOWED`, including `ConfirmResult`-edited calls) bypass `onCheckPermission` along with the engine so HITL resumptions do not re-trigger confirmation loops, and ungranted, missing, inactive-group, or schema-invalid tool calls fail fast before reaching this hook.
 
 ### State-ready notification
 
@@ -528,7 +574,7 @@ Things to keep in mind:
 
 ### Execution order
 
-Onion hooks (`onAgent`, `onReasoning`, `onActing`, `onModelCall`) are ordered by `MiddlewareBase.order()` — **higher values are outermost**. The default order is `1`; middlewares with the same order retain their builder registration order:
+Onion hooks (`onAgent`, `onReasoning`, `onCheckPermission`, `onActing`, `onModelCall`) are ordered by `MiddlewareBase.order()` — **higher values are outermost**. The default order is `1`; middlewares with the same order retain their builder registration order:
 
 ```
 middlewares = [mw1(order=2), mw2(order=1)]
@@ -584,7 +630,8 @@ onAgent
   │     ├── onReasoning
   │     │     ├── prepare model input → onSystemPrompt
   │     │     └── onModelCall
-  │     └── onActing (per tool call)
+  │     └── onActing
+  │           └── onCheckPermission (per tool call, before execution or HITL pause)
   ├── onFinalAnswer (each final-answer exit: normal finish / maxIters summary / returnDirect)
   └── onAgentFinish (successful call complete, before journal checkpoint/writer release)
 

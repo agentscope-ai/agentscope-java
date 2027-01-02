@@ -21,6 +21,7 @@ import io.agentscope.core.event.AgentEvent;
 import java.util.List;
 import java.util.function.Function;
 import reactor.core.publisher.Flux;
+import reactor.core.publisher.Mono;
 
 /**
  * Builds an onion-style middleware chain for a given interception point.
@@ -62,6 +63,36 @@ public final class MiddlewareChain {
     }
 
     /**
+     * Build a middleware chain that produces {@code Mono<R>}.
+     *
+     * @param middlewares ordered list of middlewares (first = outermost)
+     * @param agent      the agent instance passed to each middleware
+     * @param ctx        per-call runtime context passed to each middleware
+     * @param method     reference to the middleware hook method
+     * @param core       the innermost logic to execute when all middlewares delegate
+     * @param <I>        the input type for the interception point
+     * @param <R>        the result type emitted by the returned {@link Mono}
+     * @return a function that, when applied to an input, runs the full chain
+     */
+    public static <I, R> Function<I, Mono<R>> buildMono(
+            List<? extends MiddlewareBase> middlewares,
+            Agent agent,
+            RuntimeContext ctx,
+            MonoMiddlewareMethod<I, R> method,
+            Function<I, Mono<R>> core) {
+        if (middlewares == null || middlewares.isEmpty()) {
+            return core;
+        }
+        Function<I, Mono<R>> chain = core;
+        for (int i = middlewares.size() - 1; i >= 0; i--) {
+            MiddlewareBase mw = middlewares.get(i);
+            Function<I, Mono<R>> next = chain;
+            chain = input -> method.apply(mw, agent, ctx, input, next);
+        }
+        return chain;
+    }
+
+    /**
      * Functional interface representing one of the onion-pattern middleware hooks.
      *
      * @param <I> the input type
@@ -74,5 +105,21 @@ public final class MiddlewareChain {
                 RuntimeContext ctx,
                 I input,
                 Function<I, Flux<AgentEvent>> next);
+    }
+
+    /**
+     * Functional interface representing an onion-pattern middleware hook returning {@link Mono}.
+     *
+     * @param <I> the input type
+     * @param <R> the result type
+     */
+    @FunctionalInterface
+    public interface MonoMiddlewareMethod<I, R> {
+        Mono<R> apply(
+                MiddlewareBase mw,
+                Agent agent,
+                RuntimeContext ctx,
+                I input,
+                Function<I, Mono<R>> next);
     }
 }

@@ -25,6 +25,7 @@ import io.agentscope.core.agent.Agent;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.event.AgentEvent;
 import io.agentscope.core.middleware.MiddlewareBase.ExtensionPoint;
+import io.agentscope.core.permission.PermissionDecision;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
@@ -163,6 +164,48 @@ class ActivePointsResolverTest {
                 List.of(observer),
                 ActivePointsResolver.groupByPoint(List.of(optedOut, observer))
                         .get(ExtensionPoint.ON_AGENT_EVENT));
+    }
+
+    @Test
+    void checkPermissionHookIsInferredAndExplicitOptOutWins() {
+        MiddlewareBase inferred =
+                new MiddlewareBase() {
+                    @Override
+                    public Mono<PermissionDecision> onCheckPermission(
+                            Agent agent,
+                            RuntimeContext ctx,
+                            CheckPermissionInput input,
+                            Function<CheckPermissionInput, Mono<PermissionDecision>> next) {
+                        return next.apply(input);
+                    }
+                };
+        MiddlewareBase optedOut =
+                new MiddlewareBase() {
+                    @Override
+                    public Set<ExtensionPoint> activePoints() {
+                        return EnumSet.noneOf(ExtensionPoint.class);
+                    }
+
+                    @Override
+                    public Mono<PermissionDecision> onCheckPermission(
+                            Agent agent,
+                            RuntimeContext ctx,
+                            CheckPermissionInput input,
+                            Function<CheckPermissionInput, Mono<PermissionDecision>> next) {
+                        return next.apply(input);
+                    }
+                };
+
+        assertEquals(
+                Set.of(ExtensionPoint.ON_CHECK_PERMISSION), ActivePointsResolver.resolve(inferred));
+        assertEquals(
+                Set.of(ExtensionPoint.ON_CHECK_PERMISSION),
+                ActivePointsResolver.infer(optedOut.getClass()));
+        assertTrue(ActivePointsResolver.resolve(optedOut).isEmpty());
+        assertEquals(
+                List.of(inferred),
+                ActivePointsResolver.groupByPoint(List.of(optedOut, inferred))
+                        .get(ExtensionPoint.ON_CHECK_PERMISSION));
     }
 
     @Test
