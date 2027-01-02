@@ -25,6 +25,13 @@ import io.agentscope.core.tool.ToolBase;
 import io.agentscope.core.tool.ToolCallParam;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
@@ -416,5 +423,266 @@ class PermissionEngineTest {
                 1,
                 engine.getAllowRules().get("Bash").size(),
                 "null and empty ruleContent are the same rule at evaluation time");
+    }
+
+    @Nested
+    @DisplayName("Concurrent access safety")
+    class ConcurrentAccess {
+
+        @Test
+        @DisplayName("Concurrent addRule, snapshot getters, and checkPermission stay consistent")
+        void concurrentMutateReadAndCheck() throws Exception {
+            PermissionEngine engine = new PermissionEngine(contextWithMode(PermissionMode.DEFAULT));
+            FakePermissionTool tool = new FakePermissionTool("tool-0", false);
+            int writers = 4;
+            int readers = 4;
+            int iterations = 100;
+            ExecutorService executor = Executors.newFixedThreadPool(writers + readers);
+            CountDownLatch ready = new CountDownLatch(writers + readers);
+            CountDownLatch start = new CountDownLatch(1);
+            ConcurrentLinkedQueue<Throwable> errors = new ConcurrentLinkedQueue<>();
+
+            try {
+                List<Future<?>> futures = new java.util.ArrayList<>();
+                for (int w = 0; w < writers; w++) {
+                    int writerId = w;
+                    futures.add(
+                            executor.submit(
+                                    () -> {
+                                        ready.countDown();
+                                        try {
+                                            start.await();
+                                            for (int i = 0; i < iterations; i++) {
+                                                String toolName = "tool-" + (i % 5);
+                                                String content = "w" + writerId + "-i" + i;
+                                                engine.addRule(
+                                                        rule(
+                                                                toolName,
+                                                                content,
+                                                                PermissionBehavior.ALLOW));
+                                                engine.addRule(
+                                                        rule(
+                                                                toolName,
+                                                                content,
+                                                                PermissionBehavior.ASK));
+                                                engine.addRule(
+                                                        rule(
+                                                                toolName,
+                                                                content,
+                                                                PermissionBehavior.DENY));
+                                            }
+                                        } catch (Throwable t) {
+                                            errors.add(t);
+                                        }
+                                    }));
+                }
+
+                for (int r = 0; r < readers; r++) {
+                    futures.add(
+                            executor.submit(
+                                    () -> {
+                                        ready.countDown();
+                                        try {
+                                            start.await();
+                                            for (int i = 0; i < iterations; i++) {
+                                                iterateAll(engine.getAllowRules());
+                                                iterateAll(engine.getAskRules());
+                                                iterateAll(engine.getDenyRules());
+                                                engine.checkPermission(tool, Map.of()).block();
+                                            }
+                                        } catch (Throwable t) {
+                                            errors.add(t);
+                                        }
+                                    }));
+                }
+
+                assertTrue(ready.await(5, TimeUnit.SECONDS));
+                start.countDown();
+                for (Future<?> f : futures) {
+                    f.get(15, TimeUnit.SECONDS);
+                }
+            } finally {
+                executor.shutdownNow();
+            }
+
+            assertTrue(errors.isEmpty(), () -> "Unexpected concurrency errors: " + errors);
+            int expectedTotal = writers * iterations;
+            assertEquals(expectedTotal, countRules(engine.getAllowRules()));
+            assertEquals(expectedTotal, countRules(engine.getAskRules()));
+            assertEquals(expectedTotal, countRules(engine.getDenyRules()));
+        }
+
+        @Test
+        @DisplayName("Concurrent addRule deduplicates identical null and empty ruleContent")
+        void concurrentAddRuleDeduplicates() throws Exception {
+            PermissionEngine engine = new PermissionEngine(contextWithMode(PermissionMode.DEFAULT));
+            int threads = 8;
+            ExecutorService executor = Executors.newFixedThreadPool(threads);
+            CountDownLatch ready = new CountDownLatch(threads);
+            CountDownLatch start = new CountDownLatch(1);
+            ConcurrentLinkedQueue<Throwable> errors = new ConcurrentLinkedQueue<>();
+
+            try {
+                List<Future<?>> futures = new java.util.ArrayList<>();
+                for (int t = 0; t < threads; t++) {
+                    String content = (t % 2 == 0) ? null : "";
+                    futures.add(
+                            executor.submit(
+                                    () -> {
+                                        ready.countDown();
+                                        try {
+                                            start.await();
+                                            engine.addRule(
+                                                    new PermissionRule(
+                                                            "Bash",
+                                                            content,
+                                                            PermissionBehavior.ALLOW,
+                                                            "user_confirm"));
+                                        } catch (Throwable ex) {
+                                            errors.add(ex);
+                                        }
+                                    }));
+                }
+                assertTrue(ready.await(5, TimeUnit.SECONDS));
+                start.countDown();
+                for (Future<?> f : futures) {
+                    f.get(10, TimeUnit.SECONDS);
+                }
+            } finally {
+                executor.shutdownNow();
+            }
+
+            assertTrue(errors.isEmpty(), () -> "Unexpected concurrency errors: " + errors);
+            assertEquals(1, engine.getAllowRules().get("Bash").size());
+        }
+
+        @Test
+        @DisplayName("Lock is not held while invoking tool.matchRule")
+        void matchRuleRunsOutsideLock() throws Exception {
+            PermissionEngine engine = new PermissionEngine(contextWithMode(PermissionMode.DEFAULT));
+            engine.addRule(rule("custom", "pattern", PermissionBehavior.ALLOW));
+            ExecutorService executor = Executors.newSingleThreadExecutor();
+            ConcurrentLinkedQueue<Throwable> errors = new ConcurrentLinkedQueue<>();
+
+            ToolBase tool =
+                    new ToolBase(
+                            "custom",
+                            "custom description",
+                            Map.of("type", "object", "properties", Map.of()),
+                            false,
+                            true,
+                            false,
+                            null,
+                            false,
+                            false) {
+                        @Override
+                        public boolean matchRule(String ruleContent, Map<String, Object> input) {
+                            try {
+                                executor.submit(
+                                                () ->
+                                                        engine.addRule(
+                                                                rule(
+                                                                        "other",
+                                                                        "x",
+                                                                        PermissionBehavior.ALLOW)))
+                                        .get(2, TimeUnit.SECONDS);
+                            } catch (Throwable t) {
+                                errors.add(t);
+                                return false;
+                            }
+                            return true;
+                        }
+
+                        @Override
+                        public Mono<ToolResultBlock> callAsync(ToolCallParam param) {
+                            return Mono.error(new UnsupportedOperationException());
+                        }
+                    };
+
+            try {
+                StepVerifier.create(engine.checkPermission(tool, Map.of()))
+                        .assertNext(
+                                decision ->
+                                        assertEquals(
+                                                PermissionBehavior.ALLOW, decision.getBehavior()))
+                        .verifyComplete();
+            } finally {
+                executor.shutdownNow();
+            }
+
+            assertTrue(errors.isEmpty(), () -> "Lock was likely held during matchRule: " + errors);
+            assertEquals(1, engine.getAllowRules().get("other").size());
+        }
+
+        @Test
+        @DisplayName(
+                "Decision uses a consistent snapshot when DENY and ALLOW are added during tool"
+                        + " self-check")
+        void concurrentDenyAndAllowDuringToolCheckNeverReturnsAllow() throws Exception {
+            PermissionEngine engine = new PermissionEngine(contextWithMode(PermissionMode.DEFAULT));
+            CountDownLatch enteredToolCheck = new CountDownLatch(1);
+            CompletableFuture<PermissionDecision> gate = new CompletableFuture<>();
+            ExecutorService executor = Executors.newSingleThreadExecutor();
+
+            ToolBase gatedTool =
+                    new ToolBase(
+                            "gated",
+                            "gated description",
+                            Map.of("type", "object", "properties", Map.of()),
+                            false,
+                            true,
+                            false,
+                            null,
+                            false,
+                            false) {
+                        @Override
+                        public Mono<PermissionDecision> checkPermissions(
+                                Map<String, Object> toolInput, PermissionContextState context) {
+                            enteredToolCheck.countDown();
+                            return Mono.fromFuture(gate);
+                        }
+
+                        @Override
+                        public Mono<ToolResultBlock> callAsync(ToolCallParam param) {
+                            return Mono.error(new UnsupportedOperationException());
+                        }
+                    };
+
+            try {
+                Future<PermissionDecision> evaluation =
+                        executor.submit(() -> engine.checkPermission(gatedTool, Map.of()).block());
+                assertTrue(enteredToolCheck.await(5, TimeUnit.SECONDS));
+
+                // Consistent states are ASK (before either rule) or DENY (after DENY and
+                // DENY+ALLOW).
+                // Combining pre-update DENY with post-update ALLOW must never happen.
+                engine.addRule(denyAll("gated"));
+                engine.addRule(allowAll("gated"));
+                gate.complete(PermissionDecision.passthrough("defer to rules"));
+
+                PermissionDecision decision = evaluation.get(5, TimeUnit.SECONDS);
+                assertNotNull(decision);
+                assertEquals(PermissionBehavior.ASK, decision.getBehavior());
+            } finally {
+                gate.complete(PermissionDecision.passthrough("cleanup"));
+                executor.shutdownNow();
+            }
+        }
+
+        private void iterateAll(Map<String, List<PermissionRule>> table) {
+            for (Map.Entry<String, List<PermissionRule>> entry : table.entrySet()) {
+                for (PermissionRule r : entry.getValue()) {
+                    assertNotNull(r.toolName());
+                }
+            }
+        }
+
+        private int countRules(Map<String, List<PermissionRule>> table) {
+            int total = 0;
+            for (List<PermissionRule> rules : table.values()) {
+                total += rules.size();
+            }
+            return total;
+        }
     }
 }
