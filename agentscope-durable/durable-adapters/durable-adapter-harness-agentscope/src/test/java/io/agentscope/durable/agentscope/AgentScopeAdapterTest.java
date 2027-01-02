@@ -4720,9 +4720,13 @@ class AgentScopeAdapterTest {
                 assertEquals(List.of(result), turn.answerableInteractions());
                 turn.respond("decision", approvalId, true);
                 assertThrows(DurableException.class, () -> turn.respond("late", approvalId, false));
-                var value = DurableJson.value("operator output");
-                var receipt = turn.respond("result", result.id(), value);
-                assertEquals(receipt, turn.respond("result", result.id(), value));
+                assertEquals(List.of(result), turn.answerableInteractions());
+                var value =
+                        new DurableMessages.ToolResponse(
+                                false, List.of(new DurableMessages.Text("operator output")));
+                var receipt = turn.respondTool("result", result.id(), value);
+                assertEquals(receipt, turn.respondTool("result", result.id(), value));
+                assertTrue(turn.answerableInteractions().isEmpty());
             } else {
                 assertEquals(TurnStatus.SUCCEEDED, turn.status().status());
                 assertTrue(turn.pendingInteractions().isEmpty());

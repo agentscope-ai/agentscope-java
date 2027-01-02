@@ -134,6 +134,11 @@ Control.requestId 同时是 signalId，Interaction.id 是响应目标，Interact
 即使已有记录保存的是较长的字面键，快照、重放和实时事件也会提供同一个不透明键。
 撤回响应后，仍用原交互 `id` 和新的控制 `requestId` 重新作答。
 
+匹配到相同的键或重放到审批回执，不代表当前交互已作答。重新连接后读取
+`turn.answerableInteractions()`。若 `external_execution` 交互仍在等待人工结果，
+用该交互的 `id`、新的控制 `requestId` 和工具结果调用 `turn.respondTool`。
+重试这次结果提交时复用同一个控制 `requestId`。
+
 控制回执 status=`accepted` 表示已受理，cursor 是该事务后的所属 Thread 位置。
 公开操作 `editQueuedInput` 和 `convertQueuedToSteer` 的回执包含 `messageId` 和
 `inputRevision`。转换回执还提供 `sourceTurnId` 和目标 `turnId`。

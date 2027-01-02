@@ -155,6 +155,11 @@ with its interaction. Snapshots, replay and live delivery expose the same opaque
 the stored interaction uses a longer literal key. After withdrawal the interaction can be answered
 again using its original `id` and a new control `requestId`.
 
+A matching key or a replayed approval receipt does not tell you what is answerable now.
+Read `turn.answerableInteractions()` after reconnecting. For an `external_execution`
+interaction awaiting a manual result, call `turn.respondTool` with its `id`, a new control
+`requestId`, and the tool response. Retrying that submission uses the same control `requestId`.
+
 Receipt status=accepted acknowledges admission, with the owning Thread cursor after that transaction.
 The public `editQueuedInput` and `convertQueuedToSteer` operations return `messageId` and
 `inputRevision`. Conversion also returns `sourceTurnId` alongside the target `turnId`.
