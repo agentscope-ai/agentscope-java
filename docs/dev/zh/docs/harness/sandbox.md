@@ -165,7 +165,7 @@ HarnessAgent.builder()
 
 框架把沙箱元数据（容器 ID、快照指针、workspace-ready 标记）和 agent 的运行时状态存在同一个 `AgentStateStore` 里。只要你配了分布式 store，沙箱跨副本 resume 就自动可用——不需要额外声明。
 
-如果你使用的是本地 `AgentStateStore`（默认的 `JsonFileAgentStateStore`），开启沙箱模式时框架会在构建阶段打一条 warn 日志提醒你：沙箱状态不能跨 JVM 恢复、也不能跨实例共享。
+使用 `SandboxFilesystemSpec` 时，可以配置本地 `AgentStateStore`（包括默认的 `JsonFileAgentStateStore`），但框架会在构建阶段打印 warning：沙箱状态不能跨 JVM 恢复，也不能跨实例共享。此“仅警告”行为不适用于快照模式下的旧式 `RemoteFilesystemSpec`（`journalEnabled(false)`）；如果有效状态存储是本地实现，构建会抛出 `IllegalStateException`。在该模式下应使用分布式 `AgentStateStore`。
 
 ## 并发控制（多副本场景）
 

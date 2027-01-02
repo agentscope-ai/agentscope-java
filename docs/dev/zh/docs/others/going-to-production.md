@@ -469,10 +469,10 @@ try (HarnessAgent agent = agentBuilder.build()) {
 - **`java.nio.Files` 写工作区**——在沙箱 / Remote 模式下落到错的位置。永远走 `agent.getWorkspaceManager()`。**例外**：builder 装配时的种子文件（`initWorkspaceIfAbsent` 之类）那时还没有运行时上下文，用 `java.nio.Files` 是 OK 的。
 - **`tools.json` 的 `allow` 会过滤内置工具**——用白名单时务必把 `read_file` / `memory_search` / `agent_spawn` 这些保留下来，否则整套内置工具一起被砍。
 - **`IsolationScope` 改了，旧数据不会自动迁移**——上线前定下来，别上线后改。改了等同于"换了一个命名空间"。
-- **本地 `AgentStateStore` 单机限制**：K8s 多副本部署里如果把分布式文件系统和本地 `JsonFileAgentStateStore` 搭配，第一次 build 就抛 `IllegalStateException`，**这是设计如此**——告诉你别把 agent 状态留在某个 pod 的本地磁盘上。
+- **本地 `AgentStateStore` 单机限制**：快照模式下使用旧式 `RemoteFilesystemSpec`（`journalEnabled(false)`）时，如果把分布式文件系统和本地 `JsonFileAgentStateStore` 搭配，第一次 `build()` 就会抛 `IllegalStateException`。使用 `SandboxFilesystemSpec` 时则会构建成功并打印 warning；但本地存储仍不能跨副本共享沙箱状态，也不能跨 JVM 重启恢复。多副本部署应使用分布式状态存储。
 - **`NacosSkillRepository` 不关闭**——会泄露订阅，集群规模大了 Nacos 会喊。Spring 注入用 `@PreDestroy` 或 `destroyMethod="close"`。
 - **OSS / NAS 走完 IAM 再上线**——`OssSnapshotSpec` 的 AK/SK 是平台凭证；用 RAM Role + STS 临时凭证更稳。
-- **本地 `AgentStateStore` + 沙箱模式仅用于开发**——构建时的 warning 日志是故意的，生产环境别忽略。
+- **本地 `AgentStateStore` + `SandboxFilesystemSpec` 仅用于开发**——构建时的 warning 日志是故意的，生产环境别忽略。旧式 `RemoteFilesystemSpec` 快照模式配本地状态存储时则会直接构建失败，而不是只打印 warning。
 
 ## 相关文档
 

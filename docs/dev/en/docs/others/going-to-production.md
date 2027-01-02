@@ -468,10 +468,10 @@ try (HarnessAgent agent = agentBuilder.build()) {
 - **`java.nio.Files` for workspace writes** — under sandbox / Remote mode this lands in the wrong place. Always go through `agent.getWorkspaceManager()`. **Exception**: builder-time seed files (`initWorkspaceIfAbsent`-style code) — no runtime context yet, `java.nio.Files` is correct because you're seeding the local template.
 - **`tools.json`'s `allow` filters built-in tools too** — when whitelisting, keep `read_file` / `memory_search` / `agent_spawn` and friends in the list, or every built-in gets stripped.
 - **`IsolationScope` changes do not migrate existing data** — pin it before launch. Changing it post-launch is equivalent to switching to a new namespace.
-- **Local `AgentStateStore` single-machine constraint**: a K8s multi-replica build that pairs a distributed filesystem with a local `JsonFileAgentStateStore` throws `IllegalStateException` on the very first `build()`. **This is intentional** — you can't park agent state on one pod's local disk.
+- **Local `AgentStateStore` single-machine constraint**: with legacy `RemoteFilesystemSpec` in snapshot mode (`journalEnabled(false)`), pairing a distributed filesystem with a local `JsonFileAgentStateStore` throws `IllegalStateException` on the first `build()`. With `SandboxFilesystemSpec`, a local store instead builds with a warning; it still cannot share sandbox state across replicas or survive JVM restarts. Use a distributed store for multi-replica deployments.
 - **`NacosSkillRepository` not closed** — subscriptions leak; at fleet scale Nacos complains. Use Spring `@PreDestroy` or `destroyMethod="close"`.
 - **OSS / NAS without IAM** — `OssSnapshotSpec` takes platform AK/SK; RAM Role + STS temporary credentials is more robust.
-- **Local `AgentStateStore` with sandbox mode is dev-only** — the build-time warning is intentional; don't ignore it in production.
+- **Local `AgentStateStore` with `SandboxFilesystemSpec` is dev-only** — the build-time warning is intentional; don't ignore it in production. The legacy `RemoteFilesystemSpec` snapshot mode fails fast instead of warning when paired with a local store.
 
 ## Related pages
 
