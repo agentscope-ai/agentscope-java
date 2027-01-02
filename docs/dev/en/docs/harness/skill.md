@@ -74,6 +74,8 @@ During reasoning, the agent sees skills from the repo and calls `load_skill_thro
 .skillRepository(new GitSkillRepository("https://github.com/your-org/team-skills.git"))
 ```
 
+For SSH, pass a URL such as `git@github.com:your-org/team-skills.git`. The extension includes JGit's Apache SSH client. Configure a key with read access and verify the server's host key in `~/.ssh/known_hosts` for the account running the agent.
+
 By default, each read does a lightweight remote check, pulling only when HEAD changed. If the repo has a `skills/` subdirectory, that's the root; otherwise the repo root is. To control sync timing yourself: `new GitSkillRepository(url, false)`, then call `repo.sync()` manually.
 
 ### Nacos
