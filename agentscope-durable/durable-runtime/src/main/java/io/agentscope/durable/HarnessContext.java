@@ -30,6 +30,7 @@ import io.agentscope.durable.DurableTypes.TurnInputs;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
@@ -40,6 +41,7 @@ import java.util.function.Supplier;
 /** Invocation-scoped fenced access, never stored in a reusable Agent field. */
 public final class HarnessContext {
     private final SessionBackend backend;
+    private final JournalReplayCache replayCache;
     private final Lease lease;
     private final DurableSettings settings;
     private final AtomicBoolean stopped;
@@ -77,7 +79,8 @@ public final class HarnessContext {
                 draining,
                 null,
                 () -> backend.leaseControl(lease),
-                DurableSettings.builder().build());
+                DurableSettings.builder().build(),
+                null);
     }
 
     HarnessContext(
@@ -88,7 +91,9 @@ public final class HarnessContext {
             BooleanSupplier draining,
             Frame initialFrame,
             Supplier<LeaseControl> controls,
-            DurableSettings settings) {
+            DurableSettings settings,
+            JournalReplayCache replayCache) {
+        this.replayCache = replayCache;
         this.settings = Objects.requireNonNull(settings);
         this.backend = Objects.requireNonNull(backend);
         this.lease = Objects.requireNonNull(lease);
@@ -250,17 +255,34 @@ public final class HarnessContext {
         return backend.replayJournal(lease, initialFrame().journalHead(), after, limit);
     }
 
+    /** An adapter's read-only projection of an earlier claim of this Turn, if still reusable. */
+    public <T> Optional<T> replayPrefix(Class<T> type) {
+        if (replayCache == null) return Optional.empty();
+        return replayCache.find(lease, initialFrame(), type);
+    }
+
+    /**
+     * Offer a snapshot covering exactly the initial frame's replay range. The supplier must
+     * detach mutable state and exclude live observations and writes from this invocation.
+     */
+    public void cacheReplayPrefix(long estimatedBytes, Supplier<?> snapshot) {
+        if (replayCache != null
+                && estimatedBytes > 0
+                && estimatedBytes <= JournalReplayCache.MAX_PREFIX_BYTES)
+            replayCache.put(lease, initialFrame(), estimatedBytes, snapshot.get());
+    }
+
     public CommitReceipt commit(Commit command) {
         invocationLock.lock();
         try {
             check();
             try {
-                return observe(backend.commit(lease, command));
+                return observe(command, backend.commit(lease, command));
             } catch (DurableException uncertain) {
                 if (uncertain.code() != DurableException.Code.UNAVAILABLE) throw uncertain;
                 try {
                     // Replaying the same commit returns its receipt or performs the original write.
-                    return observe(backend.commit(lease, command));
+                    return observe(command, backend.commit(lease, command));
                 } catch (RuntimeException unresolved) {
                     // Recovery must establish the committed state before any further native effect.
                     stopped.set(true);
@@ -276,7 +298,8 @@ public final class HarnessContext {
         return ownershipReleased;
     }
 
-    private CommitReceipt observe(CommitReceipt receipt) {
+    private CommitReceipt observe(Commit command, CommitReceipt receipt) {
+        if (replayCache != null && command.status().terminal()) replayCache.remove(lease);
         revision.accumulateAndGet(receipt.revision(), Math::max);
         if (receipt.ownershipReleased()) ownershipReleased = true;
         return receipt;

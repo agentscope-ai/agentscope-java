@@ -453,6 +453,14 @@ public interface SessionBackend extends AutoCloseable {
     List<JsonNode> journal(Lease lease, long after, int limit);
 
     /**
+     * Whether a later claim of the same Turn can reuse a previously validated journal prefix.
+     * Requires append-only positions within a branch and no additional authorization on page reads.
+     */
+    default boolean supportsJournalPrefixReuse() {
+        return false;
+    }
+
+    /**
      * Reads the immutable range captured by a successful claim. In-process callers must use the
      * head from that claim. Backends that cross a trust boundary can use the live lease read.
      */

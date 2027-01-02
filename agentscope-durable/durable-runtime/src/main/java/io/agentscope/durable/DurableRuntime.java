@@ -160,6 +160,7 @@ public final class DurableRuntime implements AutoCloseable {
     }
 
     private final SessionBackend backend;
+    private final JournalReplayCache replayCache;
     private final Function<DurableProtocol.Request, JsonNode> transport;
     private final DurableOperations operations;
     private final Map<String, ThreadBinding> definitions;
@@ -323,6 +324,10 @@ public final class DurableRuntime implements AutoCloseable {
             throw new IllegalArgumentException(
                     "Remote public access cannot configure local execution or definitions");
         backend = b.backend;
+        replayCache =
+                backend != null && backend.supportsJournalPrefixReuse()
+                        ? new JournalReplayCache()
+                        : null;
         transport = b.transport;
         operations = backend == null ? null : new DurableOperations(this, backend);
         var registry = new Registry();
@@ -1269,7 +1274,8 @@ public final class DurableRuntime implements AutoCloseable {
                 () -> !accepting.get(),
                 frame,
                 () -> observeControl(activeCall, lease),
-                policy);
+                policy,
+                replayCache);
     }
 
     private void settleFailure(Frame frame, HarnessContext context) throws Exception {
@@ -1445,6 +1451,7 @@ public final class DurableRuntime implements AutoCloseable {
         if (!closed.compareAndSet(false, true)) return;
         accepting.set(false);
         stopWaitingDispatches();
+        if (replayCache != null) replayCache.close();
         synchronized (subscriptions) {
             subscriptions.forEach(SessionEventSubscription::close);
         }

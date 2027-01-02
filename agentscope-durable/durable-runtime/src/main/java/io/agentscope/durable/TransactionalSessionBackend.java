@@ -2873,6 +2873,11 @@ public final class TransactionalSessionBackend implements SessionBackend {
     }
 
     @Override
+    public boolean supportsJournalPrefixReuse() {
+        return true;
+    }
+
+    @Override
     public List<JsonNode> replayJournal(Lease lease, JournalHead head, long after, int limit) {
         limit(limit);
         if (after < head.replayAfter() || after > head.position())
