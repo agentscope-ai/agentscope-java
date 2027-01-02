@@ -28,17 +28,34 @@ import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
 import io.agentscope.harness.agent.filesystem.CompositeFilesystem;
 import io.agentscope.harness.agent.filesystem.OverlayFilesystem;
 import io.agentscope.harness.agent.filesystem.RoutedSandboxFilesystem;
+import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
 import io.agentscope.harness.agent.filesystem.model.EditResult;
 import io.agentscope.harness.agent.filesystem.sandbox.AbstractSandboxFilesystem;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.util.Locale;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
 
 @Isolated("Changes the JVM default locale")
 class FilesystemUtilsTest {
+
+    @TempDir Path workspace;
+
+    @Test
+    void isSandboxBacked_failsClosedAtDepthLimit() {
+        AbstractFilesystem filesystem = new LocalFilesystem(workspace);
+        for (int depth = 0; depth < 7; depth++) {
+            filesystem = new OverlayFilesystem(filesystem, new LocalFilesystem(workspace));
+        }
+        assertFalse(FilesystemUtils.isSandboxBacked(filesystem));
+
+        filesystem = new OverlayFilesystem(filesystem, new LocalFilesystem(workspace));
+        assertTrue(FilesystemUtils.isSandboxBacked(filesystem));
+    }
 
     @Test
     void getFileType_uppercaseGifInTurkishLocale() {
