@@ -78,6 +78,7 @@ import org.springframework.boot.SpringBootConfiguration;
 import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.annotation.Bean;
+import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import reactor.core.Disposable;
@@ -94,6 +95,7 @@ import reactor.core.publisher.Sinks;
 @SpringBootTest(
         classes = A2aHttpEndToEndTest.TestApplication.class,
         webEnvironment = SpringBootTest.WebEnvironment.DEFINED_PORT)
+@DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 class A2aHttpEndToEndTest {
 
     private static final Duration TIMEOUT = Duration.ofSeconds(30);
@@ -572,7 +574,7 @@ class A2aHttpEndToEndTest {
      * Streaming replies are built from the deltas and blocking replies from the result, so tests
      * pass different texts to tell the two paths apart.
      */
-    private static Flux<AgentEvent> reply(String finalText, String... chunks) {
+    static Flux<AgentEvent> reply(String finalText, String... chunks) {
         List<AgentEvent> events = new ArrayList<>();
         for (String chunk : chunks) {
             events.add(new TextBlockDeltaEvent("reply-1", "text-1", chunk));
@@ -593,7 +595,7 @@ class A2aHttpEndToEndTest {
         return messages.stream().map(Msg::getTextContent).toList();
     }
 
-    private static int findFreePort() {
+    static int findFreePort() {
         // Probe the same address Tomcat binds to (server.address).
         try (ServerSocket socket = new ServerSocket(0, 0, InetAddress.getByName(HOST))) {
             return socket.getLocalPort();
