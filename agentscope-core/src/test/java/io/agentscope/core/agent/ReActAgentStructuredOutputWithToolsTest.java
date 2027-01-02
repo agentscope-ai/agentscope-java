@@ -25,6 +25,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import io.agentscope.core.ReActAgent;
 import io.agentscope.core.agent.test.TestConstants;
 import io.agentscope.core.event.AgentEvent;
+import io.agentscope.core.event.ConfirmResult;
 import io.agentscope.core.event.TextBlockDeltaEvent;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
@@ -37,6 +38,7 @@ import io.agentscope.core.model.ChatUsage;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.Model;
 import io.agentscope.core.model.ToolSchema;
+import io.agentscope.core.state.AgentState;
 import io.agentscope.core.tool.Tool;
 import io.agentscope.core.tool.ToolParam;
 import io.agentscope.core.tool.Toolkit;
@@ -52,6 +54,7 @@ import java.util.function.Function;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import reactor.core.publisher.Flux;
+import reactor.core.publisher.Mono;
 
 /**
  * Tests for the {@code supportsNativeStructuredOutputWithTools()} routing logic
@@ -264,6 +267,53 @@ class ReActAgentStructuredOutputWithToolsTest {
     // ------------------------------------------------------------------
     // Tests
     // ------------------------------------------------------------------
+
+    @Test
+    void hostConfirmationResumesTheSameSyntheticOutputSchema() {
+        AgentExecutionHost host =
+                new AgentExecutionHost() {
+                    @Override
+                    public Mono<ToolPlan> prepareTools(
+                            RuntimeContext context, AgentState state, List<ToolUseBlock> calls) {
+                        return Mono.just(new ToolPlan(calls, Set.of("call_1"), Set.of()));
+                    }
+
+                    @Override
+                    public Mono<Void> finish(
+                            RuntimeContext context,
+                            Msg result,
+                            java.util.function.Supplier<Mono<Void>> continuation) {
+                        return continuation.get();
+                    }
+                };
+        var context =
+                RuntimeContext.builder()
+                        .sessionId("structured-confirm")
+                        .put(AgentExecutionHost.class, host)
+                        .build();
+        try (var agent =
+                ReActAgent.builder()
+                        .name("structured-confirm")
+                        .model(new ConfigurableMockModel(false, false, fallbackResponder()))
+                        .build()) {
+            var prompt =
+                    agent.call(List.of(userMsg()), WeatherInfo.class, context)
+                            .block(Duration.ofSeconds(5));
+            var call = prompt.getContentBlocks(ToolUseBlock.class).get(0);
+            var approval =
+                    Msg.builder()
+                            .role(MsgRole.USER)
+                            .metadata(
+                                    Map.of(
+                                            Msg.METADATA_CONFIRM_RESULTS,
+                                            List.of(new ConfirmResult(true, call))))
+                            .build();
+            var result =
+                    agent.call(List.of(approval), WeatherInfo.class, context)
+                            .block(Duration.ofSeconds(5));
+            assertTrue(result.getTextContent().contains("Shanghai"));
+        }
+    }
 
     @Test
     @DisplayName("No tools + native SO supported → native path (response_format)")

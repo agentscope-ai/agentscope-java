@@ -21,6 +21,7 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.UUID;
 import reactor.core.publisher.Mono;
 
 /**
@@ -54,6 +55,13 @@ import reactor.core.publisher.Mono;
  * @see Toolkit#isExternalTool(String)
  */
 public class SchemaOnlyTool extends ToolBase {
+
+    // Request-scoped schema tools have no backend registration wrapper.
+    private final String requestBindingId = UUID.randomUUID().toString();
+
+    final String requestBindingId() {
+        return requestBindingId;
+    }
 
     private final Boolean strict;
     private final Boolean deferLoading;

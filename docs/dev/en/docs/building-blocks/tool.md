@@ -318,6 +318,53 @@ public class TenantAwareTool extends ToolBase {
 
 `ToolCallParam` also exposes `getAgent()`, `getInput()`, `getEmitter()`, `getToolUseBlock()`, and the deprecated `getContext()`. Prefer `getRuntimeContext()` in new code.
 
+### Per-tool interceptors and progress interception
+
+`ToolCallInterceptor` wraps a tool call after schema validation and before execution: pass through, deny, rewrite the input, or transform the result. Besides global interceptors on `ToolkitConfig.builder().interceptor(...)`, an interceptor can be attached to one tool:
+
+- on the tool instance via `ToolBase.Builder.interceptor(...)` / `interceptors(List)`;
+- at registration via `toolkit.registration().interceptor(...)` / `interceptors(List)` — it applies to the registered tool, or to every tool registered from an MCP client.
+
+Interceptors compose as an onion ordered by `order()` (higher runs outermost). For equal orders, global interceptors run outside registration interceptors, which run outside tool-instance interceptors.
+
+`Toolkit.copy()` and `ReActAgent` builds preserve registration interceptors, including those attached to the built-in `reset_equipped_tools` tool. Replacing a tool with `replaceAgentTool(...)` starts a new registration and does not inherit the previous registration's interceptors.
+
+Tool batches select registrations on each subscription. In parallel mode, these registrations also determine which calls can run concurrently. A queued call checks the current groups at dispatch. If its registration was removed or replaced, the call returns `NOT_FOUND` without invoking either tool. This does not cancel calls that have already started.
+
+`ReActAgent` selects the registration before checking permissions. A pending approval is valid only for that registration, including when an agent is rebuilt from a copy of the same toolkit. If the registration was replaced, was independently recreated, or cannot be verified from older saved state, the old approval is denied. Issue a new tool call to obtain a fresh permission decision.
+
+An interceptor can also wrap the `ToolEmitter` the tool receives through `wrapEmitter(invocation, emitter)`. Progress chunks emitted through the returned emitter reach `ToolProgressEvent` subscribers and `onActingChunk` hooks only after the wrapper forwards them, so they can be inspected, rewritten, or dropped per tool:
+
+```java
+ToolCallInterceptor redactProgress =
+        new ToolCallInterceptor() {
+            @Override
+            public Mono<ToolResultBlock> intercept(
+                    ToolInvocation invocation,
+                    Function<ToolInvocation, Mono<ToolResultBlock>> next) {
+                return next.apply(invocation);
+            }
+
+            @Override
+            public ToolEmitter wrapEmitter(ToolInvocation invocation, ToolEmitter emitter) {
+                return new ToolEmitter() {
+                    @Override
+                    public void emit(ToolResultBlock chunk) {
+                        // Inspect, rewrite, or drop `chunk` before forwarding it.
+                        emitter.emit(chunk);
+                    }
+
+                    @Override
+                    public String getToolCallId() {
+                        return emitter.getToolCallId();
+                    }
+                };
+            }
+        };
+
+toolkit.registration().tool(reportTools).interceptor(redactProgress).apply();
+```
+
 ### Coordinating between hooks and tools
 
 The `RuntimeContext` string layer (`put(String, Object)` / `get(String)`) is a short-lived channel between middleware and tools during a single `call` — a middleware can write at `onActing`/`onReasoning` and a tool that injects a `RuntimeContext` parameter reads it. The instance is unbound from the agent (along with all hooks) when the call finishes.

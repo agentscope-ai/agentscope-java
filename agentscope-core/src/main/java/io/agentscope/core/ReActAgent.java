@@ -2245,6 +2245,9 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                     }
 
                     scope.soTool = createStructuredOutputTool(jsonSchema);
+                    // Framework-owned implementation: its declared output schema identifies the
+                    // synthetic binding across calls, independently of same-named backend tools.
+                    scope.structuredRegistration = Map.of("structuredOutputSchema", jsonSchema);
                     // On this path the tool's call arguments are the final-answer candidate:
                     // under a gate its lifecycle stays off the public stream.
                     scope.finalAnswerGateEngine.structuredOutputTool(true);
@@ -2703,6 +2706,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
     final class CallExecution {
         private static final String PERMISSION_DENIED_BY_USER = "Permission denied by user";
         private static final String PERMISSION_DENIED_BY_RULES = "Permission denied by rules";
+        private static final String PERMISSION_REGISTRATIONS = "agentscope.permissionRegistrations";
         private static final String OUTPUT_LIMIT_TOOL_ARGUMENTS =
                 "Tool call not executed: the response stopped at its output token limit before"
                         + " complete arguments could be parsed. Do not repeat the same large"
@@ -2815,6 +2819,9 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
          */
         Toolkit activeToolkit;
 
+        // Confined to this execution; replaced at each acting boundary.
+        Toolkit.ToolBindings actingBindings;
+
         /**
          * Per-call tool request config ({@link ToolRequestConfig#NONE} = use the shared toolkit
          * as-is). Carries the immutable per-call tool difference (external tools + merge mode);
@@ -2829,6 +2836,16 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
          * structured-output calls do not collide.
          */
         AgentTool soTool;
+
+        private Map<String, Object> structuredRegistration;
+
+        private boolean isStructuredTool(String name) {
+            return soTool != null && STRUCTURED_OUTPUT_TOOL_NAME.equals(name);
+        }
+
+        private Object permissionRegistration(Toolkit.ToolBindings bindings, String name) {
+            return isStructuredTool(name) ? structuredRegistration : bindings.registrationId(name);
+        }
 
         /** Set to {@code true} when the {@code generate_response} tool completes successfully. */
         boolean soCompleted;
@@ -3152,14 +3169,14 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                 + " state, or use an in-memory state store to begin clean.");
             }
 
-            Set<String> expectedIds =
-                    asking.stream()
-                            .map(ToolUseBlock::getId)
-                            .filter(Objects::nonNull)
-                            .collect(Collectors.toCollection(LinkedHashSet::new));
-
             Set<String> providedIds = new LinkedHashSet<>();
             List<ConfirmResult> normalized = new ArrayList<>();
+            Set<String> stale = new HashSet<>();
+            var bindings = activeToolkit.bindTools(asking, toolRequestConfig);
+            var requested =
+                    asking.stream()
+                            .collect(Collectors.toMap(ToolUseBlock::getId, Function.identity()));
+            var registrations = storedPermissionRegistrations();
 
             for (ConfirmResult result : results) {
                 if (result == null || result.getToolCall() == null) {
@@ -3175,12 +3192,23 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                     throw new IllegalStateException(
                             "Duplicate ConfirmResult for tool call ID: " + toolCallId);
                 }
-                if (!expectedIds.contains(toolCallId)) {
+                if (!requested.containsKey(toolCallId)) {
                     throw new IllegalStateException(
                             "ConfirmResult references non-ASKING tool call ID: "
                                     + toolCallId
                                     + ". Expected: "
-                                    + expectedIds);
+                                    + requested.keySet());
+                }
+                if (!Objects.equals(requested.get(toolCallId).getName(), toolCall.getName())) {
+                    throw new IllegalStateException(
+                            "ConfirmResult tool name does not match pending call: " + toolCallId);
+                }
+                if (result.isConfirmed()
+                        && !permissionRegistration(bindings, toolCall.getName())
+                                .equals(registrations.get(toolCallId))) {
+                    // A reconstructed or replaced registration cannot consume the old approval or
+                    // its rules.
+                    stale.add(toolCallId);
                 }
                 normalized.add(result);
             }
@@ -3193,7 +3221,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             publishEvent(new UserConfirmResultEvent(replyId, normalized));
             clearPendingRequestReplyId(Msg.METADATA_CONFIRM_REQUEST_REPLY_ID);
 
-            applyConfirmResults(normalized, replyId);
+            applyConfirmResults(normalized, replyId, stale);
         }
 
         /** Resolve the reply id for the pending HITL request stored on the last assistant message. */
@@ -3256,7 +3284,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
          *       tool-result event lifecycle.</li>
          * </ul>
          */
-        private void applyConfirmResults(List<ConfirmResult> results, String replyId) {
+        private void applyConfirmResults(
+                List<ConfirmResult> results, String replyId, Set<String> stale) {
             // Replace ASKING ToolUseBlocks with possibly-modified ones from the user, and
             // promote them to ALLOWED. Collect denied ones for separate handling.
             List<Map.Entry<ToolUseBlock, String>> deniedToolCalls = new ArrayList<>();
@@ -3266,7 +3295,11 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 if (target == null) {
                     continue;
                 }
-                if (r.isConfirmed()) {
+                if (stale.contains(target.getId())) {
+                    deniedToolCalls.add(
+                            Map.entry(
+                                    target, "Tool registration changed; request a new tool call"));
+                } else if (r.isConfirmed()) {
                     replacements.put(target.getId(), target.withState(ToolCallState.ALLOWED));
                     if (r.getRules() != null) {
                         List<PermissionRule> accepted = new ArrayList<>();
@@ -4713,6 +4746,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             // must not reach human confirmation — to the model it does not exist. Such calls
             // are resolved here with the executor gate's byte-identical not-found wording;
             // external (request-config) tools are caller-controlled and skip this gate.
+            actingBindings = activeToolkit.bindTools(toolCalls, toolRequestConfig);
             GrantPartition batch = partitionByGrant(toolCalls);
             List<ToolUseBlock> granted = batch.granted();
             List<Map.Entry<ToolUseBlock, ToolResultBlock>> ungranted = batch.ungranted();
@@ -4785,7 +4819,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                                     ? ToolCallState.ASKING
                                                     : ToolCallState.ALLOWED);
                                 }
-                                updateToolCallStates(stateUpdates);
+                                updateToolCallStates(granted, stateUpdates);
 
                                 if (pending.isEmpty()) {
                                     return runToolBatch(
@@ -5094,19 +5128,32 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             // for a session whose persisted context is empty, and reading the session's context
             // here would leave that session on the lightweight path where no rule is consulted.
             boolean useEngine = !permissionEngine.getContext().isTrivial();
+            var registrations = storedPermissionRegistrations();
             return Flux.fromIterable(toolCalls)
                     .concatMap(
                             use -> {
                                 if (plan.denied().contains(use.getId()))
                                     return Mono.just(
                                             new PermissionVerdict(use, PermissionBehavior.DENY));
+                                if (use.getState() == ToolCallState.ALLOWED) {
+                                    // Legacy state without a registration is not evidence of
+                                    // approval.
+                                    boolean same =
+                                            permissionRegistration(actingBindings, use.getName())
+                                                    .equals(registrations.get(use.getId()));
+                                    return Mono.just(
+                                            new PermissionVerdict(
+                                                    use,
+                                                    same
+                                                            ? PermissionBehavior.ALLOW
+                                                            : PermissionBehavior.DENY));
+                                }
                                 return evaluateOne(use, useEngine)
+                                        .defaultIfEmpty(
+                                                new PermissionVerdict(use, PermissionBehavior.DENY))
                                         .map(
                                                 verdict ->
                                                         plan.confirm().contains(use.getId())
-                                                                        && use.getState()
-                                                                                != ToolCallState
-                                                                                        .ALLOWED
                                                                         && verdict.behavior()
                                                                                 != PermissionBehavior
                                                                                         .DENY
@@ -5133,11 +5180,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         }
 
         private Mono<PermissionVerdict> evaluateOne(ToolUseBlock use, boolean useEngine) {
-            // Tools already promoted to ALLOWED by user confirmation skip the engine entirely.
-            if (use.getState() == ToolCallState.ALLOWED) {
-                return Mono.just(new PermissionVerdict(use, PermissionBehavior.ALLOW));
-            }
-            AgentTool tool = activeToolkit.getTool(use.getName(), toolRequestConfig);
+            AgentTool tool =
+                    isStructuredTool(use.getName()) ? soTool : actingBindings.tool(use.getName());
             if (!(tool instanceof ToolBase tb)) {
                 return Mono.just(new PermissionVerdict(use, PermissionBehavior.ALLOW));
             }
@@ -5183,21 +5227,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
          * @return the denial wording, or {@code null} when the call proceeds
          */
         private String grantDenialFor(ToolUseBlock use) {
-            // Same check as ToolExecutor's fromRequestConfig (overrides() is package-private
-            // there): a name shadowed by an external tool is caller-controlled, never
-            // grant-trimmed.
-            if (toolRequestConfig.externalTools().containsKey(use.getName())) {
-                return null;
-            }
-            CapabilitySurface surface = rc.get(CapabilitySurface.class);
-            if (surface == null) {
-                return null; // no surface on this path: unrestricted (trusted direct call)
-            }
-            AgentTool tool = activeToolkit.getTool(use.getName(), toolRequestConfig);
-            if (tool == null) {
-                return null; // unknown tool: the executor's not-found wording applies
-            }
-            if (surface.allowsTool(tool, activeToolkit.getToolGroupsOf(use.getName()))) {
+            if (actingBindings.isGranted(use.getName(), rc.get(CapabilitySurface.class))) {
                 return null;
             }
             log.warn(
@@ -5587,12 +5617,11 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                             && toolCalls.stream()
                                     .anyMatch(t -> STRUCTURED_OUTPUT_TOOL_NAME.equals(t.getName()));
             if (!hasStructured) {
-                return activeToolkit.callToolsWithCallback(
+                return actingBindings.callToolsWithCallback(
                         toolCalls,
                         toolExecutionConfig,
                         ReActAgent.this,
                         buildMergedRuntimeContext(rc),
-                        toolRequestConfig,
                         callback);
             }
 
@@ -5603,13 +5632,12 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             Mono<Map<String, ToolResultBlock>> regularResults =
                     regular.isEmpty()
                             ? Mono.just(Map.of())
-                            : activeToolkit
+                            : actingBindings
                                     .callToolsWithCallback(
                                             regular,
                                             toolExecutionConfig,
                                             ReActAgent.this,
                                             buildMergedRuntimeContext(rc),
-                                            toolRequestConfig,
                                             callback)
                                     .map(
                                             list -> {
@@ -6486,7 +6514,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
          * {@link ToolUseBlock} whose id matches the given map's key. Mirrors Python's
          * {@code _update_tool_call_state} but operates in bulk to minimise list rebuilds.
          */
-        private void updateToolCallStates(Map<String, ToolCallState> updates) {
+        private void updateToolCallStates(
+                List<ToolUseBlock> calls, Map<String, ToolCallState> updates) {
             if (updates == null || updates.isEmpty()) {
                 return;
             }
@@ -6495,13 +6524,31 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 return;
             }
             Map<String, ToolUseBlock> replacements = new HashMap<>();
-            for (ToolUseBlock toolUse : lastAssistant.getContentBlocks(ToolUseBlock.class)) {
+            Map<String, Object> registrations = new HashMap<>();
+            for (ToolUseBlock toolUse : calls) {
                 ToolCallState newState = updates.get(toolUse.getId());
                 if (newState != null) {
                     replacements.put(toolUse.getId(), toolUse.withState(newState));
+                    registrations.put(
+                            toolUse.getId(),
+                            permissionRegistration(actingBindings, toolUse.getName()));
                 }
             }
             MessageUtils.replaceToolUseBlocks(state.contextMutable(), replacements);
+            Msg updated = MessageUtils.lastAssistantMessage(state.contextMutable());
+            Map<String, Object> metadata = new HashMap<>(updated.getMetadata());
+            metadata.put(PERMISSION_REGISTRATIONS, registrations);
+            MessageUtils.replaceLastMessageByRole(
+                    state.contextMutable(), MsgRole.ASSISTANT, updated.withMetadata(metadata));
+        }
+
+        private Map<?, ?> storedPermissionRegistrations() {
+            Msg request = MessageUtils.lastAssistantMessage(state.contextMutable());
+            return request != null
+                            && request.getMetadata().get(PERMISSION_REGISTRATIONS)
+                                    instanceof Map<?, ?> registrations
+                    ? registrations
+                    : Map.of();
         }
 
         /** The ToolUseBlocks in the last assistant Msg that are in ASKING state (HITL pending). */
@@ -8448,7 +8495,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 }
                 for (Object toolObject : toolObjects) {
                     if (toolObject != null) {
-                        agentToolkit.registerTool(toolObject);
+                        agentToolkit.registerHookTool(toolObject);
                     }
                 }
             }

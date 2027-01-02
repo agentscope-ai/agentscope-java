@@ -375,8 +375,11 @@ class ToolGroupManager {
         if (toolName == null) {
             return false;
         }
-        Set<String> groups = tools.get(toolName);
-        if (groups == null || groups.isEmpty()) {
+        return hasActiveGroup(getGroupsOfTool(toolName), activeGroups);
+    }
+
+    boolean hasActiveGroup(Set<String> groups, Collection<String> activeGroups) {
+        if (groups.isEmpty()) {
             return true;
         }
         for (String g : groups) {

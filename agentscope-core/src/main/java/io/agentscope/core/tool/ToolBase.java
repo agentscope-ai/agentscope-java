@@ -23,6 +23,8 @@ import io.agentscope.core.permission.PermissionRule;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
@@ -79,6 +81,9 @@ public abstract class ToolBase implements AgentTool {
     /** Whether aggregate tool-result pruning may replace this tool's results (see AgentTool#isPrunable). */
     private final boolean prunable;
 
+    /** Tool-instance interceptors; compose with global and registration-level interceptors. */
+    private final List<ToolCallInterceptor> interceptors;
+
     /** Sensitive files; subclasses may replace this list to widen or narrow protection. */
     protected List<String> dangerousFiles = ToolDangerousPathConstants.DEFAULT_DANGEROUS_FILES;
 
@@ -102,7 +107,8 @@ public abstract class ToolBase implements AgentTool {
                 builder.returnDirect,
                 builder.system,
                 builder.evictable,
-                builder.prunable);
+                builder.prunable,
+                builder.interceptors);
         if (builder.dangerousFiles != null) {
             this.dangerousFiles = List.copyOf(builder.dangerousFiles);
         }
@@ -139,7 +145,8 @@ public abstract class ToolBase implements AgentTool {
                 false,
                 false,
                 true,
-                true);
+                true,
+                List.of());
     }
 
     private ToolBase(
@@ -156,7 +163,8 @@ public abstract class ToolBase implements AgentTool {
             boolean returnDirect,
             boolean system,
             boolean evictable,
-            boolean prunable) {
+            boolean prunable,
+            List<ToolCallInterceptor> interceptors) {
         this.name = Objects.requireNonNull(name, "name must not be null");
         this.description = Objects.requireNonNull(description, "description must not be null");
         this.title = title;
@@ -171,6 +179,7 @@ public abstract class ToolBase implements AgentTool {
         this.system = system;
         this.evictable = evictable;
         this.prunable = prunable;
+        this.interceptors = interceptors != null ? List.copyOf(interceptors) : List.of();
         if (mcp && (mcpName == null || mcpName.isBlank())) {
             throw new IllegalArgumentException("mcpName is required when mcp is true");
         }
@@ -252,6 +261,11 @@ public abstract class ToolBase implements AgentTool {
     @Override
     public final boolean isPrunable() {
         return prunable;
+    }
+
+    @Override
+    public final List<ToolCallInterceptor> getInterceptors() {
+        return interceptors;
     }
 
     /**
@@ -377,6 +391,7 @@ public abstract class ToolBase implements AgentTool {
         private boolean system = false;
         private boolean evictable = true;
         private boolean prunable = true;
+        private List<ToolCallInterceptor> interceptors = List.of();
         private List<String> dangerousFiles;
         private List<String> dangerousDirectories;
 
@@ -465,6 +480,30 @@ public abstract class ToolBase implements AgentTool {
          */
         public Builder prunable(boolean prunable) {
             this.prunable = prunable;
+            return this;
+        }
+
+        /**
+         * Appends tool-instance {@link ToolCallInterceptor}s. May be called repeatedly.
+         *
+         * @param interceptors interceptors to append (none may be null)
+         * @return This builder for method chaining
+         */
+        public Builder interceptor(ToolCallInterceptor... interceptors) {
+            List<ToolCallInterceptor> appended = new ArrayList<>(this.interceptors);
+            appended.addAll(Arrays.asList(interceptors));
+            this.interceptors = appended;
+            return this;
+        }
+
+        /**
+         * Sets the tool-instance interceptors, replacing previously appended ones.
+         *
+         * @param interceptors interceptors to set, or {@code null} to clear
+         * @return This builder for method chaining
+         */
+        public Builder interceptors(List<ToolCallInterceptor> interceptors) {
+            this.interceptors = interceptors != null ? interceptors : List.of();
             return this;
         }
 
