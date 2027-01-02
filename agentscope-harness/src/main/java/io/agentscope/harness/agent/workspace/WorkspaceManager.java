@@ -42,6 +42,7 @@ import io.agentscope.harness.agent.filesystem.model.WriteResult;
 import io.agentscope.harness.agent.filesystem.remote.RemoteFilesystem;
 import io.agentscope.harness.agent.filesystem.remote.store.NamespaceFactory;
 import io.agentscope.harness.agent.filesystem.sandbox.SandboxBackedFilesystem;
+import io.agentscope.harness.agent.sandbox.SandboxException;
 import io.agentscope.harness.agent.subagent.task.TaskRecord;
 import io.agentscope.harness.agent.subagent.task.TaskStatus;
 import java.io.IOException;
@@ -1118,7 +1119,14 @@ public class WorkspaceManager implements AutoCloseable {
         if (filesystem == null) {
             return "";
         }
-        ReadResult r = filesystem.read(rc, filePath, 0, 0);
+        ReadResult r;
+        try {
+            r = filesystem.read(rc, filePath, 0, 0);
+        } catch (SandboxException.SandboxConfigurationException e) {
+            // No sandbox leased yet (e.g. build time): read as empty so the host copy is used.
+            log.debug("Sandbox read of {} unavailable: {}", filePath, e.getMessage());
+            return "";
+        }
         if (!r.isSuccess() || r.fileData() == null) {
             return "";
         }

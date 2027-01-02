@@ -21,6 +21,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.agentscope.harness.agent.filesystem.sandbox.SandboxBackedFilesystem;
 import io.agentscope.harness.agent.workspace.WorkspaceConstants;
 import io.agentscope.harness.agent.workspace.WorkspaceManager;
 import java.nio.file.Files;
@@ -55,6 +56,16 @@ class ToolsConfigLoaderTest {
         WorkspaceManager wsm = new WorkspaceManager(workspace);
         // Must NOT throw — falls back to default toolkit.
         assertTrue(ToolsConfigLoader.load(wsm).isEmpty());
+    }
+
+    @Test
+    void load_fallsBackToHostCopy_whenSandboxNotYetLeased() throws Exception {
+        // Build time: the sandbox filesystem has no active lease and throws on read (#5100).
+        Files.writeString(
+                workspace.resolve(WorkspaceConstants.TOOLS_JSON), "{\"deny\": [\"execute\"]}");
+        WorkspaceManager wsm = new WorkspaceManager(workspace, new SandboxBackedFilesystem());
+        ToolsConfig cfg = ToolsConfigLoader.load(wsm).orElseThrow();
+        assertEquals("execute", cfg.getDeny().get(0));
     }
 
     @Test
