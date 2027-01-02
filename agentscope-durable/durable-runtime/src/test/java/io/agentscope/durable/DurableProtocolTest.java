@@ -33,6 +33,7 @@ import io.agentscope.durable.DurableTypes.SessionKey;
 import io.agentscope.durable.DurableTypes.ThreadBinding;
 import io.agentscope.durable.DurableTypes.ThreadKey;
 import io.agentscope.durable.DurableTypes.ThreadSpec;
+import io.agentscope.durable.DurableTypes.ToolCall;
 import java.net.URL;
 import java.net.URLClassLoader;
 import java.nio.charset.StandardCharsets;
@@ -332,6 +333,22 @@ class DurableProtocolTest {
             assertThrows(
                     DurableException.class,
                     () -> DurableProtocol.validate("recovery", contradictory));
+        }
+    }
+
+    @Test
+    void providerCallIdLimitsDoNotRelaxControlIds() {
+        String limit = "😀".repeat(256);
+        var args = DurableJson.value(Map.of());
+        var thread = new ThreadKey(new SessionKey("tenant", "session"), "main");
+        var call = new ToolCall(limit, "hands", "job", args);
+        assertThrows(
+                DurableException.class, () -> new ExecutionRequest(limit, thread, "turn", call));
+        for (String invalid : List.of(limit + "x", " ")) {
+            assertThrows(DurableException.class, () -> new ToolCall(invalid, "hands", "job", args));
+            assertThrows(
+                    DurableException.class,
+                    () -> new ToolCall("child", "hands", "job", args, null, null, null, invalid));
         }
     }
 

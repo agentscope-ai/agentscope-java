@@ -100,6 +100,7 @@ import io.agentscope.durable.DurableTypes.Lease;
 import io.agentscope.durable.DurableTypes.LiveEvent;
 import io.agentscope.durable.DurableTypes.ModelObservation;
 import io.agentscope.durable.DurableTypes.ModelStatus;
+import io.agentscope.durable.DurableTypes.PublicEvent;
 import io.agentscope.durable.DurableTypes.RecoveryPolicy;
 import io.agentscope.durable.DurableTypes.RunStatus;
 import io.agentscope.durable.DurableTypes.RunView;
@@ -183,6 +184,7 @@ class AgentScopeAdapterTest {
     static final class ScriptedModel implements Model {
         final List<List<Msg>> inputs = new CopyOnWriteArrayList<>();
         final boolean tool;
+        final String callId;
 
         final Map<String, Object> arguments;
 
@@ -191,6 +193,11 @@ class AgentScopeAdapterTest {
         }
 
         ScriptedModel(boolean tool, Map<String, Object> arguments) {
+            this(tool, arguments, "call-1");
+        }
+
+        ScriptedModel(boolean tool, Map<String, Object> arguments, String callId) {
+            this.callId = callId;
             this.tool = tool;
             this.arguments = arguments;
         }
@@ -209,7 +216,7 @@ class AgentScopeAdapterTest {
                                             m.getContentBlocks(ToolResultBlock.class).stream()
                                                     .anyMatch(
                                                             r ->
-                                                                    "call-1".equals(r.getId())
+                                                                    callId.equals(r.getId())
                                                                             && !r.isSuspended()));
             return Flux.just(
                     ChatResponse.builder()
@@ -217,7 +224,7 @@ class AgentScopeAdapterTest {
                                     tool && !applied
                                             ? List.of(
                                                     ToolUseBlock.builder()
-                                                            .id("call-1")
+                                                            .id(callId)
                                                             .name("job")
                                                             .input(arguments)
                                                             .build())
@@ -3150,7 +3157,8 @@ class AgentScopeAdapterTest {
     @Test
     void timedOutToolCommitsChildIntentAndConsumesItsResultAcrossOwners()
             throws InterruptedException {
-        var model = new ScriptedModel(true);
+        String parentCallId = "😀".repeat(256);
+        var model = new ScriptedModel(true, Map.of("value", 7), parentCallId);
         var schema =
                 ToolSchema.builder()
                         .name("job")
@@ -3217,6 +3225,7 @@ class AgentScopeAdapterTest {
 
                     public ExecutionResult startExecution(ExecutionRequest request) {
                         lookup.verify(request);
+                        assertEquals(parentCallId, request.call().parentCallId());
                         assertEquals("R42", request.call().arguments().required("order").asText());
                         starts.incrementAndGet();
                         return new ExecutionResult(
@@ -3258,7 +3267,7 @@ class AgentScopeAdapterTest {
                 assertEquals(0, starts.get());
                 assertTrue(
                         turn.taskGraph().tools().stream()
-                                .anyMatch(child -> "call-1".equals(child.parentCallId())));
+                                .anyMatch(child -> parentCallId.equals(child.parentCallId())));
             }
             try (var replacement = runtime(backend, adapter, executor)) {
                 var turn = replacement.getSession(key).getTurn(turnId);
@@ -4138,6 +4147,22 @@ class AgentScopeAdapterTest {
 
     @Test
     void mixedApprovalAndHandsCompletionJoinInTheOriginalModelOrderAfterTakeover() {
+        String prefix = "😀".repeat(255);
+        String deniedId = prefix + "b";
+        String approvedId = prefix + "c";
+        // Even a literal provider ID that looks like the compact suffix has its own approval.
+        String shortId = DurableJson.hash(approvedId);
+        var callIds = List.of(shortId, deniedId, approvedId);
+        var calls =
+                callIds.stream()
+                        .<ContentBlock>map(
+                                id ->
+                                        ToolUseBlock.builder()
+                                                .id(id)
+                                                .name("job")
+                                                .input(Map.of("value", callIds.indexOf(id)))
+                                                .build())
+                        .toList();
         var inputs = new ArrayList<List<Msg>>();
         var submitted = new ArrayList<ExecutionRequest>();
         Executor executor =
@@ -4184,25 +4209,7 @@ class AgentScopeAdapterTest {
                                                                     .build()))
                                             .build());
                         }
-                        return Flux.just(
-                                ChatResponse.builder()
-                                        .content(
-                                                List.of("a", "b", "c").stream()
-                                                        .<ContentBlock>map(
-                                                                id ->
-                                                                        ToolUseBlock.builder()
-                                                                                .id(id)
-                                                                                .name("job")
-                                                                                .input(
-                                                                                        Map.of(
-                                                                                                "value",
-                                                                                                id
-                                                                                                                .charAt(
-                                                                                                                        0)
-                                                                                                        - 'a'))
-                                                                                .build())
-                                                        .toList())
-                                        .build());
+                        return Flux.just(ChatResponse.builder().content(calls).build());
                     }
                 };
         var adapter = adapter(model, PermissionMode.DEFAULT, Map.of("job", "jobs"));
@@ -4226,7 +4233,7 @@ class AgentScopeAdapterTest {
                                                                 .asInt(),
                                                 interaction -> interaction.id()));
                 assertEquals(Set.of(0, 1, 2), pending.keySet());
-                var awaiting = turn.getToolCall("b");
+                var awaiting = turn.getToolCall(deniedId);
                 assertEquals(ToolExecutionStatus.WAITING, awaiting.status());
                 assertEquals("confirmation", awaiting.reason());
                 assertNull(awaiting.executionId());
@@ -4259,11 +4266,11 @@ class AgentScopeAdapterTest {
                                     Collectors.toMap(
                                             request -> request.call().callId(),
                                             request -> request));
-            assertEquals(Set.of("a", "c"), tools.keySet());
-            assertEquals(0, tools.get("a").call().arguments().path("value").asInt());
-            assertEquals(2, tools.get("c").call().arguments().path("value").asInt());
-            String a = tools.get("a").executionId();
-            String c = tools.get("c").executionId();
+            assertEquals(Set.of(shortId, approvedId), tools.keySet());
+            assertEquals(0, tools.get(shortId).call().arguments().path("value").asInt());
+            assertEquals(2, tools.get(approvedId).call().arguments().path("value").asInt());
+            String a = tools.get(shortId).executionId();
+            String c = tools.get(approvedId).executionId();
             backend.acceptResult(
                     thread,
                     c,
@@ -4283,13 +4290,13 @@ class AgentScopeAdapterTest {
                 replacement.tick(thread);
                 assertNull(replacement.lastFailure(thread));
                 assertEquals(TurnStatus.SUCCEEDED, turn.status().status());
-                var denied = turn.getToolCall("b");
+                var denied = turn.getToolCall(deniedId);
                 assertEquals(ToolExecutionStatus.DENIED, denied.status());
                 assertTrue(denied.applied());
                 assertNull(denied.executionId());
                 assertNotNull(denied.appliedAt());
                 var completed = turn.getToolExecution(a);
-                assertEquals(completed, turn.getToolCall("a"));
+                assertEquals(completed, turn.getToolCall(shortId));
                 assertEquals(ToolExecutionStatus.SUCCEEDED, completed.status());
                 assertTrue(completed.applied());
                 assertNotNull(completed.origin());
@@ -4310,8 +4317,7 @@ class AgentScopeAdapterTest {
                                                     .getContentBlocks(ToolResultBlock.class)
                                                     .stream())
                             .toList();
-            assertEquals(
-                    List.of("a", "b", "c"), ordered.stream().map(ToolResultBlock::getId).toList());
+            assertEquals(callIds, ordered.stream().map(ToolResultBlock::getId).toList());
             assertEquals(1, messages.size());
             assertEquals(
                     List.of(ToolResultState.SUCCESS, ToolResultState.DENIED, ToolResultState.ERROR),
@@ -4673,6 +4679,269 @@ class AgentScopeAdapterTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void manualResultAfterApprovalSurvivesReopen(boolean allowed) {
+        String callId = "call-1";
+        var model = new ScriptedModel(true);
+        var adapter = adapter(model, PermissionMode.DEFAULT, Map.of());
+        var thread = new ThreadKey(key, "main");
+        var db = directory.resolve("manual-approval");
+        String turnId;
+        String approvalId;
+        try (var backend = LocalBackend.open(db);
+                var host = runtime(backend, adapter, null)) {
+            var turn = host.createSession(key, "agent").submit("start", "run");
+            turnId = turn.turnId();
+            host.tick(thread);
+            var approval = turn.answerableInteractions().get(0);
+            assertEquals("confirmation", approval.kind());
+            assertEquals(callId, approval.requestId());
+            approvalId = approval.id();
+            turn.respond("decision", approvalId, allowed);
+        }
+        try (var backend = LocalBackend.open(db);
+                var host = runtime(backend, adapter, null)) {
+            var turn = host.getSession(key).getTurn(turnId);
+            host.tick(thread);
+            var decisions =
+                    backend.events(key, null, 500).events().stream()
+                            .filter(e -> e.type().equals("confirmation.applied"))
+                            .toList();
+            assertEquals(1, decisions.size());
+            assertEquals(approvalId, decisions.get(0).data().required("interactionId").asText());
+            assertEquals(allowed, decisions.get(0).data().required("allowed").asBoolean());
+            if (allowed) {
+                assertEquals(TurnStatus.WAITING, turn.status().status());
+                var result = turn.pendingInteractions().get(0);
+                assertEquals("external_execution", result.kind());
+                assertEquals(callId, result.requestId());
+                assertNotEquals(approvalId, result.id());
+                assertEquals(List.of(result), turn.answerableInteractions());
+                turn.respond("decision", approvalId, true);
+                assertThrows(DurableException.class, () -> turn.respond("late", approvalId, false));
+                assertEquals(List.of(result), turn.answerableInteractions());
+                var value =
+                        new DurableMessages.ToolResponse(
+                                false, List.of(new DurableMessages.Text("operator output")));
+                var receipt = turn.respondTool("result", result.id(), value);
+                assertEquals(receipt, turn.respondTool("result", result.id(), value));
+                assertTrue(turn.answerableInteractions().isEmpty());
+            } else {
+                assertEquals(TurnStatus.SUCCEEDED, turn.status().status());
+                assertTrue(turn.pendingInteractions().isEmpty());
+            }
+        }
+        try (var backend = LocalBackend.open(db);
+                var host = runtime(backend, adapter, null)) {
+            var turn = host.getSession(key).getTurn(turnId);
+            host.tick(thread);
+            assertEquals(TurnStatus.SUCCEEDED, turn.status().status(), turn.status().error());
+            assertTrue(turn.pendingInteractions().isEmpty());
+            assertEquals(
+                    "resolved",
+                    backend.snapshot(key)
+                            .projection()
+                            .path("interactions")
+                            .required(approvalId)
+                            .required("status")
+                            .asText());
+            var results =
+                    model.inputs.get(model.inputs.size() - 1).stream()
+                            .flatMap(m -> m.getContentBlocks(ToolResultBlock.class).stream())
+                            .toList();
+            assertEquals(1, results.size());
+            assertEquals(callId, results.get(0).getId());
+            if (allowed)
+                assertEquals(
+                        "operator output",
+                        ((TextBlock) results.get(0).getOutput().get(0)).getText());
+            else assertEquals(ToolExecutionStatus.DENIED, turn.getToolCall(callId).status());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {5, 200, 256})
+    void fullLengthResponseIdsSurviveApplicationAndWithdrawal(int length) {
+        var adapter = adapter(new ScriptedModel(true), PermissionMode.DEFAULT, Map.of());
+        var thread = new ThreadKey(key, "main");
+        var db = directory.resolve("response-ids");
+        String base = "r".repeat(length - 1);
+        String drop = base + "a";
+        String keep = base + "b";
+        String turnId;
+        String target;
+        try (var backend = LocalBackend.open(db);
+                var host = runtime(backend, adapter, null)) {
+            var turn = host.createSession(key, "agent").submit("start", "run");
+            turnId = turn.turnId();
+            host.tick(thread);
+            target = turn.answerableInteractions().get(0).id();
+            turn.respond(drop, target, true);
+            turn.withdraw("withdraw", drop);
+            turn.respond(keep, target, false);
+            host.tick(thread);
+            assertEquals(TurnStatus.SUCCEEDED, turn.status().status(), turn.status().error());
+        }
+        try (var backend = LocalBackend.open(db);
+                var host = runtime(backend, adapter, null)) {
+            var turn = host.getSession(key).getTurn(turnId);
+            assertEquals(drop, turn.respond(drop, target, true).requestId());
+            turn.withdraw("withdraw", drop);
+            assertEquals(keep, turn.respond(keep, target, false).requestId());
+            var events =
+                    backend.events(key, null, 500).events().stream()
+                            .filter(e -> e.type().startsWith("signal."))
+                            .toList();
+            assertEquals(
+                    List.of(drop, drop, keep, keep),
+                    events.stream().map(e -> e.data().required("signalId").asText()).toList());
+            assertEquals(
+                    List.of(
+                            "signal.accepted",
+                            "signal.withdrawn",
+                            "signal.accepted",
+                            "signal.applied"),
+                    events.stream().map(e -> e.type()).toList());
+            assertEquals(4L, events.stream().map(e -> e.eventId()).distinct().count());
+            var prefixes = List.of("signal:", "withdraw:", "signal:", "signal-applied:");
+            for (int i = 0; i < events.size(); i++) {
+                var event = events.get(i);
+                String literal =
+                        prefixes.get(i) + turnId + ":" + event.data().get("signalId").asText();
+                if (literal.length() <= 256) assertEquals(literal, event.eventId());
+                assertTrue(event.eventId().length() <= 256);
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {128, 129})
+    void respondsToReopenedLiteralUnicodeProjection(int count) {
+        String callId = "😀".repeat(count);
+        String literal = "interaction:" + callId;
+        String publicKey = "interaction-ref:" + DurableJson.hash(callId);
+        var model = new ScriptedModel(true, Map.of("value", 7), callId);
+        var adapter = adapter(model, PermissionMode.DEFAULT, Map.of());
+        var thread = new ThreadKey(key, "main");
+        var db = directory.resolve("literal-key");
+        String turnId;
+        String target;
+        try (var backend = LocalBackend.open(db)) {
+            var oldWriter = spy(backend);
+            doAnswer(
+                            invocation -> {
+                                Commit command = invocation.getArgument(1);
+                                // The old writer persisted the native request and its literal
+                                // public key together.
+                                for (var e : command.events()) {
+                                    if (e.type().equals("interaction.requested"))
+                                        ((com.fasterxml.jackson.databind.node.ObjectNode) e.data())
+                                                .put("key", literal);
+                                }
+                                return invocation.callRealMethod();
+                            })
+                    .when(oldWriter)
+                    .commit(any(), any());
+            try (var host = runtime(oldWriter, adapter, null)) {
+                var turn = host.createSession(key, "agent").submit("start", "run");
+                turnId = turn.turnId();
+                try (var stream = turn.streamEvents(EventStreamOptions.builder().build())) {
+                    var live = new ArrayList<PublicEvent>();
+                    var poller = stream.poller(live::add, () -> {});
+                    poller.poll();
+                    host.tick(thread);
+                    poller.poll();
+                    var request =
+                            live.stream()
+                                    .filter(e -> e.type().equals("interaction.requested"))
+                                    .findFirst()
+                                    .orElseThrow();
+                    target = request.data().required("id").asText();
+                    assertEquals(callId, request.data().required("requestId").asText());
+                    assertEquals(publicKey, request.data().required("key").asText());
+                }
+            }
+        }
+        try (var backend = LocalBackend.open(db);
+                var host = runtime(backend, adapter, null)) {
+            var turn = host.getSession(key).getTurn(turnId);
+            var approval = turn.answerableInteractions().get(0);
+            assertEquals(callId, approval.requestId());
+            assertEquals(target, approval.id());
+            assertEquals(publicKey, approval.key());
+            assertEquals(
+                    publicKey,
+                    turn.snapshot()
+                            .projection()
+                            .required("interactions")
+                            .required(target)
+                            .required("key")
+                            .asText());
+            turn.respond("first", target, true);
+            assertTrue(turn.answerableInteractions().isEmpty());
+            turn.withdraw("revoke", "first");
+            assertEquals(List.of(approval), turn.answerableInteractions());
+            var receipt = turn.respond("answer", target, false);
+            assertEquals(receipt, turn.respond("answer", target, false));
+            var snapshot = backend.snapshot(key);
+            var replay = new EventProjection(key);
+            backend.events(key, null, 500).events().forEach(replay::accept);
+            assertEquals(
+                    snapshot.projection().required("interactions"),
+                    replay.value().required("interactions"));
+            var signals = snapshot.projection().required("signals");
+            assertEquals(signals, replay.value().required("signals"));
+            for (String id : List.of("first", "answer")) {
+                var signal = signals.required(DurableJson.hash(List.of(turnId, id)));
+                assertEquals(publicKey, signal.required("key").asText());
+                assertEquals(
+                        id.equals("first") ? "withdrawn" : "accepted",
+                        signal.required("status").asText());
+            }
+        }
+        // Public reads and responses do not migrate the stored projection or the committed event.
+        try (var records = JdbcRecordStore.sqlite(db.resolve("durable.db"))) {
+            records.snapshot(
+                    thread.storageKey(),
+                    tx -> {
+                        var view =
+                                tx.parts("interaction-view:", null, 1)
+                                        .get(0)
+                                        .value()
+                                        .required("value");
+                        assertEquals(literal, view.required("key").asText());
+                        var event =
+                                tx.parts("event:", null, 500).stream()
+                                        .map(part -> part.value())
+                                        .filter(
+                                                e ->
+                                                        e.path("type")
+                                                                .asText()
+                                                                .equals("interaction.requested"))
+                                        .findFirst()
+                                        .orElseThrow();
+                        assertEquals(literal, event.required("data").required("key").asText());
+                        return null;
+                    });
+        }
+        try (var backend = LocalBackend.open(db);
+                var host = runtime(backend, adapter, null)) {
+            var turn = host.getSession(key).getTurn(turnId);
+            assertTrue(turn.answerableInteractions().isEmpty());
+            host.tick(thread);
+            assertEquals(TurnStatus.SUCCEEDED, turn.status().status(), turn.status().error());
+            var results =
+                    model.inputs.get(model.inputs.size() - 1).stream()
+                            .flatMap(m -> m.getContentBlocks(ToolResultBlock.class).stream())
+                            .toList();
+            assertEquals(1, results.size());
+            assertEquals(callId, results.get(0).getId());
+            assertEquals(ToolResultState.DENIED, results.get(0).getState());
+            assertEquals(ToolExecutionStatus.DENIED, turn.getToolCall(callId).status());
+        }
+    }
+
     @Test
     void confirmationIsDurableAndDoesNotBypassNativePermissions() throws Exception {
         var backend =
@@ -5008,7 +5277,8 @@ class AgentScopeAdapterTest {
 
     private void verifyNativeToolReconciliation(boolean cancel) {
         var calls = new AtomicInteger();
-        var model = new ScriptedModel(true);
+        String callId = "😀".repeat(256);
+        var model = new ScriptedModel(true, Map.of("value", 7), callId);
         var adapter =
                 AgentScopeAdapter.forReAct(
                         binding -> {
@@ -5054,7 +5324,7 @@ class AgentScopeAdapterTest {
                             "audit://verified",
                             List.of(
                                     ToolResultBlock.text("verified output")
-                                            .withIdAndName("call-1", "job")
+                                            .withIdAndName(callId, "job")
                                             .withState(ToolResultState.SUCCESS)));
             try (var first = runtime(backend, adapter, null)) {
                 var session = first.createSession(key, "agent");
@@ -5069,13 +5339,13 @@ class AgentScopeAdapterTest {
                 first.tick(thread);
                 assertNull(first.lastFailure(thread));
                 assertEquals(TurnStatus.WAITING, turn.status().status());
-                assertEquals(ToolExecutionStatus.UNKNOWN, turn.getToolCall("call-1").status());
+                assertEquals(ToolExecutionStatus.UNKNOWN, turn.getToolCall(callId).status());
                 assertEquals(
                         List.of(
                                 new TurnBlocker(
-                                        BlockerKind.NATIVE_TOOL_RECONCILIATION, "call-1", null)),
+                                        BlockerKind.NATIVE_TOOL_RECONCILIATION, callId, null)),
                         turn.progress().blockers());
-                assertFalse(turn.getToolCall("call-1").applied());
+                assertFalse(turn.getToolCall(callId).applied());
                 assertEquals(1, model.inputs.size());
                 if (cancel) turn.cancel("cancel");
             }
@@ -5101,7 +5371,7 @@ class AgentScopeAdapterTest {
                 replacement.tick(thread);
                 assertEquals(parked, original.status().status());
                 assertTrue(backend.pendingDispatch(thread).isEmpty());
-                assertEquals(ToolExecutionStatus.UNKNOWN, original.getToolCall("call-1").status());
+                assertEquals(ToolExecutionStatus.UNKNOWN, original.getToolCall(callId).status());
                 confirmed.submit(backend, thread, turnId);
                 confirmed.submit(backend, thread, turnId);
                 replacement.tick(thread);
@@ -5109,9 +5379,8 @@ class AgentScopeAdapterTest {
                 assertEquals(
                         cancel ? TurnStatus.CANCELLED : TurnStatus.SUCCEEDED,
                         original.status().status());
-                assertEquals(
-                        ToolExecutionStatus.SUCCEEDED, original.getToolCall("call-1").status());
-                assertTrue(original.getToolCall("call-1").applied());
+                assertEquals(ToolExecutionStatus.SUCCEEDED, original.getToolCall(callId).status());
+                assertTrue(original.getToolCall(callId).applied());
                 assertEquals(cancel ? 1 : 2, model.inputs.size());
                 confirmed.submit(backend, thread, turnId);
                 assertEquals(
@@ -5128,7 +5397,7 @@ class AgentScopeAdapterTest {
                                                 message
                                                         .getContentBlocks(ToolResultBlock.class)
                                                         .stream())
-                                .filter(block -> block.getId().equals("call-1"))
+                                .filter(block -> block.getId().equals(callId))
                                 .toList();
                 assertEquals(1, supplied.size());
                 assertEquals(

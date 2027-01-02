@@ -447,7 +447,43 @@ public final class DurableTypes {
             String kind,
             String status,
             boolean automatic,
-            JsonNode call) {}
+            JsonNode call) {
+        private static final String SIGNAL_PREFIX = "interaction:";
+        private static final String COMPACT_SIGNAL_PREFIX = "interaction-ref:";
+
+        /** Derive the internal wait/signal key while preserving the native request ID. */
+        public static String signalKey(String requestId) {
+            DurableJson.providerCallId(requestId);
+            if (requestId.length() <= DurableJson.MAX_TEXT_LENGTH - SIGNAL_PREFIX.length())
+                return SIGNAL_PREFIX + requestId;
+            // A separate prefix keeps compact keys distinct from every literal short ID.
+            return COMPACT_SIGNAL_PREFIX + DurableJson.hash(requestId);
+        }
+
+        /** The scoped result ID is a digest of the Turn, provider call and interaction kind. */
+        public static String resultSignalKey(String resultInteractionId) {
+            return COMPACT_SIGNAL_PREFIX + resultInteractionId;
+        }
+
+        /** Older projections can hold a literal key that only fits the JSON code-point limit. */
+        static String effectiveSignalKey(JsonNode interaction) {
+            String key = interaction.required("key").asText();
+            return key.length() > DurableJson.MAX_TEXT_LENGTH && key.startsWith(SIGNAL_PREFIX)
+                    ? signalKey(interaction.required("requestId").asText())
+                    : key;
+        }
+
+        /** Expose the response signal's key without rewriting the stored interaction. */
+        static JsonNode publicView(JsonNode interaction) {
+            String key = effectiveSignalKey(interaction);
+            if (key.equals(interaction.required("key").asText())) return interaction;
+            return ((ObjectNode) interaction).deepCopy().put("key", key);
+        }
+
+        static boolean isSignalKey(String key) {
+            return key.startsWith(SIGNAL_PREFIX) || key.startsWith(COMPACT_SIGNAL_PREFIX);
+        }
+    }
 
     public enum ControlKind {
         STEER,
@@ -578,7 +614,9 @@ public final class DurableTypes {
             DurableJson.text(key, "wait key");
             if (deadline < 0) throw new IllegalArgumentException("Negative deadline");
             targets = targets == null ? List.of() : List.copyOf(targets);
-            targets.forEach(target -> DurableJson.text(target, "wait target"));
+            if (NATIVE_TOOL_RECONCILIATION.equals(key))
+                targets.forEach(DurableJson::providerCallId);
+            else targets.forEach(target -> DurableJson.text(target, "wait target"));
         }
     }
 
@@ -662,13 +700,13 @@ public final class DurableTypes {
 
         public ToolCall {
             if (parentCallId != null) {
-                DurableJson.text(parentCallId, "parent call ID");
+                DurableJson.providerCallId(parentCallId);
                 if (parentCallId.equals(callId))
                     throw new IllegalArgumentException("A tool cannot own itself");
             }
             if (binding != null && !binding.matches("[a-f0-9]{64}"))
                 throw new IllegalArgumentException("Invalid tool binding digest");
-            DurableJson.text(callId, "callId");
+            DurableJson.providerCallId(callId);
             DurableJson.text(executor, "executor");
             DurableJson.text(name, "tool name");
             arguments = DurableJson.copy(arguments);
@@ -960,6 +998,27 @@ public final class DurableTypes {
         public PublicEvent {
             if (occurredAt < 0) throw new IllegalArgumentException("Negative event timestamp");
         }
+
+        PublicEvent publicView() {
+            if (!"interaction.requested".equals(type) && !"interaction.resolved".equals(type))
+                return this;
+            var view = Interaction.publicView(data);
+            return view == data
+                    ? this
+                    : new PublicEvent(
+                            schemaVersion,
+                            eventId,
+                            session,
+                            threadId,
+                            turnId,
+                            runId,
+                            stepId,
+                            sequence,
+                            cursor,
+                            occurredAt,
+                            type,
+                            view);
+        }
     }
 
     /**
@@ -1017,7 +1076,11 @@ public final class DurableTypes {
             String cursor,
             String highWatermark,
             String scannedSequence,
-            String highWatermarkSequence) {}
+            String highWatermarkSequence) {
+        public EventPage {
+            events = events.stream().map(PublicEvent::publicView).toList();
+        }
+    }
 
     /** A selection within one Session's committed stream, retaining its original cursor. */
     public record EventFilter(String threadId, String turnId, String runId) {
@@ -1174,7 +1237,7 @@ public final class DurableTypes {
     public record PhaseChanges(Map<String, ToolPhase> tools, List<ThreadState.Write> state) {
         public PhaseChanges {
             tools = Map.copyOf(tools);
-            tools.keySet().forEach(id -> DurableJson.text(id, "call ID"));
+            tools.keySet().forEach(DurableJson::providerCallId);
             state = List.copyOf(state);
             if (state.stream().map(ThreadState.Write::name).distinct().count() != state.size())
                 throw new IllegalArgumentException("Duplicate state write");

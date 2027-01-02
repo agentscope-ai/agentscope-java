@@ -33,6 +33,8 @@ import org.erdtman.jcs.JsonCanonicalizer;
 
 /** JSON values are copied at durable boundaries; digests use RFC 8785. */
 public final class DurableJson {
+    static final int MAX_TEXT_LENGTH = 256;
+
     private static final ObjectMapper MAPPER =
             new ObjectMapper(
                             JsonFactory.builder()
@@ -112,8 +114,19 @@ public final class DurableJson {
         }
     }
 
+    /** Provider tool call IDs follow the JSON Schema string length in Unicode code points. */
+    public static String providerCallId(String value) {
+        if (value == null
+                || value.isBlank()
+                || value.codePointCount(0, value.length()) > MAX_TEXT_LENGTH)
+            throw new DurableException(
+                    DurableException.Code.INVALID,
+                    "Provider callId must contain 1..256 code points");
+        return value;
+    }
+
     public static String text(String value, String name) {
-        if (value == null || value.isBlank() || value.length() > 256)
+        if (value == null || value.isBlank() || value.length() > MAX_TEXT_LENGTH)
             throw new DurableException(
                     DurableException.Code.INVALID, name + " must contain 1..256 characters");
         return value;

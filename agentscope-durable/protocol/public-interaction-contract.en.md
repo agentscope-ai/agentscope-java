@@ -21,6 +21,11 @@ but operation scope, state conditions, identities, idempotency, events and error
   Pause persists intent; PAUSED confirms a safe boundary. Resume requires the observed revision.
 - requestId identifies admission/control. turnId/runId/stepId/messageId/eventId/interactionId/executionId
   have distinct scopes and are not interchangeable.
+- The Java backend accepts nonblank namespace, sessionId, threadId and requestId values up to
+  256 UTF-16 code units. A supplementary character takes two units. For example, 128 emoji
+  fit exactly. Appending one ASCII character exceeds the Java limit even though JSON Schema's
+  `maxLength` counts Unicode code points. Provider tool `callId` and `parentCallId` instead
+  follow the schema: up to 256 Unicode code points, including supplementary characters.
 - Session idle is derived from queue/Turn state. QUEUED/RUNNING/WAITING/PAUSING/PAUSED/CANCELLING are nonterminal;
   SUCCEEDED/FAILED/CANCELLED/CONVERTED are terminal. TurnView.output is public JSON; AgentScope returns Message.
 - DurableRuntime is Java's sole assembly, business-operation and lifecycle entry. It creates, gets
@@ -145,6 +150,18 @@ response with a different requestId also conflicts until the first is validly wi
 User responses cannot overwrite automatic Worker results. Clients do not assemble internal
 signal keys: Control.requestId is signalId; Interaction.id is the response target;
 Interaction.requestId identifies the native request.
+When AgentScope records a tool interaction, it preserves the provider's call ID in
+`Interaction.requestId` and writes a compact wait key if the literal key would exceed
+256 UTF-16 code units. A manual result requested after approval has its own interaction `id`
+and wait key for the same call. Within a Turn, compare `Interaction.key` with
+`signal.accepted.data.key` to correlate a response with its interaction. Snapshots, replay and
+live delivery expose the same opaque key. After withdrawing an unapplied response, answer
+the same interaction using its original `id` and a new control `requestId`.
+
+A matching key or a replayed approval receipt does not tell you what is answerable now.
+Read `turn.answerableInteractions()` after reconnecting. For an `external_execution`
+interaction awaiting a manual result, call `turn.respondTool` with its `id`, a new control
+`requestId`, and the tool response. Retrying that submission uses the same control `requestId`.
 
 Receipt status=accepted acknowledges admission, with the owning Thread cursor after that transaction.
 The public `editQueuedInput` and `convertQueuedToSteer` operations return `messageId` and

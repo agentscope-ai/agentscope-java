@@ -1335,6 +1335,87 @@ public abstract class UserApiContract {
     }
 
     @Test
+    void projectedKeyIsNotTheResponseTarget() {
+        var turn = session.submit("submit", "run");
+        String callId = "😀".repeat(128);
+        String key = "interaction-ref:" + DurableJson.hash(callId);
+        String target = "original-approval";
+        var request = interaction(turn.turnId(), target, "confirmation", false);
+        ((com.fasterxml.jackson.databind.node.ObjectNode) request.data())
+                .put("requestId", callId)
+                .put("key", "interaction:" + callId);
+        checkpoint(
+                claim(),
+                TurnStatus.WAITING,
+                new WaitCondition(key, 0),
+                List.of(request),
+                List.of());
+
+        var approval = turn.answerableInteractions().get(0);
+        assertEquals(target, approval.id());
+        assertEquals(key, approval.key());
+        assertEquals(callId, approval.requestId());
+        turn.respond("decision", target, true);
+        var accepted =
+                turn.listEvents(null, 100).events().stream()
+                        .filter(event -> event.type().equals("signal.accepted"))
+                        .findFirst()
+                        .orElseThrow();
+        assertEquals(key, accepted.data().required("key").asText());
+        assertTrue(turn.answerableInteractions().isEmpty());
+    }
+
+    @Test
+    void appliedApprovalOnAnOldSharedKeyLeavesTheManualResultAnswerable() {
+        var turn = session.submit("submit", "run");
+        var wait = new WaitCondition("interaction:call", 0);
+        var approval =
+                DurableJson.value(
+                        Map.of(
+                                "id",
+                                "original",
+                                "requestId",
+                                "call",
+                                "turnId",
+                                turn.turnId(),
+                                "key",
+                                wait.key(),
+                                "status",
+                                "pending",
+                                "kind",
+                                "confirmation"));
+        checkpoint(
+                claim(),
+                TurnStatus.WAITING,
+                wait,
+                List.of(new EventInput("approval", "interaction.requested", approval)),
+                List.of());
+        var receipt = turn.respond("decision", "original", true);
+        var result = approval.deepCopy();
+        ((com.fasterxml.jackson.databind.node.ObjectNode) result).put("kind", "external_execution");
+        checkpoint(
+                claim(),
+                TurnStatus.WAITING,
+                wait,
+                List.of(new EventInput("manual", "interaction.requested", result)),
+                List.of("decision"));
+        backend.pruneEvents(key, session.snapshot().cursor());
+        assertEquals(receipt, turn.respond("decision", "original", true));
+        assertEquals("original", turn.answerableInteractions().get(0).id());
+        assertEquals(BlockerKind.MANUAL_TOOL_RESULT, turn.progress().blockers().get(0).kind());
+        code(
+                DurableException.Code.CONFLICT,
+                () -> turn.respond("later-decision", "original", true));
+        assertEquals("original", turn.answerableInteractions().get(0).id());
+        var resultValue =
+                new DurableMessages.ToolResponse(false, List.of(new DurableMessages.Text("false")));
+        var response = turn.respondTool("output", "original", resultValue);
+        assertEquals(response, turn.respondTool("output", "original", resultValue));
+        assertTrue(turn.answerableInteractions().isEmpty());
+        code(DurableException.Code.CONFLICT, () -> turn.respond("other", "original", true));
+    }
+
+    @Test
     void responsesAreScopedTypedAndCannotForgeAutomaticHandsResults() {
         var turn = session.submit("one", "one");
         var lease = claim();

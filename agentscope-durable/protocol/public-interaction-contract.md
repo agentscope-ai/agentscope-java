@@ -19,6 +19,10 @@ Java 是它的绑定；其他语言可使用自己的 Future/Promise、回调或
   原生 AgentRun 与持久 Run 记录使用同一个 runId；重启续接保留 turnId，使用新 runId/stepId。
   暂停先持久化意图，PAUSED 确认已到达安全边界；恢复需要观察到的版本。
 - requestId 标识提交或控制。turnId/runId/stepId/messageId/eventId/interactionId/executionId 各有自己的范围，不能互换。
+- Java 后端接受的 namespace、sessionId、threadId 和 requestId 必须非空白，长度最多为 256 个 UTF-16 码元。
+  一个补充平面字符占两个码元。例如 128 个 😀 恰好达到上限。再加一个 ASCII 字符就超出 Java 上限。
+  JSON Schema 的 `maxLength` 按 Unicode 码点计数。提供方工具调用的 `callId` 和 `parentCallId`
+  遵循该 Schema：最多 256 个 Unicode 码点，每个补充平面字符计一个码点。
 - Session “空闲”从队列和 Turn 状态推导。QUEUED/RUNNING/WAITING/PAUSING/PAUSED/CANCELLING 不是终态；
   SUCCEEDED/FAILED/CANCELLED/CONVERTED 为终态。TurnView.output 为公开 JSON，AgentScope 输出标准 Message。
 - `DurableRuntime` 是 Java 唯一装配、业务操作和生命周期入口，直接创建、查询和列举
@@ -126,6 +130,16 @@ STEER_QUEUED 使用输入版本，其他控制为 0。Java 方法隐藏这些内
 除 CANCEL 及原请求重试外，终态/取消中的控制返回 CONFLICT。重复审批的新 requestId 也被拒绝，
 直到原响应被合法撤回。用户响应不能覆盖自动 Worker 结果。普通客户端无需拼接内部信号 key；
 Control.requestId 同时是 signalId，Interaction.id 是响应目标，Interaction.requestId 标识原生请求。
+AgentScope 记录工具交互时，在 `Interaction.requestId` 中保留提供方的调用 ID；若字面等待键
+会超过 256 个 UTF-16 码元，则写入紧凑键。同一工具调用获批后，请求人工结果的交互有独立的
+`id` 和等待键。在同一 Turn 内，用 `Interaction.key` 与 `signal.accepted.data.key` 匹配响应和交互。
+快照、重放和实时事件提供同一个不透明键。撤回尚未应用的响应后，仍用原交互 `id` 和新的控制
+`requestId` 重新作答。
+
+仅凭匹配到的键或重放的审批回执，无法判断当前哪些交互可以作答。重新连接后读取
+`turn.answerableInteractions()`。若 `external_execution` 交互仍在等待人工结果，
+用该交互的 `id`、新的控制 `requestId` 和工具结果调用 `turn.respondTool`。
+重试这次结果提交时复用同一个控制 `requestId`。
 
 控制回执 status=`accepted` 表示已受理，cursor 是该事务后的所属 Thread 位置。
 公开操作 `editQueuedInput` 和 `convertQueuedToSteer` 的回执包含 `messageId` 和
