@@ -52,6 +52,10 @@ var turnId = receipt.required("runId").asText();
 
 Creation and submission are separate writes. The two keys identify the order session and its first message. Generate and save each key before sending its request. If the response is lost, retry that operation with the original identity, body and key. Give each new message a distinct key even when it belongs to the same order.
 
+In personal Chat, if the create response is lost, click the create button again on the same form with the same settings. It reuses the original request key. Starting a new session explicitly uses a fresh key, even for the same title. After a page reload, check recent sessions before creating another one.
+
+In the New managed session form, **Agent default environment** uses the Agent’s configured environment. If none is configured, **Automatic (first active environment)** checks the list when you submit and uses the first active environment, or creates a local one if none are active. If a different self-hosted environment is discovered, review the guidance and click **Create session** again to continue. If the create response is lost, retry on the same form with the same settings: the form resends the original request body and key without selecting another environment. If the Agent or its environments fail to load when you open the form, choose **Retry loading**.
+
 ## Track and control work
 
 Start from the cursor in the pre-submission snapshot to include events committed between submission and connection. The example prints session events and checks the task after it reaches a terminal state.
