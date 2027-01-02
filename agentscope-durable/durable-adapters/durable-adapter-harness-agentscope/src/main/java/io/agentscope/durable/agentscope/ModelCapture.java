@@ -41,7 +41,7 @@ final class ModelCapture {
     private final Map<String, Object> request;
     final String replayHash;
     final String providerKey;
-    private final ReasoningContext content = new ReasoningContext("durable");
+    private ReasoningContext content = new ReasoningContext("durable");
     private final List<ContentBlock> additional = new ArrayList<>();
     private final Map<String, Object> metadata = new LinkedHashMap<>();
     private ChatUsage usage;
@@ -78,6 +78,11 @@ final class ModelCapture {
     }
 
     synchronized void nextAttempt() {
+        // Reset the semantic response, including the accumulator's termination metadata.
+        // Keep the cumulative capture byte limit across provider attempts.
+        content = new ReasoningContext("durable");
+        additional.clear();
+        id = null;
         usage = null;
         finishReason = null;
         metadata.clear();
