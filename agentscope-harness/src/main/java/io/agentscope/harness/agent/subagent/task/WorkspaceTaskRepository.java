@@ -350,17 +350,7 @@ public class WorkspaceTaskRepository implements TaskRepository {
                                             capturedRc, sessionId, taskId, subAgentId, local),
                             executor);
         } else if (spec instanceof TaskRunSpec.RemoteTaskRunSpec remote) {
-            future =
-                    CompletableFuture.supplyAsync(
-                            () ->
-                                    runRemoteTask(
-                                            capturedRc,
-                                            sessionId,
-                                            taskId,
-                                            subAgentId,
-                                            remote,
-                                            true),
-                            executor);
+            future = startRemoteTask(capturedRc, sessionId, taskId, subAgentId, remote, true);
         } else {
             throw new IllegalArgumentException("Unsupported TaskRunSpec: " + spec.getClass());
         }
@@ -431,19 +421,42 @@ public class WorkspaceTaskRepository implements TaskRepository {
         }
     }
 
-    private String runRemoteTask(
+    private CompletableFuture<String> startRemoteTask(
             RuntimeContext rc,
             String sessionId,
             String taskId,
             String subAgentId,
             TaskRunSpec.RemoteTaskRunSpec remote,
             boolean submitRemote) {
+        CompletableFuture<String> future = new CompletableFuture<>();
+        // Persist cancellation before waking waiters on the original handle. Returning null
+        // alone would complete the future normally, just like a successful empty reply.
+        Runnable cancel =
+                () -> {
+                    markCancelled(rc, sessionId, taskId);
+                    future.cancel(false);
+                };
+        return future.completeAsync(
+                () ->
+                        runRemoteTask(
+                                rc, sessionId, taskId, subAgentId, remote, submitRemote, cancel),
+                executor);
+    }
+
+    private String runRemoteTask(
+            RuntimeContext rc,
+            String sessionId,
+            String taskId,
+            String subAgentId,
+            TaskRunSpec.RemoteTaskRunSpec remote,
+            boolean submitRemote,
+            Runnable cancel) {
         RemoteTarget target = new RemoteTarget(remote.baseUrl(), remote.headers());
         try {
             Optional<TaskRecord> latest =
                     workspaceManager.readTaskRecord(rc, parentAgentId, sessionId, taskId);
             if (latest.isPresent() && latest.get().isCancelRequested()) {
-                markCancelled(rc, sessionId, taskId);
+                cancel.run();
                 return null;
             }
             if (submitRemote) {
@@ -452,7 +465,7 @@ public class WorkspaceTaskRepository implements TaskRepository {
                 transport.submit(target, taskId, subAgentId, remote.input(), context);
                 updateStatus(rc, sessionId, taskId, TaskStatus.RUNNING, null, null);
             }
-            String result = pollRemoteUntilDone(rc, sessionId, taskId, target);
+            String result = pollRemoteUntilDone(rc, sessionId, taskId, target, cancel);
             if (result != null) {
                 settleAndNotify(
                         rc,
@@ -482,7 +495,11 @@ public class WorkspaceTaskRepository implements TaskRepository {
     }
 
     private String pollRemoteUntilDone(
-            RuntimeContext rc, String sessionId, String taskId, RemoteTarget target)
+            RuntimeContext rc,
+            String sessionId,
+            String taskId,
+            RemoteTarget target,
+            Runnable cancel)
             throws Exception {
         int attempt = 0;
         boolean wasAwaitingConfirm = false;
@@ -495,7 +512,7 @@ public class WorkspaceTaskRepository implements TaskRepository {
                 } catch (Exception ex) {
                     log.debug("Remote cancel after local cancel flag: {}", ex.getMessage());
                 }
-                markCancelled(rc, sessionId, taskId);
+                cancel.run();
                 return null;
             }
             RemoteTaskStatus st = transport.getStatus(target, taskId);
@@ -520,7 +537,7 @@ public class WorkspaceTaskRepository implements TaskRepository {
                 throw new RuntimeException(err);
             }
             if (st.isCancelled()) {
-                markCancelled(rc, sessionId, taskId);
+                cancel.run();
                 return null;
             }
             // pending, running, empty: keep polling with exponential backoff
@@ -528,7 +545,7 @@ public class WorkspaceTaskRepository implements TaskRepository {
             Thread.sleep(sleepMs);
         }
         Thread.currentThread().interrupt();
-        markCancelled(rc, sessionId, taskId);
+        cancel.run();
         return null;
     }
 
@@ -1100,16 +1117,13 @@ public class WorkspaceTaskRepository implements TaskRepository {
                                     lk,
                                     k -> {
                                         CompletableFuture<String> f =
-                                                CompletableFuture.supplyAsync(
-                                                        () ->
-                                                                runRemoteTask(
-                                                                        completionContext,
-                                                                        sid,
-                                                                        record.getTaskId(),
-                                                                        record.getSubAgentId(),
-                                                                        remote,
-                                                                        false),
-                                                        executor);
+                                                startRemoteTask(
+                                                        completionContext,
+                                                        sid,
+                                                        record.getTaskId(),
+                                                        record.getSubAgentId(),
+                                                        remote,
+                                                        false);
                                         return new BackgroundTask(
                                                 record.getTaskId(), record.getSubAgentId(), f);
                                     });
