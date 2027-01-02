@@ -15,10 +15,12 @@
  */
 package io.agentscope.core.studio;
 
+import io.agentscope.core.ReActAgent;
 import io.agentscope.core.hook.Hook;
 import io.agentscope.core.hook.HookEvent;
 import io.agentscope.core.hook.PostCallEvent;
 import io.agentscope.core.message.Msg;
+import io.agentscope.core.middleware.MiddlewareBase.ExtensionPoint;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import reactor.core.publisher.Mono;
@@ -92,6 +94,14 @@ public class StudioMessageHook implements Hook {
             Msg msg = e.getFinalMessage();
 
             if (!active) {
+                return Mono.just(event);
+            }
+
+            // A routed agent must never also send its reply to the shared run, even when
+            // the resolver skips this call or forwarding fails.
+            if (e.getAgent() instanceof ReActAgent agent
+                    && agent.middlewaresAt(ExtensionPoint.ON_AGENT_FINISH).stream()
+                            .anyMatch(StudioMessageMiddleware.class::isInstance)) {
                 return Mono.just(event);
             }
 

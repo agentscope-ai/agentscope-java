@@ -43,6 +43,40 @@ ReActAgent agent = ReActAgent.builder()
 agent.call(msg).block();
 ```
 
+## Route replies to a Studio run per user
+
+Use `StudioMessageMiddleware` to share agents across users without reinitializing `StudioManager`. Register a client for each Studio run and attach the same middleware to each participating agent. Each new `StudioConfig` generates its own run ID. The application can also set it with `runId(...)`.
+
+```java
+import io.agentscope.core.ReActAgent;
+import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.studio.StudioClient;
+import io.agentscope.core.studio.StudioConfig;
+import io.agentscope.core.studio.StudioMessageMiddleware;
+import java.util.Map;
+
+var clients = Map.of(
+    "alice", new StudioClient(StudioConfig.builder()
+        .studioUrl("http://localhost:8000").project("Writing").runName("Alice").build()),
+    "bob", new StudioClient(StudioConfig.builder()
+        .studioUrl("http://localhost:8000").project("Writing").runName("Bob").build()));
+try {
+    clients.values().forEach(client -> client.registerRun().block());
+    var routing = new StudioMessageMiddleware(
+        ctx -> ctx.getUserId() == null ? null : clients.get(ctx.getUserId()));
+    ReActAgent writer = ReActAgent.builder()
+        .name("Writer").model(model).middleware(routing).build();
+    writer.call("Draft a note",
+        RuntimeContext.builder().userId("alice").sessionId("draft").build()).block();
+} finally {
+    clients.values().forEach(StudioClient::shutdown);
+}
+```
+
+The resolver runs for each completed reply and must be thread-safe. Return `null` to skip delivery. The agent waits for the push, but lookup or delivery failures leave the reply intact. Even if a `StudioMessageHook` is installed, a routed agent skips the shared run. Tracing and WebSocket input still use their existing configuration. Keep clients alive until all calls finish.
+
+Run [StudioRunRoutingExample](https://github.com/agentscope-ai/agentscope-java/blob/main/agentscope-examples/documentation/src/main/java/io/agentscope/examples/documentation2/middleware/StudioRunRoutingExample.java) with a local Studio server to see the writer and reviewer share Alice's run while Bob's replies go to a separate run. The example uses a local echo model.
+
 ## Lifecycle
 
 Call `StudioManager.shutdown()` when Studio integration is no longer needed. It unregisters and deactivates the automatic message hook, including references held by existing Agents. Reinitialization reuses that hook and switches it to the new client only after the latest initialization succeeds; an older attempt cannot activate a pending client or shut down a newer attempt. Failed or cancelled attempts release their own clients. An initialization shut down or superseded before activation signals `IllegalStateException` instead of completing successfully, so success continuations do not run. While the WebSocket handshake is pending, shutdown or supersession aborts the attempt without waiting for the network timeout; a late acknowledgement cannot activate it. Cleanup only releases a tracer installed by Studio; cancelling an attempt before activation or replacing the global tracer externally does not close that external tracer.
@@ -66,6 +100,7 @@ Explicitly constructed `StudioMessageHook` instances are not managed by `StudioM
 | `StudioClient` | HTTP client for events, messages, and run registration |
 | `StudioWebSocketClient` | WebSocket client for inbound commands (e.g. user input) |
 | `StudioMessageHook` | A `Hook` for `ReActAgent` that auto-pushes `Msg` |
+| `StudioMessageMiddleware` | Routes completed replies to a Studio client selected per call |
 | `StudioUserAgent` | "Human-played" Agent that blocks on Studio user input |
 
 ## When to disable
