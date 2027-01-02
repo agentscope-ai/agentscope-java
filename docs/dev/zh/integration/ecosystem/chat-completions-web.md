@@ -93,6 +93,13 @@ Agent target = agentRegistry.lookup(model);
 return adapter.stream(target, req);
 ```
 
+## 请求级采样参数
+
+JSON 和流式请求均支持 `temperature`、`top_p`、`max_tokens`、`max_completion_tokens`、
+`presence_penalty`、`frequency_penalty`、`seed` 和 `stop`（单个字符串或字符串数组）。
+显式传入的参数仅对当前请求生效，未指定的参数沿用配置默认值。实际推理支持取决于所用模型。
+未识别的顶层请求字段会被忽略。
+
 ## 适合搭配
 
 - **AG-UI**：偏 Web 前端可视化，关注事件粒度的 UI 渲染。

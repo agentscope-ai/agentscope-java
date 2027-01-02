@@ -15,6 +15,10 @@
  */
 package io.agentscope.core.chat.completions.model;
 
+import com.fasterxml.jackson.annotation.JsonFormat;
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+import com.fasterxml.jackson.annotation.JsonProperty;
+import io.agentscope.core.model.GenerateOptions;
 import java.util.List;
 
 /**
@@ -55,6 +59,7 @@ import java.util.List;
  *   <li>Send the updated history in the next request
  * </ol>
  */
+@JsonIgnoreProperties(ignoreUnknown = true)
 public class ChatCompletionsRequest {
 
     /** Model ID to use for generation. Required field per OpenAI spec. */
@@ -79,6 +84,56 @@ public class ChatCompletionsRequest {
      * external execution.
      */
     private List<OpenAITool> tools;
+
+    @JsonProperty private Double temperature;
+
+    @JsonProperty("top_p")
+    private Double topP;
+
+    @JsonProperty("max_tokens")
+    private Integer maxTokens;
+
+    @JsonProperty("max_completion_tokens")
+    private Integer maxCompletionTokens;
+
+    @JsonProperty("frequency_penalty")
+    private Double frequencyPenalty;
+
+    @JsonProperty("presence_penalty")
+    private Double presencePenalty;
+
+    @JsonProperty private Long seed;
+
+    @JsonProperty
+    @JsonFormat(with = JsonFormat.Feature.ACCEPT_SINGLE_VALUE_AS_ARRAY)
+    private List<String> stop;
+
+    /** Returns the supplied sampling overrides, or null when the agent should use its defaults. */
+    public GenerateOptions samplingOptions() {
+        if (temperature == null
+                && topP == null
+                && maxTokens == null
+                && maxCompletionTokens == null
+                && frequencyPenalty == null
+                && presencePenalty == null
+                && seed == null
+                && stop == null) {
+            return null;
+        }
+        var options =
+                GenerateOptions.builder()
+                        .temperature(temperature)
+                        .topP(topP)
+                        .maxTokens(maxTokens)
+                        .maxCompletionTokens(maxCompletionTokens)
+                        .presencePenalty(presencePenalty)
+                        .frequencyPenalty(frequencyPenalty)
+                        .seed(seed);
+        if (stop != null) {
+            options.additionalBodyParam("stop", stop);
+        }
+        return options.build();
+    }
 
     public String getModel() {
         return model;
