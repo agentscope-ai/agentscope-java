@@ -436,7 +436,7 @@ final class FinalAnswerGateEngine {
                                             result ->
                                                     markedForExit(
                                                             land(
-                                                                    result,
+                                                                    result.asReplyResult(),
                                                                     iter,
                                                                     finishReason,
                                                                     replyId,

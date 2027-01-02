@@ -16,7 +16,10 @@
 package io.agentscope.core.event;
 
 import com.fasterxml.jackson.annotation.JsonCreator;
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
+import io.agentscope.core.exception.ErrorInfo;
+import io.agentscope.core.message.ReplyFinishedReason;
 
 /**
  * Emitted when an agent finishes processing an invocation.
@@ -25,17 +28,40 @@ public class AgentEndEvent extends AgentEvent {
 
     private final String replyId;
 
+    private final ReplyFinishedReason finishedReason;
+    private final ErrorInfo error;
+
+    public AgentEndEvent(String id, String createdAt, String replyId) {
+        this(id, createdAt, replyId, null, null);
+    }
+
     @JsonCreator
     public AgentEndEvent(
             @JsonProperty("id") String id,
             @JsonProperty("createdAt") String createdAt,
-            @JsonProperty("replyId") String replyId) {
+            @JsonProperty("replyId") String replyId,
+            @JsonProperty("finished_reason") ReplyFinishedReason finishedReason,
+            @JsonProperty("error") ErrorInfo error) {
         super(id, createdAt);
         this.replyId = replyId;
+        this.finishedReason = finishedReason;
+        this.error = finishedReason == ReplyFinishedReason.ERROR ? error : null;
     }
 
     public AgentEndEvent(String replyId) {
+        this(replyId, (ReplyFinishedReason) null, null);
+    }
+
+    /** Creates an invocation end with a generated event identity. */
+    public static AgentEndEvent forReply(
+            String replyId, ReplyFinishedReason reason, ErrorInfo error) {
+        return new AgentEndEvent(replyId, reason, error);
+    }
+
+    private AgentEndEvent(String replyId, ReplyFinishedReason finishedReason, ErrorInfo error) {
         this.replyId = replyId;
+        this.finishedReason = finishedReason;
+        this.error = finishedReason == ReplyFinishedReason.ERROR ? error : null;
     }
 
     @Override
@@ -45,5 +71,18 @@ public class AgentEndEvent extends AgentEvent {
 
     public String getReplyId() {
         return replyId;
+    }
+
+    /** Returns the logical reply reason, or null if no terminal reason was recorded. */
+    @JsonProperty("finished_reason")
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public ReplyFinishedReason getFinishedReason() {
+        return finishedReason;
+    }
+
+    /** Returns sanitized details of a fatal reply error, if available. */
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public ErrorInfo getError() {
+        return error;
     }
 }
