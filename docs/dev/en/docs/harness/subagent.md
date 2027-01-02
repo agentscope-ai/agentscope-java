@@ -108,6 +108,30 @@ behavior. Remote agents and custom factories configure recovery themselves.
 
 Automatically built local children also inherit the parent's `disableWebTools()` setting. Both the default factory and the declaration-aware factory apply it, including for `general-purpose`, so delegating a task does not restore web tools disabled on the parent. If the task needs web access, resolve that restriction in the authorized parent configuration instead of using a child as a workaround.
 
+### Give a tool only to a subagent
+
+For an order lookup that must go through the `orders` agent, build a separate `Toolkit` inside `subagentFactory`. Leave `OrderTools` off the parent's toolkit.
+
+```java
+HarnessAgent parent = HarnessAgent.builder()
+        .name("orchestrator")
+        .model(model)
+        .subagentFactory("orders", "Checks the current order", name -> {
+            Toolkit childTools = new Toolkit();
+            childTools.registerTool(new OrderTools());
+            return ReActAgent.builder()
+                    .name(name)
+                    .model(model)
+                    .toolkit(childTools)
+                    .build();
+        })
+        .build();
+```
+
+The parent calls `agent_spawn` with `agent_id="orders"`. Only the child can call `lookup_order`. A declaration's `tools` allowlist filters tools inherited by automatically built children. It cannot hide a tool from the parent. Registering the same tool on the parent without a group or in an active [`EXTERNAL` group](/dev/en/docs/building-blocks/tool#self-managed-tools) still exposes it to the parent.
+
+Run [SubagentToolExample.java](https://github.com/agentscope-ai/agentscope-java/blob/main/agentscope-examples/documentation/src/main/java/io/agentscope/examples/documentation2/harness/subagent/SubagentToolExample.java) offline to follow the order lookup from delegation to the returned result.
+
 ### Built-in `general-purpose`
 
 No spec file needed; always available. Its role is "generic fallback" — it mirrors the parent's capability (same model, tools, skills) and shares the parent's workspace. Useful when the parent wants to isolate context for a sub-task without writing a dedicated spec.
