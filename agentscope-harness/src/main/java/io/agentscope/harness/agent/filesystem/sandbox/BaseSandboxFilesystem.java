@@ -18,6 +18,7 @@ package io.agentscope.harness.agent.filesystem.sandbox;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
+import io.agentscope.harness.agent.filesystem.internal.ListingCompatibility;
 import io.agentscope.harness.agent.filesystem.model.EditResult;
 import io.agentscope.harness.agent.filesystem.model.ExecuteResponse;
 import io.agentscope.harness.agent.filesystem.model.FileData;
@@ -27,6 +28,7 @@ import io.agentscope.harness.agent.filesystem.model.FileUploadResponse;
 import io.agentscope.harness.agent.filesystem.model.GlobResult;
 import io.agentscope.harness.agent.filesystem.model.GrepMatch;
 import io.agentscope.harness.agent.filesystem.model.GrepResult;
+import io.agentscope.harness.agent.filesystem.model.ListingResult;
 import io.agentscope.harness.agent.filesystem.model.LsResult;
 import io.agentscope.harness.agent.filesystem.model.ReadResult;
 import io.agentscope.harness.agent.filesystem.model.WriteResult;
@@ -105,6 +107,18 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
 
     @Override
     public LsResult ls(RuntimeContext runtimeContext, String path) {
+        return ListingCompatibility.legacyLs(queryLs(runtimeContext, path));
+    }
+
+    @Override
+    public ListingResult<LsResult> lsDetailed(RuntimeContext runtimeContext, String path) {
+        if (ListingCompatibility.overridesLs(this, BaseSandboxFilesystem.class)) {
+            return ListingResult.of(ls(runtimeContext, path));
+        }
+        return queryLs(runtimeContext, path);
+    }
+
+    private ListingResult<LsResult> queryLs(RuntimeContext runtimeContext, String path) {
         String escapedPath = FilesystemUtils.shellQuote(path);
         String cmd =
                 "if [ ! -e "
@@ -132,15 +146,17 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
 
         ExecuteResponse result = execute(runtimeContext, cmd, null);
         if (!result.isSuccess() || result.truncated()) {
-            return LsResult.fail(executeFailureMessage(result, "listing", path));
+            return new ListingResult<>(
+                    LsResult.fail(executeFailureMessage(result, "listing", path)),
+                    result.truncated());
         }
         String output = result.output() != null ? result.output().strip() : "";
 
         if ("__NOT_EXISTS__".equals(output)) {
-            return LsResult.fail("Path does not exist: " + path);
+            return ListingResult.of(LsResult.notFound(path));
         }
         if ("__NOT_A_DIR__".equals(output)) {
-            return LsResult.fail("Not a directory: " + path);
+            return ListingResult.of(LsResult.fail("Not a directory: " + path));
         }
 
         List<FileInfo> entries = new ArrayList<>();
@@ -164,7 +180,7 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
             }
         }
 
-        return LsResult.success(entries);
+        return ListingResult.of(LsResult.success(entries));
     }
 
     @Override
@@ -753,6 +769,20 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
     @Override
     public GrepResult grep(
             RuntimeContext runtimeContext, String pattern, String path, String glob) {
+        return ListingCompatibility.legacyGrep(queryGrep(runtimeContext, pattern, path, glob));
+    }
+
+    @Override
+    public ListingResult<GrepResult> grepDetailed(
+            RuntimeContext runtimeContext, String pattern, String path, String glob) {
+        if (ListingCompatibility.overridesGrep(this, BaseSandboxFilesystem.class)) {
+            return ListingResult.of(grep(runtimeContext, pattern, path, glob));
+        }
+        return queryGrep(runtimeContext, pattern, path, glob);
+    }
+
+    private ListingResult<GrepResult> queryGrep(
+            RuntimeContext runtimeContext, String pattern, String path, String glob) {
         String searchPath = FilesystemUtils.shellQuote(path != null ? path : ".");
         String patternEscaped = FilesystemUtils.shellQuote(pattern);
         String cmd;
@@ -788,13 +818,15 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
 
         ExecuteResponse result = executeSearch(runtimeContext, cmd);
         if (!result.isSuccess() || result.truncated()) {
-            return GrepResult.fail(
-                    executeFailureMessage(result, "searching", path != null ? path : "."));
+            return new ListingResult<>(
+                    GrepResult.fail(
+                            executeFailureMessage(result, "searching", path != null ? path : ".")),
+                    result.truncated());
         }
         String output = result.output();
 
         if (output.isEmpty()) {
-            return GrepResult.success(List.of());
+            return ListingResult.of(GrepResult.success(List.of()));
         }
 
         List<GrepMatch> matches = new ArrayList<>();
@@ -809,11 +841,25 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
             }
         }
 
-        return GrepResult.success(matches);
+        return ListingResult.of(GrepResult.success(matches));
     }
 
     @Override
     public GlobResult glob(RuntimeContext runtimeContext, String pattern, String path) {
+        return ListingCompatibility.legacyGlob(queryGlob(runtimeContext, pattern, path));
+    }
+
+    @Override
+    public ListingResult<GlobResult> globDetailed(
+            RuntimeContext runtimeContext, String pattern, String path) {
+        if (ListingCompatibility.overridesGlob(this, BaseSandboxFilesystem.class)) {
+            return ListingResult.of(glob(runtimeContext, pattern, path));
+        }
+        return queryGlob(runtimeContext, pattern, path);
+    }
+
+    private ListingResult<GlobResult> queryGlob(
+            RuntimeContext runtimeContext, String pattern, String path) {
         String escapedPath = FilesystemUtils.shellQuote(path != null ? path : "/");
         String escapedPattern = FilesystemUtils.shellQuote(stripRecursivePrefix(pattern));
 
@@ -832,13 +878,15 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
 
         ExecuteResponse result = executeSearch(runtimeContext, cmd);
         if (!result.isSuccess() || result.truncated()) {
-            return GlobResult.fail(
-                    executeFailureMessage(result, "globbing", path != null ? path : "/"));
+            return new ListingResult<>(
+                    GlobResult.fail(
+                            executeFailureMessage(result, "globbing", path != null ? path : "/")),
+                    result.truncated());
         }
         String output = result.output();
 
         if (output.isEmpty()) {
-            return GlobResult.success(List.of());
+            return ListingResult.of(GlobResult.success(List.of()));
         }
 
         List<FileInfo> entries = new ArrayList<>();
@@ -855,7 +903,7 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
         }
 
         entries.sort(Comparator.comparing(FileInfo::path));
-        return GlobResult.success(entries);
+        return ListingResult.of(GlobResult.success(entries));
     }
 
     private ExecuteResponse executeSearch(RuntimeContext runtimeContext, String command) {

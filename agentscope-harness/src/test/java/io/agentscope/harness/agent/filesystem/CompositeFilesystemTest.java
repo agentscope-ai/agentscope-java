@@ -34,6 +34,7 @@ import io.agentscope.harness.agent.filesystem.model.FileUploadResponse;
 import io.agentscope.harness.agent.filesystem.model.GlobResult;
 import io.agentscope.harness.agent.filesystem.model.GrepMatch;
 import io.agentscope.harness.agent.filesystem.model.GrepResult;
+import io.agentscope.harness.agent.filesystem.model.ListingResult;
 import io.agentscope.harness.agent.filesystem.model.ReadResult;
 import io.agentscope.harness.agent.filesystem.remote.RemoteFilesystem;
 import io.agentscope.harness.agent.filesystem.remote.store.InMemoryStore;
@@ -96,8 +97,8 @@ class CompositeFilesystemTest {
     @Test
     void anExactFileRouteSearchesAFileStoredWorkspaceRelative() {
         var defaultBackend = mock(AbstractFilesystem.class);
-        when(defaultBackend.grep(any(), any(), any(), any()))
-                .thenReturn(GrepResult.success(List.of()));
+        when(defaultBackend.grepDetailed(any(), any(), any(), any()))
+                .thenReturn(ListingResult.of(GrepResult.success(List.of())));
         var remote = new RemoteFilesystem(new InMemoryStore(), List.of("shared"));
         var composite = new CompositeFilesystem(defaultBackend, Map.of("AGENTS.md", remote));
 

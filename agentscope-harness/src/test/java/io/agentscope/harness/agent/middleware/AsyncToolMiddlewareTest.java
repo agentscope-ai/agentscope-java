@@ -29,10 +29,18 @@ import io.agentscope.core.message.ToolResultState;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.middleware.ActingInput;
 import io.agentscope.core.state.AgentState;
+import io.agentscope.core.util.JsonUtils;
+import io.agentscope.harness.agent.bus.AsyncToolRecord;
 import io.agentscope.harness.agent.bus.BusEntry;
 import io.agentscope.harness.agent.bus.MessageBus;
+import io.agentscope.harness.agent.bus.WorkspaceAsyncToolRegistry;
 import io.agentscope.harness.agent.bus.WorkspaceMessageBus;
+import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
+import io.agentscope.harness.agent.filesystem.model.ListingResult;
+import io.agentscope.harness.agent.filesystem.model.LsResult;
+import java.nio.file.Files;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.BeforeEach;
@@ -41,6 +49,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
+import reactor.core.publisher.Sinks;
 
 class AsyncToolMiddlewareTest {
 
@@ -153,6 +162,65 @@ class AsyncToolMiddlewareTest {
 
         String hint = inbox.get(0).payload().get("hint").toString();
         assertTrue(hint.contains("slow result"), "Inbox should contain the actual result");
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true, COMPLETED, 1", "false, FAILED, 0"})
+    void settlesOffloadedCallEvenWhenRegistryRootListingIsTruncated(
+            boolean success, String status, int expectedHints) throws Exception {
+        var fs =
+                new LocalFilesystem(tempDir, true) {
+                    @Override
+                    public ListingResult<LsResult> lsDetailed(RuntimeContext context, String path) {
+                        return "/registry".equals(path)
+                                ? new ListingResult<>(LsResult.fail("output limit"), true)
+                                : super.lsDetailed(context, path);
+                    }
+                };
+        var callbacks = new java.util.ArrayList<String>();
+        var release = Sinks.<Void>empty();
+        var registry =
+                new WorkspaceAsyncToolRegistry(fs, "/registry") {
+                    @Override
+                    public Mono<Void> complete(String id, String result) {
+                        callbacks.add("complete:" + id + ":" + result);
+                        return release.asMono().then(super.complete(id, result));
+                    }
+
+                    @Override
+                    public Mono<Void> fail(String id, String error) {
+                        callbacks.add("fail:" + id + ":" + error);
+                        return super.fail(id, error);
+                    }
+                };
+        var other =
+                new AsyncToolRecord(
+                        "t", "other", "tool", "t", AsyncToolRecord.RUNNING, Instant.EPOCH);
+        registry.register(other).block();
+        var middleware = new AsyncToolMiddleware(bus, Duration.ofMillis(10), registry);
+        var signal = Sinks.<AgentEvent>one();
+        var input = new ActingInput(List.of(new ToolUseBlock("t", "tool", Map.of())));
+        middleware
+                .onActing(stubAgent(), ctx, input, ignored -> signal.asMono().flux())
+                .blockLast(Duration.ofSeconds(5));
+        if (success) {
+            signal.tryEmitValue(new ToolResultTextDeltaEvent("r", "t", "tool", "finished"))
+                    .orThrow();
+        } else {
+            signal.tryEmitError(new IllegalStateException("tool failed")).orThrow();
+        }
+
+        assertEquals(List.of(success ? "complete:t:finished" : "fail:t:tool failed"), callbacks);
+        assertTrue(bus.inboxDrain("session-1", 10).block().isEmpty());
+        release.tryEmitEmpty().orThrow();
+
+        var stored = Files.readString(tempDir.resolve("registry/session-1/t.json"));
+        assertEquals(
+                status, JsonUtils.getJsonCodec().fromJson(stored, AsyncToolRecord.class).status());
+        assertEquals(List.of(other), registry.findStale("other", Duration.ZERO).block());
+        assertEquals(expectedHints, bus.inboxDrain("session-1", 10).block().size());
+        assertEquals(expectedHints, bus.queueDrain("agentscope:wakeups", 10).block().size());
+        assertTrue(bus.inboxDrain("session-1", 10).block().isEmpty());
     }
 
     @ParameterizedTest

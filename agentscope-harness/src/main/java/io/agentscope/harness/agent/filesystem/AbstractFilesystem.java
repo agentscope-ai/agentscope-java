@@ -24,6 +24,7 @@ import io.agentscope.harness.agent.filesystem.model.FileInfo;
 import io.agentscope.harness.agent.filesystem.model.FileUploadResponse;
 import io.agentscope.harness.agent.filesystem.model.GlobResult;
 import io.agentscope.harness.agent.filesystem.model.GrepResult;
+import io.agentscope.harness.agent.filesystem.model.ListingResult;
 import io.agentscope.harness.agent.filesystem.model.LsResult;
 import io.agentscope.harness.agent.filesystem.model.ReadResult;
 import io.agentscope.harness.agent.filesystem.model.WriteResult;
@@ -69,6 +70,11 @@ public interface AbstractFilesystem {
      * @return LsResult with directory entries or error
      */
     LsResult ls(RuntimeContext runtimeContext, String path);
+
+    /** List entries with the backend's truncation signal. The default delegates to {@link #ls}. */
+    default ListingResult<LsResult> lsDetailed(RuntimeContext runtimeContext, String path) {
+        return ListingResult.of(ls(runtimeContext, path));
+    }
 
     /**
      * Read file content with optional line-based pagination.
@@ -126,6 +132,12 @@ public interface AbstractFilesystem {
      */
     GrepResult grep(RuntimeContext runtimeContext, String pattern, String path, String glob);
 
+    /** Search file contents with the backend's truncation signal. The default delegates to {@link #grep}. */
+    default ListingResult<GrepResult> grepDetailed(
+            RuntimeContext runtimeContext, String pattern, String path, String glob) {
+        return ListingResult.of(grep(runtimeContext, pattern, path, glob));
+    }
+
     /**
      * Find files matching a glob pattern.
      *
@@ -135,6 +147,12 @@ public interface AbstractFilesystem {
      * @return GlobResult with matching files or error
      */
     GlobResult glob(RuntimeContext runtimeContext, String pattern, String path);
+
+    /** Find files with the backend's truncation signal. The default delegates to {@link #glob}. */
+    default ListingResult<GlobResult> globDetailed(
+            RuntimeContext runtimeContext, String pattern, String path) {
+        return ListingResult.of(glob(runtimeContext, pattern, path));
+    }
 
     /**
      * Upload multiple files.

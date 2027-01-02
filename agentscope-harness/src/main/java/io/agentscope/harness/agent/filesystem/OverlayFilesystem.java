@@ -16,6 +16,7 @@
 package io.agentscope.harness.agent.filesystem;
 
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.harness.agent.filesystem.internal.ListingCompatibility;
 import io.agentscope.harness.agent.filesystem.model.EditResult;
 import io.agentscope.harness.agent.filesystem.model.ExecuteResponse;
 import io.agentscope.harness.agent.filesystem.model.FileDownloadResponse;
@@ -24,15 +25,20 @@ import io.agentscope.harness.agent.filesystem.model.FileUploadResponse;
 import io.agentscope.harness.agent.filesystem.model.GlobResult;
 import io.agentscope.harness.agent.filesystem.model.GrepMatch;
 import io.agentscope.harness.agent.filesystem.model.GrepResult;
+import io.agentscope.harness.agent.filesystem.model.ListingResult;
 import io.agentscope.harness.agent.filesystem.model.LsResult;
 import io.agentscope.harness.agent.filesystem.model.ReadResult;
 import io.agentscope.harness.agent.filesystem.model.WriteResult;
+import io.agentscope.harness.agent.filesystem.remote.RemoteFilesystem;
 import io.agentscope.harness.agent.filesystem.sandbox.AbstractSandboxFilesystem;
 import io.agentscope.harness.agent.filesystem.util.FilesystemUtils;
+import java.nio.file.InvalidPathException;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 /**
@@ -58,7 +64,42 @@ import java.util.function.Supplier;
  * </ul>
  *
  */
-public class OverlayFilesystem implements AbstractFilesystem {
+public class OverlayFilesystem implements AbstractFilesystem, WorkspaceGlob.View {
+
+    @Override
+    public boolean testGlobOrigin(
+            RuntimeContext rc, String path, Predicate<AbstractFilesystem> test) {
+        return WorkspaceGlob.testOrigin(contains(upper, rc, path) ? upper : lower, rc, path, test);
+    }
+
+    @Override
+    public WorkspaceGlob.Origins globOrigins(RuntimeContext rc, String scope) {
+        // Public glob overrides and custom origin routing must retain their own semantics.
+        if (getClass() != OverlayFilesystem.class && getClass() != ShellAwareOverlay.class) {
+            return WorkspaceGlob.View.super.globOrigins(rc, scope);
+        }
+        return new WorkspaceGlob.Origins() {
+            private Predicate<String> upperExists;
+            private final WorkspaceGlob.Origins upperOrigins =
+                    WorkspaceGlob.origins(upper, rc, scope);
+            private final WorkspaceGlob.Origins lowerOrigins =
+                    WorkspaceGlob.origins(lower, rc, scope);
+
+            @Override
+            public boolean test(String path, Predicate<AbstractFilesystem> test) {
+                // Most patterns agree across backends. Only enumerate keys on the first
+                // disagreement.
+                if (upperExists == null) {
+                    try {
+                        upperExists = GlobListing.presence(upper, rc, scope);
+                    } catch (SecurityException invisible) {
+                        upperExists = file -> upper.exists(rc, file);
+                    }
+                }
+                return (contains(upperExists, path) ? upperOrigins : lowerOrigins).test(path, test);
+            }
+        };
+    }
 
     @Override
     public <T> T readSnapshot(Supplier<T> read) {
@@ -69,6 +110,9 @@ public class OverlayFilesystem implements AbstractFilesystem {
     public io.agentscope.core.journal.AtomicJournalStorage journalStorage(RuntimeContext rc) {
         return upper.journalStorage(rc);
     }
+
+    // Inherit listing completeness through nested views without changing their path matching.
+    private static final ThreadLocal<Boolean> LEGACY_LISTING = new ThreadLocal<>();
 
     private final AbstractFilesystem upper;
     private final AbstractFilesystem lower;
@@ -158,44 +202,92 @@ public class OverlayFilesystem implements AbstractFilesystem {
      * same location then listed as an exception but read as not found.
      */
 
-    private static LsResult lsOrNothing(
-            AbstractFilesystem layer, RuntimeContext runtimeContext, String path) {
+    private static ListingResult<LsResult> lsOrNothing(
+            AbstractFilesystem layer, RuntimeContext runtimeContext, String path, boolean replay) {
         try {
-            return layer.ls(runtimeContext, path);
+            return replay
+                    ? ListingResult.of(layer.ls(runtimeContext, path))
+                    : layer.lsDetailed(runtimeContext, path);
         } catch (SecurityException invisible) {
-            return LsResult.success(List.of());
+            return ListingResult.of(LsResult.success(List.of()));
         }
     }
 
-    private static GrepResult grepOrNothing(
+    private static ListingResult<GrepResult> grepOrNothing(
             AbstractFilesystem layer,
             RuntimeContext runtimeContext,
             String pattern,
             String path,
-            String glob) {
+            String glob,
+            boolean replay) {
         try {
-            return layer.grep(runtimeContext, pattern, path, glob);
+            return replay
+                    ? ListingResult.of(layer.grep(runtimeContext, pattern, path, glob))
+                    : layer.grepDetailed(runtimeContext, pattern, path, glob);
         } catch (SecurityException invisible) {
-            return GrepResult.success(List.of());
+            return ListingResult.of(GrepResult.success(List.of()));
         }
     }
 
-    private static GlobResult globOrNothing(
-            AbstractFilesystem layer, RuntimeContext runtimeContext, String pattern, String path) {
+    private static ListingResult<GlobResult> globOrNothing(
+            AbstractFilesystem layer,
+            RuntimeContext runtimeContext,
+            String pattern,
+            String path,
+            boolean replay) {
         try {
-            return layer.glob(runtimeContext, pattern, path);
+            return replay
+                    ? ListingResult.of(layer.glob(runtimeContext, pattern, path))
+                    : layer.globDetailed(runtimeContext, pattern, path);
         } catch (SecurityException invisible) {
-            return GlobResult.success(List.of());
+            return ListingResult.of(GlobResult.success(List.of()));
         }
     }
 
     @Override
     public LsResult ls(RuntimeContext runtimeContext, String path) {
-        LsResult upperResult = lsOrNothing(upper, runtimeContext, path);
-        LsResult lowerResult = lsOrNothing(lower, runtimeContext, path);
+        return ListingCompatibility.legacyLs(queryLs(runtimeContext, path));
+    }
 
+    @Override
+    public ListingResult<LsResult> lsDetailed(RuntimeContext runtimeContext, String path) {
+        if (ListingCompatibility.overridesLs(this, OverlayFilesystem.class)) {
+            return ListingResult.of(ls(runtimeContext, path));
+        }
+        return queryLs(runtimeContext, path);
+    }
+
+    private ListingResult<LsResult> queryLs(RuntimeContext runtimeContext, String path) {
+        return requiresLegacyFilesystemReplay()
+                ? withLegacyListing(() -> listLayers(runtimeContext, path))
+                : listLayers(runtimeContext, path);
+    }
+
+    static boolean legacyListing() {
+        return Boolean.TRUE.equals(LEGACY_LISTING.get());
+    }
+
+    static <T> T withLegacyListing(Supplier<T> listing) {
+        if (legacyListing()) return listing.get();
+        LEGACY_LISTING.set(true);
+        try {
+            return listing.get();
+        } finally {
+            LEGACY_LISTING.remove();
+        }
+    }
+
+    private ListingResult<LsResult> listLayers(RuntimeContext runtimeContext, String path) {
+        boolean replay = legacyListing();
+        var upperPage = lsOrNothing(upper, runtimeContext, path, replay);
+        var lowerPage = lsOrNothing(lower, runtimeContext, path, replay);
+        var upperResult = upperPage.result();
+        var lowerResult = lowerPage.result();
+
+        if (upperPage.truncated() && !upperResult.isSuccess()) return upperPage;
+        if (lowerPage.truncated() && !lowerResult.isSuccess()) return lowerPage;
         if (!upperResult.isSuccess() && !lowerResult.isSuccess()) {
-            return lowerResult;
+            return lowerPage;
         }
 
         // Keyed by entry, not by spelling: the layers disagree on the leading slash, so the raw
@@ -203,15 +295,38 @@ public class OverlayFilesystem implements AbstractFilesystem {
         Map<String, FileInfo> merged = new LinkedHashMap<>();
         if (lowerResult.isSuccess() && lowerResult.entries() != null) {
             for (FileInfo fi : lowerResult.entries()) {
-                merged.put(FilesystemUtils.entryKey(fi.path()), fi);
+                // A missing entry in an incomplete upper page may still shadow this lower entry.
+                if (upperPage.truncated() && contains(upper, runtimeContext, listedPath(fi))) {
+                    continue;
+                }
+                merged.put(listingKey(lower, runtimeContext, fi), fi);
             }
         }
         if (upperResult.isSuccess() && upperResult.entries() != null) {
             for (FileInfo fi : upperResult.entries()) {
-                merged.put(FilesystemUtils.entryKey(fi.path()), fi);
+                merged.put(listingKey(upper, runtimeContext, fi), fi);
             }
         }
-        return LsResult.success(new ArrayList<>(merged.values()));
+        return new ListingResult<>(
+                LsResult.success(new ArrayList<>(merged.values())),
+                upperPage.truncated() || lowerPage.truncated());
+    }
+
+    private String listingKey(AbstractFilesystem layer, RuntimeContext rc, FileInfo file) {
+        String path = file.path();
+        if (path.indexOf('\\') < 0 || requiresLegacyFilesystemReplay()) {
+            return FilesystemUtils.entryKey(path);
+        }
+        return searchKey(layer, rc, listedPath(file));
+    }
+
+    private static String listedPath(FileInfo file) {
+        // ls appends a slash to directories. Look up the name itself in the other layer,
+        // where it may refer to a regular file. Backslashes in remote names remain literal.
+        String path = file.path();
+        return file.isDirectory() && path.length() > 1 && path.endsWith("/")
+                ? path.substring(0, path.length() - 1)
+                : path;
     }
 
     @Override
@@ -251,48 +366,187 @@ public class OverlayFilesystem implements AbstractFilesystem {
     @Override
     public GrepResult grep(
             RuntimeContext runtimeContext, String pattern, String path, String glob) {
-        GrepResult upperResult = grepOrNothing(upper, runtimeContext, pattern, path, glob);
-        GrepResult lowerResult = grepOrNothing(lower, runtimeContext, pattern, path, glob);
+        return ListingCompatibility.legacyGrep(queryGrep(runtimeContext, pattern, path, glob));
+    }
+
+    @Override
+    public ListingResult<GrepResult> grepDetailed(
+            RuntimeContext runtimeContext, String pattern, String path, String glob) {
+        if (ListingCompatibility.overridesGrep(this, OverlayFilesystem.class)) {
+            return ListingResult.of(grep(runtimeContext, pattern, path, glob));
+        }
+        return queryGrep(runtimeContext, pattern, path, glob);
+    }
+
+    private ListingResult<GrepResult> queryGrep(
+            RuntimeContext runtimeContext, String pattern, String path, String glob) {
+        return requiresLegacyFilesystemReplay()
+                ? WorkspaceGlob.withReplayMatcher(
+                        () -> grepLayers(runtimeContext, pattern, path, glob))
+                : grepLayers(runtimeContext, pattern, path, glob);
+    }
+
+    private ListingResult<GrepResult> grepLayers(
+            RuntimeContext runtimeContext, String pattern, String path, String glob) {
+        boolean replay = WorkspaceGlob.replayMatching();
+        GrepListing listing;
+        try {
+            listing = GrepListing.search(upper, runtimeContext, pattern, path, glob);
+        } catch (SecurityException invisible) {
+            listing =
+                    new GrepListing(
+                            GrepResult.success(List.of()), p -> contains(upper, runtimeContext, p));
+        }
+        var lowerPage = grepOrNothing(lower, runtimeContext, pattern, path, glob, replay);
+        var upperResult = listing.result();
+        var lowerResult = lowerPage.result();
+
+        if (listing.truncated() && !upperResult.isSuccess()) {
+            return new ListingResult<>(upperResult, true);
+        }
+        if (lowerPage.truncated() && !lowerResult.isSuccess()) return lowerPage;
 
         if (!upperResult.isSuccess() && !lowerResult.isSuccess()) {
-            return lowerResult;
+            return lowerPage;
         }
 
         Map<String, GrepMatch> merged = new LinkedHashMap<>();
         if (lowerResult.isSuccess() && lowerResult.matches() != null) {
+            // grep filters content before the merge. No upper hit does not imply no upper file.
+            Map<String, Boolean> shadowed = new HashMap<>();
+            var upperExists = listing.exists();
+            if (!replay && upperResult.isSuccess() && upperResult.matches() != null) {
+                upperResult.matches().forEach(hit -> shadowed.put(hit.path(), true));
+            }
             for (GrepMatch m : lowerResult.matches()) {
-                merged.put(FilesystemUtils.entryKey(m.path()) + ":" + m.line(), m);
+                if (!replay && shadowed.computeIfAbsent(m.path(), p -> contains(upperExists, p))) {
+                    continue;
+                }
+                merged.put(searchKey(lower, runtimeContext, m.path()) + ":" + m.line(), m);
             }
         }
         if (upperResult.isSuccess() && upperResult.matches() != null) {
             for (GrepMatch m : upperResult.matches()) {
-                merged.put(FilesystemUtils.entryKey(m.path()) + ":" + m.line(), m);
+                merged.put(searchKey(upper, runtimeContext, m.path()) + ":" + m.line(), m);
             }
         }
-        return GrepResult.success(new ArrayList<>(merged.values()));
+        return new ListingResult<>(
+                GrepResult.success(new ArrayList<>(merged.values())),
+                listing.truncated() || lowerPage.truncated());
     }
 
     @Override
     public GlobResult glob(RuntimeContext runtimeContext, String pattern, String path) {
-        GlobResult upperResult = globOrNothing(upper, runtimeContext, pattern, path);
-        GlobResult lowerResult = globOrNothing(lower, runtimeContext, pattern, path);
+        return ListingCompatibility.legacyGlob(queryGlob(runtimeContext, pattern, path));
+    }
+
+    @Override
+    public ListingResult<GlobResult> globDetailed(
+            RuntimeContext runtimeContext, String pattern, String path) {
+        if (ListingCompatibility.overridesGlob(this, OverlayFilesystem.class)) {
+            return ListingResult.of(glob(runtimeContext, pattern, path));
+        }
+        return queryGlob(runtimeContext, pattern, path);
+    }
+
+    private ListingResult<GlobResult> queryGlob(
+            RuntimeContext runtimeContext, String pattern, String path) {
+        return requiresLegacyFilesystemReplay()
+                ? WorkspaceGlob.withReplayMatcher(() -> globLayers(runtimeContext, pattern, path))
+                : globLayers(runtimeContext, pattern, path);
+    }
+
+    private ListingResult<GlobResult> globLayers(
+            RuntimeContext runtimeContext, String pattern, String path) {
+        boolean replay = WorkspaceGlob.replayMatching();
+        GlobListing listing;
+        try {
+            listing = GlobListing.search(upper, runtimeContext, pattern, path);
+        } catch (SecurityException invisible) {
+            listing =
+                    new GlobListing(
+                            GlobResult.success(List.of()),
+                            file -> contains(upper, runtimeContext, file));
+        }
+        var lowerPage = globOrNothing(lower, runtimeContext, pattern, path, replay);
+        var upperResult = listing.result();
+        var lowerResult = lowerPage.result();
+
+        if (listing.truncated() && !upperResult.isSuccess()) {
+            return new ListingResult<>(upperResult, true);
+        }
+        if (lowerPage.truncated() && !lowerResult.isSuccess()) return lowerPage;
 
         if (!upperResult.isSuccess() && !lowerResult.isSuccess()) {
-            return lowerResult;
+            return lowerPage;
         }
 
+        boolean truncated = listing.truncated() || lowerPage.truncated();
         Map<String, FileInfo> merged = new LinkedHashMap<>();
         if (lowerResult.isSuccess() && lowerResult.matches() != null) {
+            var matcher =
+                    replay || lowerResult.matches().isEmpty()
+                            ? null
+                            : new WorkspaceGlob.MountMatcher(
+                                    WorkspaceGlob.relativePattern(pattern), true);
+            String directory =
+                    matcher == null || path == null || ".".equals(path)
+                            ? ""
+                            : searchKey(lower, runtimeContext, path);
             for (FileInfo fi : lowerResult.matches()) {
-                merged.put(FilesystemUtils.entryKey(fi.path()), fi);
+                String key = searchKey(lower, runtimeContext, fi.path());
+                // For incomplete pages, a matching name need not have a returned upper row.
+                if (matcher == null
+                        || (!truncated
+                                && matcher.matches(
+                                        upper,
+                                        runtimeContext,
+                                        fi.path(),
+                                        relativeGlobKey(key, directory)))
+                        || !contains(listing.exists(), fi.path())) {
+                    merged.put(key, fi);
+                }
             }
         }
         if (upperResult.isSuccess() && upperResult.matches() != null) {
             for (FileInfo fi : upperResult.matches()) {
-                merged.put(FilesystemUtils.entryKey(fi.path()), fi);
+                merged.put(searchKey(upper, runtimeContext, fi.path()), fi);
             }
         }
-        return GlobResult.success(new ArrayList<>(merged.values()));
+        return new ListingResult<>(GlobResult.success(new ArrayList<>(merged.values())), truncated);
+    }
+
+    private static boolean contains(AbstractFilesystem backend, RuntimeContext rc, String path) {
+        return contains(p -> backend.exists(rc, p), path);
+    }
+
+    private static boolean contains(Predicate<String> exists, String path) {
+        try {
+            return exists.test(path);
+        } catch (InvalidPathException | SecurityException invisible) {
+            return false;
+        }
+    }
+
+    private static String searchKey(AbstractFilesystem layer, RuntimeContext rc, String path) {
+        String nativeKey = FilesystemUtils.entryKey(path);
+        if (WorkspaceGlob.replayMatching()) {
+            return nativeKey;
+        }
+        String literal = WorkspaceGlob.relativePattern(path);
+        // Native layers can emit aliases. Only consult the origin for ambiguous spellings.
+        return !literal.equals(nativeKey)
+                        && WorkspaceGlob.testOrigin(
+                                layer, rc, path, RemoteFilesystem.class::isInstance)
+                ? literal
+                : nativeKey;
+    }
+
+    private static String relativeGlobKey(String key, String directory) {
+        String prefix = directory.endsWith("/") ? directory : directory + "/";
+        return !directory.isEmpty() && key.startsWith(prefix)
+                ? key.substring(prefix.length())
+                : key;
     }
 
     @Override

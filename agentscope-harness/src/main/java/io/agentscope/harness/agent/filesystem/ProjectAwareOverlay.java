@@ -16,6 +16,7 @@
 package io.agentscope.harness.agent.filesystem;
 
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.harness.agent.filesystem.internal.ListingCompatibility;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
 import io.agentscope.harness.agent.filesystem.model.EditResult;
 import io.agentscope.harness.agent.filesystem.model.ExecuteResponse;
@@ -23,6 +24,7 @@ import io.agentscope.harness.agent.filesystem.model.FileDownloadResponse;
 import io.agentscope.harness.agent.filesystem.model.FileUploadResponse;
 import io.agentscope.harness.agent.filesystem.model.GlobResult;
 import io.agentscope.harness.agent.filesystem.model.GrepResult;
+import io.agentscope.harness.agent.filesystem.model.ListingResult;
 import io.agentscope.harness.agent.filesystem.model.LsResult;
 import io.agentscope.harness.agent.filesystem.model.ReadResult;
 import io.agentscope.harness.agent.filesystem.model.WriteResult;
@@ -34,6 +36,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Predicate;
 
 /**
  * Overlay variant that routes writes to the <em>project</em> directory for non-workspace paths,
@@ -296,35 +299,93 @@ public class ProjectAwareOverlay extends OverlayFilesystem implements AbstractSa
         return results;
     }
 
+    private record ListingTarget(AbstractFilesystem filesystem, String path) {}
+
+    private ListingTarget listingTarget(RuntimeContext rc, String path) {
+        String linked = linkedWorkspaceTarget(rc, path);
+        if (linked != null) {
+            return new ListingTarget(projectFs, linked);
+        }
+        String target = toWorkspaceRelativePath(rc, path);
+        return new ListingTarget(viewFor(rc, target), target);
+    }
+
     @Override
     public LsResult ls(RuntimeContext runtimeContext, String path) {
-        String linked = linkedWorkspaceTarget(runtimeContext, path);
-        if (linked != null) {
-            return projectFs.ls(runtimeContext, linked);
+        return ListingCompatibility.legacyLs(queryLs(runtimeContext, path));
+    }
+
+    @Override
+    public ListingResult<LsResult> lsDetailed(RuntimeContext runtimeContext, String path) {
+        if (ListingCompatibility.overridesLs(this, ProjectAwareOverlay.class)) {
+            return ListingResult.of(ls(runtimeContext, path));
         }
-        String target = toWorkspaceRelativePath(runtimeContext, path);
-        return viewFor(runtimeContext, target).ls(runtimeContext, target);
+        return queryLs(runtimeContext, path);
+    }
+
+    private ListingResult<LsResult> queryLs(RuntimeContext runtimeContext, String path) {
+        var target = listingTarget(runtimeContext, path);
+        return legacyListing() || target.filesystem().requiresLegacyFilesystemReplay()
+                ? ListingResult.of(target.filesystem().ls(runtimeContext, target.path()))
+                : target.filesystem().lsDetailed(runtimeContext, target.path());
     }
 
     @Override
     public GrepResult grep(
             RuntimeContext runtimeContext, String pattern, String path, String glob) {
-        String linked = linkedWorkspaceTarget(runtimeContext, path);
-        if (linked != null) {
-            return projectFs.grep(runtimeContext, pattern, linked, glob);
+        return ListingCompatibility.legacyGrep(queryGrep(runtimeContext, pattern, path, glob));
+    }
+
+    @Override
+    public ListingResult<GrepResult> grepDetailed(
+            RuntimeContext runtimeContext, String pattern, String path, String glob) {
+        if (ListingCompatibility.overridesGrep(this, ProjectAwareOverlay.class)) {
+            return ListingResult.of(grep(runtimeContext, pattern, path, glob));
         }
-        String target = toWorkspaceRelativePath(runtimeContext, path);
-        return viewFor(runtimeContext, target).grep(runtimeContext, pattern, target, glob);
+        return queryGrep(runtimeContext, pattern, path, glob);
+    }
+
+    private ListingResult<GrepResult> queryGrep(
+            RuntimeContext runtimeContext, String pattern, String path, String glob) {
+        var target = listingTarget(runtimeContext, path);
+        return WorkspaceGlob.replayMatching()
+                        || target.filesystem().requiresLegacyFilesystemReplay()
+                ? ListingResult.of(
+                        target.filesystem().grep(runtimeContext, pattern, target.path(), glob))
+                : target.filesystem().grepDetailed(runtimeContext, pattern, target.path(), glob);
+    }
+
+    @Override
+    public boolean testGlobOrigin(
+            RuntimeContext rc, String path, Predicate<AbstractFilesystem> test) {
+        if (linkedWorkspaceTarget(rc, path) != null) {
+            return test.test(projectFs);
+        }
+        String target = toWorkspaceRelativePath(rc, path);
+        return WorkspaceGlob.testOrigin(viewFor(rc, target), rc, target, test);
     }
 
     @Override
     public GlobResult glob(RuntimeContext runtimeContext, String pattern, String path) {
-        String linked = linkedWorkspaceTarget(runtimeContext, path);
-        if (linked != null) {
-            return projectFs.glob(runtimeContext, pattern, linked);
+        return ListingCompatibility.legacyGlob(queryGlob(runtimeContext, pattern, path));
+    }
+
+    @Override
+    public ListingResult<GlobResult> globDetailed(
+            RuntimeContext runtimeContext, String pattern, String path) {
+        if (ListingCompatibility.overridesGlob(this, ProjectAwareOverlay.class)) {
+            return ListingResult.of(glob(runtimeContext, pattern, path));
         }
-        String target = toWorkspaceRelativePath(runtimeContext, path);
-        return viewFor(runtimeContext, target).glob(runtimeContext, pattern, target);
+        return queryGlob(runtimeContext, pattern, path);
+    }
+
+    private ListingResult<GlobResult> queryGlob(
+            RuntimeContext runtimeContext, String pattern, String path) {
+        var target = listingTarget(runtimeContext, path);
+        return WorkspaceGlob.replayMatching()
+                        || target.filesystem().requiresLegacyFilesystemReplay()
+                ? ListingResult.of(target.filesystem().glob(runtimeContext, pattern, target.path()))
+                : target.filesystem().globDetailed(runtimeContext, pattern, target.path());
     }
 
     @Override

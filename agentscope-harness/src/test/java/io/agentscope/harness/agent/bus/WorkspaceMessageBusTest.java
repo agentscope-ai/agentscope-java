@@ -23,11 +23,23 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.endsWith;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import io.agentscope.core.tracing.Tracer;
 import io.agentscope.core.tracing.TracerRegistry;
+import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
 import io.agentscope.harness.agent.filesystem.CompositeFilesystem;
+import io.agentscope.harness.agent.filesystem.OverlayFilesystem;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
+import io.agentscope.harness.agent.filesystem.model.FileInfo;
+import io.agentscope.harness.agent.filesystem.model.ListingResult;
 import io.agentscope.harness.agent.filesystem.model.LsResult;
 import io.agentscope.harness.agent.filesystem.model.ReadResult;
 import io.agentscope.harness.agent.filesystem.model.WriteResult;
@@ -54,6 +66,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import reactor.core.Disposable;
+import reactor.core.publisher.Mono;
 
 class WorkspaceMessageBusTest {
 
@@ -65,6 +78,19 @@ class WorkspaceMessageBusTest {
         LocalFilesystem fs = new LocalFilesystem(tempDir, true, 10);
         // 50ms heartbeat so the subscribe() tick tests do not wait out the 3s default.
         bus = new WorkspaceMessageBus(fs, "/bus", Duration.ofMillis(50));
+    }
+
+    private AbstractFilesystem useOverlayBus(LocalFilesystem upper) {
+        var lower = mock(AbstractFilesystem.class);
+        when(lower.lsDetailed(any(), anyString()))
+                .thenReturn(ListingResult.of(LsResult.success(List.of())));
+        bus = new WorkspaceMessageBus(OverlayFilesystem.of(upper, lower), "/bus");
+        return lower;
+    }
+
+    private static void assertListingTruncated(Mono<?> operation) {
+        var error = assertThrows(IllegalStateException.class, operation::block);
+        assertTrue(error.getMessage().contains("truncated"));
     }
 
     // ---- Mode A: drain queue ----
@@ -122,6 +148,31 @@ class WorkspaceMessageBusTest {
                 .block();
         assertTrue(bus.backgroundWakeups().block().isEmpty());
         assertTrue(bus.backgroundCompletions("user", "session", 5).block().isEmpty());
+    }
+
+    @Test
+    void pendingCompletionAndWakeupSurviveTruncatedListings() {
+        var lower = useOverlayBus(new LocalFilesystem(tempDir, true));
+        var completion =
+                new MessageBus.BackgroundCompletion(
+                        "user", "session", "agent", "execution", Map.of("hint", "done"), true);
+        bus.backgroundCompletion(
+                        "user", "session", "agent", "execution", completion.payload(), true)
+                .block();
+        when(lower.lsDetailed(any(), anyString()))
+                .thenReturn(new ListingResult<>(LsResult.fail("output limit"), true));
+
+        assertListingTruncated(bus.backgroundWakeups());
+        assertListingTruncated(bus.hasBackgroundWakeup("user", "session"));
+        assertListingTruncated(bus.backgroundCompletions("user", "session", 1));
+
+        when(lower.lsDetailed(any(), anyString()))
+                .thenReturn(ListingResult.of(LsResult.success(List.of())));
+        assertEquals(List.of(completion), bus.backgroundWakeups().block());
+        assertTrue(bus.hasBackgroundWakeup("user", "session").block());
+        assertEquals(List.of(completion), bus.backgroundCompletions("user", "session", 1).block());
+        bus.acknowledgeBackgroundCompletion("user", "session", "execution").block();
+        assertTrue(bus.backgroundWakeups().block().isEmpty());
     }
 
     /**
@@ -197,10 +248,68 @@ class WorkspaceMessageBusTest {
     }
 
     @Test
+    void transientListingFailureKeepsTheWakeupAvailableForTheNextPoll() {
+        var fs =
+                new LocalFilesystem(tempDir, true) {
+                    boolean unavailable = true;
+
+                    @Override
+                    public LsResult ls(io.agentscope.core.agent.RuntimeContext ctx, String path) {
+                        return unavailable
+                                ? LsResult.fail("temporarily unavailable")
+                                : super.ls(ctx, path);
+                    }
+                };
+        var queue = new WorkspaceMessageBus(fs, "/bus");
+        var payload = Map.<String, Object>of("sessionId", "waiting");
+        queue.queuePush("wake", payload).block();
+        var drain = queue.queueDrain("wake", 1);
+        var error = assertThrows(IllegalStateException.class, drain::block);
+        assertTrue(error.getMessage().contains("temporarily unavailable"));
+
+        fs.unavailable = false;
+        assertEquals(List.of(payload), drain.block().stream().map(BusEntry::payload).toList());
+        assertTrue(drain.block().isEmpty());
+    }
+
+    @Test
     void drainEmptyQueueReturnsEmpty() {
         List<BusEntry> drained = bus.queueDrain("nonexistent", 10).block();
         assertNotNull(drained);
         assertTrue(drained.isEmpty());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void truncatedListingPreservesPublishedEntryForDrainRetry(boolean hasPartialEntries) {
+        var lower = useOverlayBus(new LocalFilesystem(tempDir, true));
+        Map<String, Object> payload = Map.of("message", "waiting");
+        String id = bus.queuePush("q1", payload).block();
+        String entry = "/bus/queues/" + WorkspaceMessageBus.hashKey("q1") + "/" + id;
+        Path ready = tempDir.resolve(entry.substring(1) + ".ready");
+        Path body = ready.resolveSibling(id + ".payload");
+        Path claim = ready.resolveSibling(id + ".ready.claim");
+        LsResult result =
+                hasPartialEntries
+                        ? LsResult.success(List.of(FileInfo.ofFile(entry + ".ready", 0, null)))
+                        : LsResult.fail("output limit");
+        when(lower.lsDetailed(any(), anyString())).thenReturn(new ListingResult<>(result, true));
+
+        assertListingTruncated(bus.queuePeek("q1"));
+        assertListingTruncated(bus.queueDrain("q1", 1));
+        assertTrue(Files.exists(ready));
+        assertTrue(Files.exists(body));
+        assertFalse(Files.exists(claim));
+
+        when(lower.lsDetailed(any(), anyString()))
+                .thenReturn(ListingResult.of(LsResult.success(List.of())));
+        assertTrue(bus.queuePeek("q1").block());
+        assertEquals(List.of(new BusEntry(id, payload)), bus.queueDrain("q1", 1).block());
+        assertFalse(Files.exists(ready));
+        assertFalse(Files.exists(body));
+        assertFalse(Files.exists(claim));
+        assertFalse(bus.queuePeek("q1").block());
+        assertTrue(bus.queueDrain("q1", 1).block().isEmpty());
     }
 
     @Test
@@ -528,6 +637,17 @@ class WorkspaceMessageBusTest {
     }
 
     @Test
+    void cappedLogKeepsTheHighestCursorAcrossBusInstances() {
+        var laterBus = new WorkspaceMessageBus(new LocalFilesystem(tempDir, true, 10), "/bus");
+        var latest = Map.<String, Object>of("value", "latest cursor");
+        String higher = laterBus.logAppend("log1", latest, 1).block();
+        String lower = bus.logAppend("log1", Map.of("value", "older cursor"), 1).block();
+
+        assertTrue(lower.compareTo(higher) < 0);
+        assertEquals(List.of(new BusEntry(higher, latest)), bus.logRead("log1", null, 10).block());
+    }
+
+    @Test
     void logAppendRespectsMaxLen() {
         for (int i = 0; i < 10; i++) {
             bus.logAppend("log1", Map.of("i", i), 5).block();
@@ -536,6 +656,28 @@ class WorkspaceMessageBusTest {
         assertEquals(5, all.size());
         assertEquals(5, all.get(0).payload().get("i"));
         assertEquals(9, all.get(4).payload().get("i"));
+    }
+
+    @Test
+    void truncatedLogListingLeavesCappedAppendSafeToRetry() {
+        var upper = spy(new LocalFilesystem(tempDir, true));
+        var lower = useOverlayBus(upper);
+        Map<String, Object> first = Map.of("message", "first");
+        Map<String, Object> next = Map.of("message", "next");
+        String firstId = bus.logAppend("log1", first, 1).block();
+        when(lower.lsDetailed(any(), anyString()))
+                .thenReturn(new ListingResult<>(LsResult.fail("output limit"), true));
+
+        assertListingTruncated(bus.logRead("log1", null, 10));
+        assertListingTruncated(bus.logAppend("log1", next, 1));
+        verify(upper, times(1)).write(any(), endsWith(".json"), anyString());
+
+        when(lower.lsDetailed(any(), anyString()))
+                .thenReturn(ListingResult.of(LsResult.success(List.of())));
+        assertEquals(List.of(new BusEntry(firstId, first)), bus.logRead("log1", null, 10).block());
+        String nextId = bus.logAppend("log1", next, 1).block();
+        verify(upper, times(2)).write(any(), endsWith(".json"), anyString());
+        assertEquals(List.of(new BusEntry(nextId, next)), bus.logRead("log1", null, 10).block());
     }
 
     @Test

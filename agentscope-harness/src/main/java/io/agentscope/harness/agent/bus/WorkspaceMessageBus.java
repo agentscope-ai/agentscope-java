@@ -19,6 +19,7 @@ import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.util.JsonUtils;
 import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
 import io.agentscope.harness.agent.filesystem.model.FileInfo;
+import io.agentscope.harness.agent.filesystem.model.ListingResult;
 import io.agentscope.harness.agent.filesystem.model.LsResult;
 import io.agentscope.harness.agent.filesystem.model.ReadResult;
 import io.agentscope.harness.agent.filesystem.model.WriteResult;
@@ -31,6 +32,7 @@ import java.util.Comparator;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Predicate;
 import org.slf4j.Logger;
@@ -145,13 +147,19 @@ public class WorkspaceMessageBus implements MessageBus {
         return Mono.fromCallable(
                 () -> {
                     String dir = busRoot + "/background";
-                    if (!fs.exists(RC, dir)) return List.of();
-                    var listing = fs.ls(RC, dir);
-                    if (!listing.isSuccess() || listing.entries() == null) return List.of();
-                    return listing.entries().stream()
-                            .filter(FileInfo::isDirectory)
-                            .flatMap(entry -> readCompletions(entry.path(), true, 1).stream())
-                            .toList();
+                    List<BackgroundCompletion> candidates = new ArrayList<>();
+                    for (FileInfo entry : listDirectory(dir)) {
+                        if (!entry.isDirectory()) continue;
+                        try {
+                            candidates.addAll(readCompletions(entry.path(), true, 1));
+                        } catch (RuntimeException error) {
+                            log.warn(
+                                    "Skipping background wakeup directory {} until the next poll",
+                                    entry.path(),
+                                    error);
+                        }
+                    }
+                    return candidates;
                 });
     }
 
@@ -392,6 +400,10 @@ public class WorkspaceMessageBus implements MessageBus {
                     ensureDir(dir);
                     String path = dir + "/" + entryId + ".json";
                     String json = JsonUtils.getJsonCodec().toJson(payload);
+                    // Check before writing so a truncated listing leaves the append retryable.
+                    // Concurrent writers can briefly exceed the approximate cap.
+                    List<String> toTrim =
+                            maxLen > 0 ? logPathsToTrim(dir, path, maxLen) : List.of();
                     WriteResult write = fs.write(RC, path, json);
                     if (!write.isSuccess()) {
                         throw new IllegalStateException(
@@ -402,14 +414,8 @@ public class WorkspaceMessageBus implements MessageBus {
                                         + ")");
                     }
 
-                    if (maxLen > 0) {
-                        List<FileInfo> files = listSorted(dir);
-                        if (files.size() > maxLen) {
-                            int excess = files.size() - maxLen;
-                            for (int i = 0; i < excess; i++) {
-                                fs.delete(RC, files.get(i).path());
-                            }
-                        }
+                    for (String oldPath : toTrim) {
+                        fs.delete(RC, oldPath);
                     }
                     return entryId;
                 });
@@ -499,6 +505,20 @@ public class WorkspaceMessageBus implements MessageBus {
         return name;
     }
 
+    private List<String> logPathsToTrim(String dir, String newPath, int maxLen) {
+        List<FileInfo> entries = listDirectory(dir);
+        if (entries.size() < maxLen) return List.of();
+        var paths = new TreeMap<String, String>();
+        for (FileInfo entry : entries) {
+            if (!entry.isDirectory() && entry.path().endsWith(".json")) {
+                paths.put(extractEntryId(entry.path()), entry.path());
+            }
+        }
+        // An older bus instance can append a lower cursor than one already in the log.
+        paths.put(extractEntryId(newPath), newPath);
+        return paths.values().stream().limit(Math.max(0, paths.size() - maxLen)).toList();
+    }
+
     private List<FileInfo> listSorted(String dir) {
         return listSorted(dir, f -> f.path().endsWith(".json"));
     }
@@ -507,15 +527,27 @@ public class WorkspaceMessageBus implements MessageBus {
         return listSorted(dir, f -> f.path().endsWith(".json") || f.path().endsWith(".ready"));
     }
 
-    private List<FileInfo> listSorted(String dir, Predicate<FileInfo> include) {
+    private List<FileInfo> listDirectory(String dir) {
         if (!fs.exists(RC, dir)) {
             return List.of();
         }
-        LsResult ls = fs.ls(RC, dir);
-        if (!ls.isSuccess() || ls.entries() == null) {
-            return List.of();
+        ListingResult<LsResult> page = fs.lsDetailed(RC, dir);
+        LsResult listing = page.result();
+        if (page.truncated()) {
+            throw new IllegalStateException(
+                    "Message bus listing truncated for "
+                            + dir
+                            + (listing.error() == null ? "" : ": " + listing.error()));
         }
-        return ls.entries().stream()
+        if (listing.isNotFound()) return List.of();
+        if (!listing.isSuccess() || listing.entries() == null) {
+            throw new IllegalStateException("Failed to list " + dir + ": " + listing.error());
+        }
+        return listing.entries();
+    }
+
+    private List<FileInfo> listSorted(String dir, Predicate<FileInfo> include) {
+        return listDirectory(dir).stream()
                 .filter(f -> !f.isDirectory() && include.test(f))
                 .sorted(Comparator.comparing(FileInfo::path))
                 .toList();

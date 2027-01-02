@@ -17,17 +17,20 @@ package io.agentscope.harness.agent.filesystem;
 
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.journal.AtomicJournalStorage;
+import io.agentscope.harness.agent.filesystem.internal.ListingCompatibility;
 import io.agentscope.harness.agent.filesystem.model.EditResult;
 import io.agentscope.harness.agent.filesystem.model.FileDownloadResponse;
 import io.agentscope.harness.agent.filesystem.model.FileUploadResponse;
 import io.agentscope.harness.agent.filesystem.model.GlobResult;
 import io.agentscope.harness.agent.filesystem.model.GrepResult;
+import io.agentscope.harness.agent.filesystem.model.ListingResult;
 import io.agentscope.harness.agent.filesystem.model.LsResult;
 import io.agentscope.harness.agent.filesystem.model.ReadResult;
 import io.agentscope.harness.agent.filesystem.model.WriteResult;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 /**
@@ -40,7 +43,35 @@ import java.util.function.Supplier;
  * downstream; this wrapper ensures the namespace factory underneath still receives the baked-in
  * identity rather than the (empty) caller context.
  */
-public final class BakedContextFilesystem implements AbstractFilesystem {
+public final class BakedContextFilesystem
+        implements AbstractFilesystem, WorkspaceGlob.View, GrepListing.Source, GlobListing.Source {
+
+    @Override
+    public GlobListing globWithListing(RuntimeContext rc, String pattern, String path) {
+        return GlobListing.search(delegate, bakedRc, pattern, path);
+    }
+
+    @Override
+    public Predicate<String> globPresence(RuntimeContext rc, String path) {
+        return GlobListing.presence(delegate, bakedRc, path);
+    }
+
+    @Override
+    public WorkspaceGlob.Origins globOrigins(RuntimeContext rc, String scope) {
+        return WorkspaceGlob.origins(delegate, bakedRc, scope);
+    }
+
+    @Override
+    public GrepListing grepWithListing(
+            RuntimeContext rc, String pattern, String path, String glob) {
+        return GrepListing.search(delegate, bakedRc, pattern, path, glob);
+    }
+
+    @Override
+    public boolean testGlobOrigin(
+            RuntimeContext rc, String path, Predicate<AbstractFilesystem> test) {
+        return WorkspaceGlob.testOrigin(delegate, bakedRc, path, test);
+    }
 
     @Override
     public boolean requiresLegacyFilesystemReplay() {
@@ -67,7 +98,15 @@ public final class BakedContextFilesystem implements AbstractFilesystem {
 
     @Override
     public LsResult ls(RuntimeContext runtimeContext, String path) {
-        return delegate.ls(bakedRc, path);
+        return ListingCompatibility.legacyLs(lsDetailed(runtimeContext, path));
+    }
+
+    @Override
+    public ListingResult<LsResult> lsDetailed(RuntimeContext runtimeContext, String path) {
+        if (OverlayFilesystem.legacyListing() || requiresLegacyFilesystemReplay()) {
+            return ListingResult.of(delegate.ls(bakedRc, path));
+        }
+        return delegate.lsDetailed(bakedRc, path);
     }
 
     @Override
@@ -98,12 +137,30 @@ public final class BakedContextFilesystem implements AbstractFilesystem {
     @Override
     public GrepResult grep(
             RuntimeContext runtimeContext, String pattern, String path, String glob) {
-        return delegate.grep(bakedRc, pattern, path, glob);
+        return ListingCompatibility.legacyGrep(grepDetailed(runtimeContext, pattern, path, glob));
+    }
+
+    @Override
+    public ListingResult<GrepResult> grepDetailed(
+            RuntimeContext runtimeContext, String pattern, String path, String glob) {
+        if (WorkspaceGlob.replayMatching() || requiresLegacyFilesystemReplay()) {
+            return ListingResult.of(delegate.grep(bakedRc, pattern, path, glob));
+        }
+        return delegate.grepDetailed(bakedRc, pattern, path, glob);
     }
 
     @Override
     public GlobResult glob(RuntimeContext runtimeContext, String pattern, String path) {
-        return delegate.glob(bakedRc, pattern, path);
+        return ListingCompatibility.legacyGlob(globDetailed(runtimeContext, pattern, path));
+    }
+
+    @Override
+    public ListingResult<GlobResult> globDetailed(
+            RuntimeContext runtimeContext, String pattern, String path) {
+        if (WorkspaceGlob.replayMatching() || requiresLegacyFilesystemReplay()) {
+            return ListingResult.of(delegate.glob(bakedRc, pattern, path));
+        }
+        return delegate.globDetailed(bakedRc, pattern, path);
     }
 
     @Override

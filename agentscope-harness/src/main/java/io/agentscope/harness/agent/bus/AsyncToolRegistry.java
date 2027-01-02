@@ -51,6 +51,11 @@ public interface AsyncToolRegistry {
      */
     Mono<Void> complete(String id, String result);
 
+    /** Completes a record in its owning session when the caller knows that session. */
+    default Mono<Void> complete(String sessionId, String id, String result) {
+        return complete(id, result);
+    }
+
     /**
      * Mark an async tool execution as failed.
      *
@@ -58,6 +63,11 @@ public interface AsyncToolRegistry {
      * @param error the error message
      */
     Mono<Void> fail(String id, String error);
+
+    /** Fails a record in its owning session when the caller knows that session. */
+    default Mono<Void> fail(String sessionId, String id, String error) {
+        return fail(id, error);
+    }
 
     /**
      * Find async tool records for the given session that have been in RUNNING status longer
@@ -76,4 +86,19 @@ public interface AsyncToolRegistry {
      * @param id the async tool record id
      */
     Mono<Void> markTimeout(String id);
+
+    /** Times out a record in its owning session when the caller knows that session. */
+    default Mono<Void> markTimeout(String sessionId, String id) {
+        return markTimeout(id);
+    }
+
+    /**
+     * Claims a stale candidate for a timeout notification. Registries supporting concurrent
+     * settlement should compare the candidate with the stored RUNNING execution and return true
+     * only for the caller that changed its status. Legacy implementations acknowledge the claim
+     * when their existing timeout operation completes.
+     */
+    default Mono<Boolean> tryMarkTimeout(AsyncToolRecord candidate) {
+        return markTimeout(candidate.sessionId(), candidate.id()).thenReturn(true);
+    }
 }

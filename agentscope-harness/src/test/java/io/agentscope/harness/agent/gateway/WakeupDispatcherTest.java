@@ -31,9 +31,12 @@ import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.state.AgentState;
 import io.agentscope.core.tool.ToolCallParam;
 import io.agentscope.core.tool.Toolkit;
+import io.agentscope.harness.agent.bus.InboxReadException;
 import io.agentscope.harness.agent.bus.MessageBus;
 import io.agentscope.harness.agent.bus.WorkspaceMessageBus;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
+import io.agentscope.harness.agent.filesystem.model.ListingResult;
+import io.agentscope.harness.agent.filesystem.model.LsResult;
 import io.agentscope.harness.agent.middleware.SubagentEntry;
 import io.agentscope.harness.agent.middleware.SubagentsMiddleware;
 import io.agentscope.harness.agent.subagent.DefaultAgentManager;
@@ -43,6 +46,7 @@ import io.agentscope.harness.agent.tool.AgentSpawnTool;
 import io.agentscope.harness.agent.tool.TaskTool;
 import io.agentscope.harness.agent.workspace.WorkspaceManager;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -51,6 +55,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -95,6 +100,96 @@ class WakeupDispatcherTest {
                 "Expected runWakeup to be called within 6s");
         assertEquals(1, target.wokenSessions.size());
         assertEquals("sess-wakeup-1", target.wokenSessions.get(0));
+    }
+
+    @Test
+    void sessionListingFailureDoesNotDelayOtherWakeups() {
+        var unavailable = new AtomicReference<String>();
+        var fs =
+                new LocalFilesystem(tmpDir, true) {
+                    @Override
+                    public ListingResult<LsResult> lsDetailed(RuntimeContext ctx, String path) {
+                        if (path.replaceAll("/+$", "").equals(unavailable.get())) {
+                            return new ListingResult<>(LsResult.fail("output limit"), true);
+                        }
+                        return super.lsDetailed(ctx, path);
+                    }
+                };
+        var bus = new WorkspaceMessageBus(fs, "/bus", Duration.ofDays(1));
+        bus.backgroundCompletion("user", "retry", "agent", "first", Map.of(), true).block();
+        String directory =
+                fs.ls(RuntimeContext.empty(), "/bus/background").entries().stream()
+                        .filter(entry -> entry.isDirectory())
+                        .findFirst()
+                        .orElseThrow()
+                        .path();
+        bus.backgroundCompletion("user", "healthy", "agent", "second", Map.of(), true).block();
+        unavailable.set(directory.replaceAll("/+$", ""));
+        target.addKnown("retry");
+        target.addKnown("healthy");
+
+        try (var firstPoll = new WakeupDispatcher(bus, target)) {
+            firstPoll.start();
+            assertEquals(List.of("healthy"), target.wokenSessions);
+        }
+        bus.acknowledgeBackgroundCompletion("user", "healthy", "second").block();
+        unavailable.set(null);
+        try (var nextPoll = new WakeupDispatcher(bus, target)) {
+            nextPoll.start();
+            assertEquals(List.of("healthy", "retry"), target.wokenSessions);
+        }
+    }
+
+    @Test
+    void failedQueueScanStillDispatchesBackgroundCompletions() {
+        var fs =
+                new LocalFilesystem(tmpDir, true) {
+                    @Override
+                    public ListingResult<LsResult> lsDetailed(RuntimeContext rc, String path) {
+                        if (path.contains("agentscope_wakeups")) {
+                            return new ListingResult<>(LsResult.fail("output limit"), true);
+                        }
+                        return super.lsDetailed(rc, path);
+                    }
+                };
+        var bus = new WorkspaceMessageBus(fs, "/bus", Duration.ofDays(1));
+        bus.enqueueWakeup("user", "queued", "agent").block();
+        bus.backgroundCompletion("user", "healthy", "agent", "done", Map.of(), true).block();
+        target.addKnown("healthy");
+        try (var poll = new WakeupDispatcher(bus, target)) {
+            poll.start();
+        }
+        assertEquals(List.of("healthy"), target.wokenSessions);
+    }
+
+    @Test
+    void onlyAnUndeliveredWakeupReturnsToTheQueueWithItsOwner() {
+        var bus =
+                new WorkspaceMessageBus(
+                        new LocalFilesystem(tmpDir, true), "/bus", Duration.ofDays(1));
+        var attempts = new ArrayList<String>();
+        WakeupDispatcher.WakeupTarget failing =
+                new StubTarget() {
+                    @Override
+                    public Mono<Msg> runWakeup(String user, String session, String agent) {
+                        attempts.add(user + "/" + session + "/" + agent);
+                        if (session.equals("model"))
+                            return Mono.error(new IllegalStateException("model failed"));
+                        return attempts.size() == 1
+                                ? Mono.error(
+                                        new InboxReadException(
+                                                new IllegalStateException("partial scan")))
+                                : Mono.empty();
+                    }
+                };
+        bus.enqueueWakeup("u", "retry", "a").block();
+        bus.enqueueWakeup("u", "model", "b").block();
+        for (int poll = 0; poll < 3; poll++) {
+            try (var dispatcher = new WakeupDispatcher(bus, failing)) {
+                dispatcher.start();
+            }
+        }
+        assertEquals(List.of("u/retry/a", "u/model/b", "u/retry/a"), attempts);
     }
 
     @Test

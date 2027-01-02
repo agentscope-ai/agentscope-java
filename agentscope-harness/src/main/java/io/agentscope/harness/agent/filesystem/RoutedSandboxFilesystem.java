@@ -23,6 +23,7 @@ import io.agentscope.harness.agent.filesystem.model.FileDownloadResponse;
 import io.agentscope.harness.agent.filesystem.model.FileUploadResponse;
 import io.agentscope.harness.agent.filesystem.model.GlobResult;
 import io.agentscope.harness.agent.filesystem.model.GrepResult;
+import io.agentscope.harness.agent.filesystem.model.ListingResult;
 import io.agentscope.harness.agent.filesystem.model.LsResult;
 import io.agentscope.harness.agent.filesystem.model.ReadResult;
 import io.agentscope.harness.agent.filesystem.model.WriteResult;
@@ -30,6 +31,7 @@ import io.agentscope.harness.agent.filesystem.sandbox.AbstractSandboxFilesystem;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.Predicate;
 
 /**
  * Prefix-routed filesystem that preserves shell execution on the primary sandbox backend.
@@ -39,7 +41,19 @@ import java.util.Objects;
  * primary}, so Managed Agents can mount JPA-backed {@code memory-stores/} routes alongside a
  * {@code SandboxBackedFilesystem} without losing {@code shell_execute}.
  */
-public final class RoutedSandboxFilesystem implements AbstractSandboxFilesystem {
+public final class RoutedSandboxFilesystem
+        implements AbstractSandboxFilesystem, WorkspaceGlob.View {
+
+    @Override
+    public WorkspaceGlob.Origins globOrigins(RuntimeContext rc, String scope) {
+        return composite.globOrigins(rc, scope);
+    }
+
+    @Override
+    public boolean testGlobOrigin(
+            RuntimeContext rc, String path, Predicate<AbstractFilesystem> test) {
+        return composite.testGlobOrigin(rc, path, test);
+    }
 
     private final AbstractSandboxFilesystem primary;
     private final CompositeFilesystem composite;
@@ -90,6 +104,11 @@ public final class RoutedSandboxFilesystem implements AbstractSandboxFilesystem 
     }
 
     @Override
+    public ListingResult<LsResult> lsDetailed(RuntimeContext runtimeContext, String path) {
+        return composite.lsDetailed(runtimeContext, path);
+    }
+
+    @Override
     public ReadResult read(RuntimeContext runtimeContext, String filePath, int offset, int limit) {
         return composite.read(runtimeContext, filePath, offset, limit);
     }
@@ -116,8 +135,20 @@ public final class RoutedSandboxFilesystem implements AbstractSandboxFilesystem 
     }
 
     @Override
+    public ListingResult<GrepResult> grepDetailed(
+            RuntimeContext runtimeContext, String pattern, String path, String glob) {
+        return composite.grepDetailed(runtimeContext, pattern, path, glob);
+    }
+
+    @Override
     public GlobResult glob(RuntimeContext runtimeContext, String pattern, String path) {
         return composite.glob(runtimeContext, pattern, path);
+    }
+
+    @Override
+    public ListingResult<GlobResult> globDetailed(
+            RuntimeContext runtimeContext, String pattern, String path) {
+        return composite.globDetailed(runtimeContext, pattern, path);
     }
 
     @Override

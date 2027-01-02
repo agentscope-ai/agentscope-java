@@ -23,16 +23,16 @@ import io.agentscope.core.tool.Tool;
 import io.agentscope.core.tool.ToolParam;
 import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
 import io.agentscope.harness.agent.filesystem.model.EditResult;
-import io.agentscope.harness.agent.filesystem.model.FileInfo;
 import io.agentscope.harness.agent.filesystem.model.GlobResult;
-import io.agentscope.harness.agent.filesystem.model.GrepMatch;
 import io.agentscope.harness.agent.filesystem.model.GrepResult;
+import io.agentscope.harness.agent.filesystem.model.ListingResult;
 import io.agentscope.harness.agent.filesystem.model.LsResult;
 import io.agentscope.harness.agent.filesystem.model.ReadResult;
 import io.agentscope.harness.agent.filesystem.model.WriteResult;
 import io.agentscope.harness.agent.memory.compaction.CompactionConfig;
 import io.agentscope.harness.agent.workspace.WorkspacePathNormalizer;
 import java.util.List;
+import java.util.function.Function;
 
 /**
  * File system tools backed by a {@link AbstractFilesystem}, exposing read/write/edit/grep/glob
@@ -105,14 +105,27 @@ public class FilesystemTool {
     static final int MAX_LISTING_ENTRIES = 200;
     static final int MAX_LISTING_CHARS = 16000;
 
-    private static String boundedListing(
-            java.util.stream.Stream<String> lines, int total, int limit, String resultLabel) {
+    private static <T> String boundedListing(
+            List<T> rows,
+            boolean backendTruncated,
+            int limit,
+            String resultLabel,
+            String emptyMessage,
+            Function<T, String> formatLine) {
+        String backendNotice =
+                backendTruncated ? "\n[Backend results truncated. Total unknown.]" : "";
+        int returnedCount = rows == null ? 0 : rows.size();
+        if (returnedCount == 0) {
+            return backendTruncated
+                    ? "0 " + resultLabel + " returned." + backendNotice
+                    : emptyMessage;
+        }
         StringBuilder out = new StringBuilder();
-        var iterator = lines.iterator();
+        var iterator = rows.iterator();
         int count = 0;
         boolean characterLimitReached = false;
         while (count < limit && iterator.hasNext()) {
-            String line = iterator.next();
+            String line = formatLine.apply(iterator.next());
             int separatorLength = count > 0 ? 1 : 0;
             if (out.length() + line.length() + separatorLength > MAX_LISTING_CHARS) {
                 characterLimitReached = true;
@@ -121,8 +134,8 @@ public class FilesystemTool {
             if (count++ > 0) out.append('\n');
             out.append(line);
         }
-        if (count == total) {
-            return out.toString();
+        if (count == returnedCount) {
+            return out.append(backendNotice).toString();
         }
         String guidance =
                 characterLimitReached
@@ -144,12 +157,13 @@ public class FilesystemTool {
                 + "\n[Results truncated: showing "
                 + count
                 + " of "
-                + total
-                + " "
+                + returnedCount
+                + (backendTruncated ? " returned " : " ")
                 + resultLabel
                 + ". "
                 + guidance
-                + "]";
+                + "]"
+                + backendNotice;
     }
 
     private String norm(String path, RuntimeContext runtimeContext) {
@@ -425,22 +439,22 @@ public class FilesystemTool {
                     .withMetadata(ToolErrorMetadata.of(ToolErrorKind.INVALID_ARGUMENT));
         }
         String normalizedPath = norm(path, runtimeContext);
-        GrepResult r = abstractFilesystem.grep(runtimeContext, pattern, normalizedPath, glob);
+        ListingResult<GrepResult> page =
+                abstractFilesystem.grepDetailed(runtimeContext, pattern, normalizedPath, glob);
+        GrepResult r = page.result();
         if (!r.isSuccess()) {
             return filesystemError(
                     r.error(),
                     normalizedPath == null || normalizedPath.isBlank() ? "." : normalizedPath);
         }
-        List<GrepMatch> matches = r.matches();
-        if (matches == null || matches.isEmpty()) {
-            return ToolResultBlock.success("No matches found");
-        }
         return ToolResultBlock.success(
                 boundedListing(
-                        matches.stream().map(m -> m.path() + ":" + m.line() + ":" + m.text()),
-                        matches.size(),
+                        r.matches(),
+                        page.truncated(),
                         effectiveLimit,
-                        "matches"));
+                        "matches",
+                        "No matches found",
+                        m -> m.path() + ":" + m.line() + ":" + m.text()));
     }
 
     /** Search using the default result limit. */
@@ -479,28 +493,22 @@ public class FilesystemTool {
                     .withMetadata(ToolErrorMetadata.of(ToolErrorKind.INVALID_ARGUMENT));
         }
         String normalizedPath = norm(path, runtimeContext);
-        GlobResult r = abstractFilesystem.glob(runtimeContext, pattern, normalizedPath);
+        ListingResult<GlobResult> page =
+                abstractFilesystem.globDetailed(runtimeContext, pattern, normalizedPath);
+        GlobResult r = page.result();
         if (!r.isSuccess()) {
             return filesystemError(
                     r.error(),
                     normalizedPath == null || normalizedPath.isBlank() ? "." : normalizedPath);
         }
-        List<FileInfo> files = r.matches();
-        if (files == null || files.isEmpty()) {
-            return ToolResultBlock.success("No matching files found");
-        }
         return ToolResultBlock.success(
                 boundedListing(
-                        files.stream()
-                                .map(
-                                        f ->
-                                                f.path()
-                                                        + (f.isDirectory()
-                                                                ? "/"
-                                                                : " (" + f.size() + " bytes)")),
-                        files.size(),
+                        r.matches(),
+                        page.truncated(),
                         effectiveLimit,
-                        "files"));
+                        "files",
+                        "No matching files found",
+                        f -> f.path() + (f.isDirectory() ? "/" : " (" + f.size() + " bytes)")));
     }
 
     /** Search using the default result limit. */
@@ -523,26 +531,22 @@ public class FilesystemTool {
             RuntimeContext runtimeContext,
             @ToolParam(name = "path", description = "Directory path to list") String path) {
         String normalizedPath = norm(path, runtimeContext);
-        LsResult r = abstractFilesystem.ls(runtimeContext, normalizedPath);
+        ListingResult<LsResult> page =
+                abstractFilesystem.lsDetailed(runtimeContext, normalizedPath);
+        LsResult r = page.result();
         if (!r.isSuccess()) {
             return filesystemError(r.error(), normalizedPath);
         }
-        List<FileInfo> infos = r.entries();
-        if (infos == null || infos.isEmpty()) {
-            return ToolResultBlock.success("Empty directory: " + path);
-        }
         return ToolResultBlock.success(
                 boundedListing(
-                        infos.stream()
-                                .map(
-                                        f ->
-                                                (f.isDirectory() ? "[DIR]  " : "[FILE] ")
-                                                        + f.path()
-                                                        + (f.isDirectory()
-                                                                ? ""
-                                                                : " (" + f.size() + " bytes)")),
-                        infos.size(),
+                        r.entries(),
+                        page.truncated(),
                         MAX_LISTING_ENTRIES,
-                        "entries"));
+                        "entries",
+                        "Empty directory: " + path,
+                        f ->
+                                (f.isDirectory() ? "[DIR]  " : "[FILE] ")
+                                        + f.path()
+                                        + (f.isDirectory() ? "" : " (" + f.size() + " bytes)")));
     }
 }

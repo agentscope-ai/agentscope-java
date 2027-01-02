@@ -21,6 +21,7 @@ import static io.agentscope.harness.agent.tool.ToolResultAssertions.assertText;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
@@ -71,6 +72,9 @@ class FilesystemToolTest {
     @BeforeEach
     void setUp() {
         filesystem = mock(AbstractFilesystem.class);
+        when(filesystem.lsDetailed(any(), any())).thenCallRealMethod();
+        when(filesystem.grepDetailed(any(), any(), any(), any())).thenCallRealMethod();
+        when(filesystem.globDetailed(any(), any(), any())).thenCallRealMethod();
         tool = new FilesystemTool(filesystem);
     }
 
