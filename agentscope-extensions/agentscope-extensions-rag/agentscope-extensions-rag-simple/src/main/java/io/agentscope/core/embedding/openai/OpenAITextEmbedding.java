@@ -17,6 +17,9 @@ package io.agentscope.core.embedding.openai;
 
 import com.openai.client.OpenAIClient;
 import com.openai.client.okhttp.OpenAIOkHttpClient;
+import com.openai.errors.OpenAIIoException;
+import com.openai.errors.OpenAIRetryableException;
+import com.openai.errors.OpenAIServiceException;
 import com.openai.models.embeddings.CreateEmbeddingResponse;
 import com.openai.models.embeddings.Embedding;
 import com.openai.models.embeddings.EmbeddingCreateParams;
@@ -29,10 +32,12 @@ import io.agentscope.core.embedding.EmbeddingUtils;
 import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.model.ExecutionConfig;
+import java.io.IOException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.TimeoutException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import reactor.core.publisher.Mono;
@@ -84,8 +89,7 @@ public class OpenAITextEmbedding implements EmbeddingModel, AutoCloseable {
         this.apiKey = apiKey;
         this.modelName = modelName;
         this.dimensions = dimensions;
-        this.defaultExecutionConfig =
-                EmbeddingUtils.ensureDefaultExecutionConfig(defaultExecutionConfig);
+        this.defaultExecutionConfig = resolveExecutionConfig(defaultExecutionConfig);
         this.baseUrl = baseUrl;
     }
 
@@ -231,6 +235,7 @@ public class OpenAITextEmbedding implements EmbeddingModel, AutoCloseable {
         }
         if (client == null) {
             OpenAIOkHttpClient.Builder clientBuilder = OpenAIOkHttpClient.builder();
+            clientBuilder.maxRetries(0);
             if (apiKey != null) {
                 clientBuilder.apiKey(apiKey);
             }
@@ -241,6 +246,67 @@ public class OpenAITextEmbedding implements EmbeddingModel, AutoCloseable {
             client = clientBuilder.build();
         }
         return client;
+    }
+
+    private static ExecutionConfig resolveExecutionConfig(ExecutionConfig config) {
+        ExecutionConfig effective = EmbeddingUtils.ensureDefaultExecutionConfig(config);
+        if (config != null && config.getRetryOn() != null) {
+            return effective;
+        }
+        return ExecutionConfig.mergeConfigs(
+                ExecutionConfig.builder().retryOn(OpenAITextEmbedding::isRetryable).build(),
+                effective);
+    }
+
+    static boolean isRetryable(Throwable error) {
+        Boolean headerShouldRetry = checkXShouldRetry(error);
+        if (headerShouldRetry != null) {
+            return headerShouldRetry;
+        }
+
+        Throwable current = error;
+        while (current != null) {
+            if (current instanceof OpenAIServiceException svc) {
+                int code = svc.statusCode();
+                if (code == 408 || code == 409 || code == 429 || (code >= 500 && code < 600)) {
+                    return true;
+                }
+            }
+
+            if (current instanceof OpenAIIoException
+                    || current instanceof OpenAIRetryableException
+                    || current instanceof IOException
+                    || current instanceof TimeoutException) {
+                return true;
+            }
+
+            Throwable cause = current.getCause();
+            current = cause == current ? null : cause;
+        }
+        return false;
+    }
+
+    private static Boolean checkXShouldRetry(Throwable current) {
+        while (current != null) {
+            if (current instanceof OpenAIServiceException svc) {
+                List<String> values =
+                        svc.headers()
+                                .map(headers -> headers.values("x-should-retry"))
+                                .orElse(List.of());
+                if (!values.isEmpty()) {
+                    String value = values.get(0);
+                    if ("true".equalsIgnoreCase(value)) {
+                        return true;
+                    }
+                    if ("false".equalsIgnoreCase(value)) {
+                        return false;
+                    }
+                }
+            }
+            Throwable cause = current.getCause();
+            current = cause == current ? null : cause;
+        }
+        return null;
     }
 
     /**
@@ -383,10 +449,8 @@ public class OpenAITextEmbedding implements EmbeddingModel, AutoCloseable {
                 throw new IllegalStateException("dimensions must be positive, got: " + dimensions);
             }
 
-            ExecutionConfig effectiveConfig =
-                    EmbeddingUtils.ensureDefaultExecutionConfig(defaultExecutionConfig);
-
-            return new OpenAITextEmbedding(apiKey, modelName, dimensions, effectiveConfig, baseUrl);
+            return new OpenAITextEmbedding(
+                    apiKey, modelName, dimensions, defaultExecutionConfig, baseUrl);
         }
     }
 }
