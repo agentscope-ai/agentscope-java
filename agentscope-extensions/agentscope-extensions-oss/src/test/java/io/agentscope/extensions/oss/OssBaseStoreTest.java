@@ -249,6 +249,36 @@ class OssBaseStoreTest {
     }
 
     @Test
+    void searchHandlesLargeLimitWithoutOverflow() {
+        ListObjectsV2Result listing = new ListObjectsV2Result();
+        for (String key : List.of("a", "b")) {
+            OSSObjectSummary summary = new OSSObjectSummary();
+            summary.setKey("test/store/ns1/" + key + ".json");
+            listing.getObjectSummaries().add(summary);
+        }
+        when(mockOss.listObjectsV2(any(ListObjectsV2Request.class))).thenReturn(listing);
+        when(mockOss.doesObjectExist("test-bucket", "test/store/ns1/b.json")).thenReturn(true);
+        when(mockOss.getObject("test-bucket", "test/store/ns1/b.json"))
+                .thenAnswer(
+                        inv -> {
+                            OSSObject object = new OSSObject();
+                            object.setObjectContent(
+                                    new ByteArrayInputStream(
+                                            "{}".getBytes(StandardCharsets.UTF_8)));
+                            return object;
+                        });
+
+        assertEquals(
+                List.of("b"),
+                store.search(List.of("ns1"), Integer.MAX_VALUE, 1).stream()
+                        .map(StoreItem::key)
+                        .toList());
+        assertTrue(store.search(List.of("ns1"), Integer.MAX_VALUE, Integer.MAX_VALUE).isEmpty());
+        assertEquals("b", store.search(List.of("ns1"), 1, 1).get(0).key());
+        assertTrue(store.search(List.of("ns1"), 0, 1).isEmpty());
+    }
+
+    @Test
     void builderRejectsBlankBucket() {
         assertThrows(
                 IllegalArgumentException.class,
