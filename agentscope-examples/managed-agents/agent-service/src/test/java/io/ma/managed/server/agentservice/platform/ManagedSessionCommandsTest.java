@@ -111,6 +111,83 @@ class ManagedSessionCommandsTest extends ManagedUserApiTestBase {
 
     @ParameterizedTest
     @CsvSource({
+        "owner,read,false,''",
+        "contributor,read,false,''",
+        "owner,read invoke,false,submit steer steerTask retryTask",
+        "owner,read cancel,false,cancel cancelTask",
+        "owner,read approve,false,respond respondTask teamAudit reauthorizeTask reconcileTask",
+        "approver,read,true,''",
+        "approver,read approve,true,teamAudit",
+        "contributor,read invoke approve cancel,false,submit steer steerTask",
+        "approver,read invoke approve cancel,false,respond respondTask teamAudit reauthorizeTask"
+                + " reconcileTask",
+        "viewer,read invoke approve cancel,false,''"
+    })
+    void sharedTeamCommandsRespectOwnerScopesAndParticipantRole(
+            String role, String ownerScopes, boolean archived, String expectedCommands) {
+        try (var records = JdbcRecordStore.sqlite(directory.resolve("shared.db"))) {
+            var profiles = new ManagedProfileStore(records, ManagedDurablePlatformTest.crypto());
+            var profile = ManagedDurablePlatformTest.profile("shared", true, true);
+            var policy =
+                    ((ObjectNode) ManagedDurablePlatformTest.policy()).put("collaborative", true);
+            ((ObjectNode) policy.required("humans"))
+                    .set("owner", DurableJson.value(List.of(ownerScopes.split(" "))));
+            profiles.admit(profile, policy);
+            boolean owner = role.equals("owner");
+            records.transaction(
+                    SessionSharing.scope(profile),
+                    tx -> {
+                        if (archived) tx.put("platform:lifecycle", DurableJson.value("archived"));
+                        if (!owner)
+                            tx.put(
+                                    ManagedAccess.MEMBERS,
+                                    DurableJson.value(
+                                            Map.of(
+                                                    "member",
+                                                    Map.of(
+                                                            "user",
+                                                            "member",
+                                                            "role",
+                                                            role,
+                                                            "grant",
+                                                            "g",
+                                                            "expiresAt",
+                                                            tx.now() + 120000))));
+                        return null;
+                    });
+            var actor =
+                    owner
+                            ? ManagedDurablePlatformTest.ACTOR
+                            : DurableJson.value(
+                                    Map.of(
+                                            "user",
+                                            "member",
+                                            "internal",
+                                            false,
+                                            "key_hash",
+                                            "",
+                                            "grant",
+                                            "g"));
+            var sessions =
+                    new ManagedSessions(null, records, profiles, null, null, null, null, null);
+            var key = profile.session().key();
+            var empty = DurableJson.value(Map.of());
+            var caps =
+                    DurableJson.value(sessions.request(key, actor, "capabilities", empty, "caps"));
+            List<String> expected =
+                    expectedCommands.isEmpty() ? List.of() : List.of(expectedCommands.split(" "));
+            assertEquals(DurableJson.value(expected), caps.required("commands"));
+            if (expected.contains("teamAudit"))
+                assertEquals(List.of(), sessions.request(key, actor, "teamAudit", empty, "audit"));
+            else
+                assertThrows(
+                        SecurityException.class,
+                        () -> sessions.request(key, actor, "teamAudit", empty, "audit"));
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({
         "private,owner,false,false,false",
         "private,owner,true,false,true",
         "private,owner,true,true,false",

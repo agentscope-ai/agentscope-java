@@ -235,7 +235,7 @@ export function unansweredConfirmations(projection: ManagedView["snapshot"]["pro
 
 export function projectSession(
   view: Omit<ManagedView, "tenant" | "namespace">,
-  capabilities?: Pick<ManagedCapabilities, "commands">,
+  capabilities: Pick<ManagedCapabilities, "commands">,
 ) {
   const { cursor, sequence } = view.snapshot;
   const p = view.snapshot.projection ?? {};
@@ -1070,7 +1070,7 @@ export class ManagedSession {
   async snapshot(signal?: AbortSignal) {
     const view = await this.scopedView(signal);
     const capabilities = unansweredConfirmations(view.snapshot.projection ?? {}).length
-      ? await this.capabilities(signal) : undefined;
+      ? await this.capabilities(signal) : { commands: [] };
     return projectSession(view, capabilities);
   }
   request<T = Data>(operation: string, payload: Data = {}, requestId?: string) {

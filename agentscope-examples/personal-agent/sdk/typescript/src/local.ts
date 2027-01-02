@@ -210,18 +210,21 @@ export class LocalSession {
     ]);
     if (snapshot.session.sessionId !== this.sessionId)
       throw new Fault("SCOPE", "Unexpected local session");
-    return projectSession({
-      id: this.sessionId,
-      agentId: info.agentId,
-      lifecycle: info.lifecycle,
-      createdAt: info.createdAt,
-      resource: { agentVersion: info.version },
-      metadata: { title: info.title },
-      snapshot: {
-        ...snapshot,
-        runs: snapshot.turns.map((t) => ({ ...t, runId: t.turnId })),
+    return projectSession(
+      {
+        id: this.sessionId,
+        agentId: info.agentId,
+        lifecycle: info.lifecycle,
+        createdAt: info.createdAt,
+        resource: { agentVersion: info.version },
+        metadata: { title: info.title },
+        snapshot: {
+          ...snapshot,
+          runs: snapshot.turns.map((t) => ({ ...t, runId: t.turnId })),
+        },
       },
-    });
+      { commands: ["respond"] },
+    );
   }
   async bootstrap() {
     return { snapshot: await this.snapshot() };

@@ -471,7 +471,9 @@ final class ManagedInbox {
                         return new Access(
                                 role,
                                 state,
-                                tasksView && ManagedSessions.canRespond(tx, key, owner, actor));
+                                tasksView
+                                        && ManagedSessions.canRun(
+                                                tx, key, owner, actor, "respond"));
                     });
         } catch (SecurityException denied) {
             return HIDDEN;

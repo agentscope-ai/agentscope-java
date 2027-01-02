@@ -21,6 +21,7 @@ import { tmpdir } from "node:os";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
   AgentScopeClient,
+  LocalSession,
   backendFor,
   localProcess,
 } from "../../sdk/typescript/dist/index.js";
@@ -113,6 +114,34 @@ function editor() {
     },
   };
 }
+
+test("local SDK exposes a waiting approval as answerable until cancellation", async () => {
+  const turn = { turnId: "t1", thread: { threadId: "main" }, status: "WAITING" };
+  const prompt = {
+    id: "decision",
+    turnId: turn.turnId,
+    kind: "confirmation",
+    status: "pending",
+  };
+  const session = new LocalSession({
+    profile: { id: "default" },
+    async invoke(operation, { session: key }) {
+      if (operation === "getSession") return { key, metadata: {} };
+      assert.equal(operation, "snapshot");
+      return {
+        session: key,
+        turns: [turn],
+        projection: { interactions: { prompt } },
+      };
+    },
+  }, "s1");
+  const approvals = async () => (await session.snapshot()).interactions.map(
+    ({ interactionId, canRespond }) => [interactionId, canRespond],
+  );
+  assert.deepEqual(await approvals(), [["decision", true]]);
+  turn.cancellationRequested = true;
+  assert.deepEqual(await approvals(), [["decision", false]]);
+});
 
 test(
   "CLI, SDK and ACP share one local Durable host and recover the original turn",

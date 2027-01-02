@@ -577,14 +577,21 @@ public final class ManagedSessions {
             throw new SecurityException("Session is archived");
     }
 
-    static boolean canRespond(
-            RecordStore.Transaction tx, SessionKey key, String owner, JsonNode actor) {
-        if (tx.scope(key.storageKey()).get("platform:parent") != null) return false;
+    static boolean canRun(
+            RecordStore.Transaction tx, SessionKey key, String owner, JsonNode actor, String op) {
+        String scope = operationScope(op);
+        if (!"read".equals(scope) && tx.scope(key.storageKey()).get("platform:parent") != null)
+            return false;
         var lifecycle = tx.get("platform:lifecycle");
-        String scope = operationScope("respond");
         try {
             checkLifecycle(lifecycle == null ? "active" : lifecycle.asText(), scope);
-            ManagedAccess.authorize(tx, owner, actor, ManagedProfileStore.currentPolicy(tx), scope);
+            // The audit is a read, but its entries require approval authority.
+            ManagedAccess.authorize(
+                    tx,
+                    owner,
+                    actor,
+                    ManagedProfileStore.currentPolicy(tx),
+                    "teamAudit".equals(op) ? "approve" : scope);
             return true;
         } catch (SecurityException denied) {
             return false;
@@ -844,27 +851,28 @@ public final class ManagedSessions {
                         SessionSharing.scope(profile),
                         tx -> {
                             String role = SessionSharing.role(tx, profile, actor, "read");
-                            boolean canRespond = canRespond(tx, key, profile.owner(), actor);
                             List<String> commands = new ArrayList<>();
                             if (role.equals("owner") || role.equals("contributor"))
                                 commands.addAll(List.of("submit", "steer"));
-                            if (canRespond) commands.add("respond");
+                            if (role.equals("owner") || role.equals("approver"))
+                                commands.add("respond");
                             if (role.equals("owner") && !actor.has("connection"))
                                 commands.add("cancel");
                             if (profile.resolved().path("teamwork").asBoolean()
                                     && !actor.has("connection")) {
                                 if (role.equals("owner") || role.equals("contributor"))
                                     commands.add("steerTask");
-                                if (canRespond) commands.add("respondTask");
                                 if (role.equals("owner") || role.equals("approver"))
                                     commands.addAll(
                                             List.of(
+                                                    "respondTask",
                                                     "teamAudit",
                                                     "reauthorizeTask",
                                                     "reconcileTask"));
                                 if (role.equals("owner"))
                                     commands.addAll(List.of("cancelTask", "retryTask"));
                             }
+                            commands.removeIf(op -> !canRun(tx, key, profile.owner(), actor, op));
                             return Map.of(
                                     "commands",
                                     commands,

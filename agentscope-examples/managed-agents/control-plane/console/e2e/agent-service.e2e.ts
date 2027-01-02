@@ -33,6 +33,7 @@ async function openExecution(page: Page, options: {
   const requests: string[] = [];
   const streamHeaders: Record<string, string>[] = [];
   const role = options.role ?? 'private', shared = role !== 'private' && role !== 'privateReader';
+  let grantedCommands: string[] | undefined = commands[role];
   const user = shared ? { userId: 'member', username: 'member', roles: ['user'], isAdmin: false }
     : { userId: 'u', username: 'local-test', roles: ['admin'], isAdmin: true };
   const namespace = shared ? 'engineering' : 'default';
@@ -79,7 +80,8 @@ async function openExecution(page: Page, options: {
       if (event.operation === 'artifacts') return shared
         ? route.fulfill({ status: 403, json: { message: 'Artifact access is unavailable' } })
         : route.fulfill({ json: {data:[], nextCursor:null} });
-      if (event.operation === 'capabilities') return route.fulfill({ json: { commands: commands[role], files: role === 'private',
+      if (event.operation === 'capabilities' && !grantedCommands) return route.fulfill({ status: 503, json: { message: 'Capabilities unavailable' } });
+      if (event.operation === 'capabilities') return route.fulfill({ json: { commands: grantedCommands, files: role === 'private',
         artifacts: !shared, checkpoints: !shared, restore: role === 'private', fork: role === 'private', budget: role === 'private', webhooks: false } });
       if (event.operation === 'budget' && !shared) return route.fulfill({ json: budget });
       if (event.operation === 'runs') return route.fulfill({ json: {items:sessionRuns(), cursor:null} });
@@ -98,7 +100,7 @@ async function openExecution(page: Page, options: {
         budget = { maxModelCalls, revision: budget.revision + 1 };
         return route.fulfill({ json: budget });
       }
-      if (!commands[role].includes(event.operation)) return route.fulfill({ status: 403, json: { message: 'Unsupported command' } });
+      if (!grantedCommands?.includes(event.operation)) return route.fulfill({ status: 403, json: { message: 'Unsupported command' } });
       if (options.delayFirstInput && writeNumber === 1) await inputGate;
       if ((options.failSecondWrite && writeNumber === 2) || (failFirstWrite && (event.operation === 'cancel' ? ++cancelAttempts : ++attempts) === 1))
         return route.fulfill({ status: 503, json: { message: 'Temporary admission response failure' } });
@@ -140,7 +142,8 @@ async function openExecution(page: Page, options: {
   await page.goto('/managed/sessions/s?tab=execution');
   await expect(page.getByRole('heading', { name: 'Execution', exact: true })).toBeVisible();
   await expect(page.getByRole('button', { name: 't', exact: true })).toBeVisible();
-  return { writes, requests, signal, streamHeaders, releaseResync, releaseInput };
+  return { writes, requests, signal, streamHeaders, releaseResync, releaseInput,
+    setCommands: (value: string[] | undefined) => { grantedCommands = value; } };
 }
 
 test('Execution restores a snapshot after resync and consumes events on the authenticated reattach', async ({ page }) => {
@@ -350,6 +353,48 @@ for (const operation of ['submit', 'steer'] as const) {
       } });
     });
   }
+}
+
+for (const operation of ['steer', 'inject'] as const) {
+  test(`${operation}: capability recovery preserves the draft and retry key unless revoked`, async ({ page }) => {
+    const fixture = await openExecution(page, { failFirstWrite: true, failSecondWrite: true });
+    const mode = page.getByLabel('Input operation'), message = page.getByLabel('New turn message');
+    const send = page.getByRole('button', { name: 'Send', exact: true });
+    const refresh = page.getByRole('button', { name: 'Refresh', exact: true });
+    await mode.selectOption(operation);
+    await message.fill('Input for this turn');
+    await send.click();
+    await expect(page.getByRole('alert')).toBeVisible();
+
+    fixture.setCommands(undefined);
+    await refresh.click();
+    await expect(send).toHaveCount(0);
+    expect(fixture.writes).toHaveLength(1);
+    fixture.setCommands(commands.private);
+    await refresh.click();
+    await expect(mode).toHaveValue(operation);
+    await expect(message).toHaveValue('Input for this turn');
+    await send.click();
+    await expect(page.getByRole('alert')).toBeVisible();
+    expect(fixture.writes[0].key).toBeTruthy();
+    expect(fixture.writes[1]).toEqual(fixture.writes[0]);
+
+    fixture.setCommands(['submit']);
+    await refresh.click();
+    await expect(mode).toHaveValue('submit');
+    await expect(message).toHaveValue('');
+    await expect(send).toBeDisabled();
+    expect(fixture.writes).toHaveLength(2);
+
+    fixture.setCommands(commands.private);
+    await refresh.click();
+    await mode.selectOption(operation);
+    await message.fill('Input for this turn');
+    await send.click();
+    await expect(message).toHaveValue('');
+    expect(fixture.writes[2].key).toBeTruthy();
+    expect(fixture.writes[2].key).not.toBe(fixture.writes[0].key);
+  });
 }
 
 test('supported controls use session commands and retain the key after an uncertain response', async ({ page }) => {

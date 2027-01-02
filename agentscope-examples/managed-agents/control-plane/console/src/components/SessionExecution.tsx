@@ -96,7 +96,7 @@ function SessionExecutionView({ sessionId, readOnly = false, initialMessage = ''
     cancelKeys.current.delete(turn);
   }
 
-  const available = (command: 'cancel' | 'steer' | 'inject') => canControlTurn(sessionCapabilities?.commands ?? [], selectedTurn, command);
+  const available = (command: 'cancel' | 'steer' | 'inject') => canControlTurn(sessionCapabilities?.commands, selectedTurn, command);
   const canSubmit = !!sessionCapabilities?.commands.includes('submit');
   const [connection, setConnection] = useState('loading');
   const [error, setError] = useState('');
@@ -170,7 +170,8 @@ function SessionExecutionView({ sessionId, readOnly = false, initialMessage = ''
   const [draftTurn, setDraftTurn] = useState<string>();
   const modeAvailable = mode === 'submit' ? canSubmit : available(mode);
   useEffect(() => {
-    if (mode === 'submit' || (draftTurn === selectedTurnId && modeAvailable)) return;
+    // Unknown commands block sending, but do not invalidate a draft for the same turn.
+    if (mode === 'submit' || (draftTurn === selectedTurnId && modeAvailable !== false)) return;
     draftRevision.current++;
     setMode('submit'); setDraftTurn(undefined); setMessage(''); setFile(undefined); setSubmission(undefined);
     if (fileInput.current) fileInput.current.value = '';

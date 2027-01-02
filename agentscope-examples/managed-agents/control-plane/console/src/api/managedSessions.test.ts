@@ -55,7 +55,9 @@ it.each([
 ])('filters cancel and supplemental input by Turn status %s', (status, cancel, adjust) => {
   const turn = { id: 'r', sessionId: 's', createdAt: 0, status: String(status) };
   for (const command of ['cancel', 'steer', 'inject'] as const) {
-    expect(canControlTurn([command], turn, command)).toBe(command === 'cancel' ? cancel : adjust);
+    const eligible = command === 'cancel' ? cancel : adjust;
+    expect(canControlTurn([command], turn, command)).toBe(eligible);
+    expect(canControlTurn(undefined, turn, command)).toBe(eligible ? undefined : false);
     expect(canControlTurn([], turn, command)).toBe(false);
     expect(canControlTurn([command], { ...turn, cancellationRequested: true }, command)).toBe(false);
   }

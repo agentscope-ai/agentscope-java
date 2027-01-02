@@ -199,11 +199,11 @@ export const getAgentSessionCapabilities = async (session: string, signal?: Abor
   return { session_id: session, runtime_kind: 'managed', configuration_revision: '', commands: Array.isArray(value.commands) ? value.commands : [], capabilities: {
     files: value.files, file_input: false, artifacts: value.artifacts, checkpoints: value.checkpoints, checkpoint_restore: value.restore, fork: value.fork, budget: value.budget === true } };
 };
-export function canControlTurn(commands: string[], turn: AgentTurn | undefined, command: 'cancel' | 'steer' | 'inject') {
-  if (!turn || turn.cancellationRequested || !commands.includes(command)) return false;
+export function canControlTurn(commands: string[] | undefined, turn: AgentTurn | undefined, command: 'cancel' | 'steer' | 'inject') {
+  if (!turn || turn.cancellationRequested) return false;
   const started = ['running', 'requires_action', 'pausing', 'paused'].includes(turn.status);
-  if (command === 'cancel') return started || turn.status === 'queued';
-  return started;
+  if (!started && !(command === 'cancel' && turn.status === 'queued')) return false;
+  return commands?.includes(command);
 }
 /** The required-actions projection has already reconciled accepted and withdrawn responses. */
 export function canAnswerConfirmation(commands: string[], turn: AgentTurn | undefined, action: AgentSessionEvent) {
