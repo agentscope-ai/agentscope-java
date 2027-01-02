@@ -126,21 +126,15 @@ public class QuartzAgentScheduler implements AgentScheduler {
 
     private final Scheduler scheduler;
     private final Map<String, QuartzScheduleAgentTask> tasks = new ConcurrentHashMap<>();
-    private final String schedulerId;
+    private final QuartzAgentSchedulerRegistry.Registration registration;
 
-    private QuartzAgentScheduler(Scheduler scheduler, String schedulerId) {
+    private QuartzAgentScheduler(
+            Scheduler scheduler, QuartzAgentSchedulerRegistry.Registration registration) {
         if (scheduler == null) {
             throw new IllegalArgumentException("Scheduler must not be null");
         }
         this.scheduler = scheduler;
-        this.schedulerId = schedulerId;
-    }
-
-    /**
-     * Register this scheduler instance in the registry.
-     */
-    private void register() {
-        QuartzAgentSchedulerRegistry.register(schedulerId, this);
+        this.registration = registration;
     }
 
     boolean reserve(String name) {
@@ -243,6 +237,8 @@ public class QuartzAgentScheduler implements AgentScheduler {
                 try {
                     if (isManualTask(existing)
                             || existing.matchesJob(scheduler.getJobDetail(existing.getJobKey()))) {
+                        // A previous write may have failed with an unreadable store outcome.
+                        existing.markRegistered();
                         logger.warn(
                                 "Task '{}' is already scheduled, returning existing task", jobName);
                         return existing;
@@ -269,7 +265,7 @@ public class QuartzAgentScheduler implements AgentScheduler {
                 JobBuilder.newJob(AgentQuartzJob.class)
                         .withIdentity(jobKey)
                         .storeDurably(true)
-                        .usingJobData("schedulerId", schedulerId)
+                        .usingJobData("schedulerId", registration.id)
                         .usingJobData("taskName", jobName)
                         .build();
 
@@ -355,7 +351,23 @@ public class QuartzAgentScheduler implements AgentScheduler {
             if (trigger != null) {
                 // The single-trigger overload can leave a durable job on a RAMJobStore trigger
                 // collision. The non-replacing bulk API checks both keys before storing either.
-                scheduler.scheduleJob(jobDetail, Set.of(trigger), false);
+                try {
+                    scheduler.scheduleJob(jobDetail, Set.of(trigger), false);
+                } catch (SchedulerException | RuntimeException | Error failure) {
+                    // A listener may throw after the store commits. Never delete by key here:
+                    // another facade can replace the job between a read and a delete.
+                    try {
+                        if (task.matchesJob(scheduler.getJobDetail(jobKey))) {
+                            task.markRegistered();
+                        } else {
+                            tasks.remove(jobName, task);
+                        }
+                    } catch (SchedulerException | RuntimeException readFailure) {
+                        // Keep the runtime pending: a same-name retry will check again.
+                        failure.addSuppressed(readFailure);
+                    }
+                    throw failure;
+                }
             }
             task.markRegistered();
             logger.info("Successfully scheduled task '{}' with mode {}", jobName, mode);
@@ -363,8 +375,6 @@ public class QuartzAgentScheduler implements AgentScheduler {
         } catch (SchedulerException e) {
             logger.error("Failed to schedule task '{}'", jobName, e);
             throw new RuntimeException("Failed to schedule task: " + jobName, e);
-        } finally {
-            if (!task.isRegistered()) tasks.remove(jobName, task);
         }
 
         return task;
@@ -526,7 +536,7 @@ public class QuartzAgentScheduler implements AgentScheduler {
         } catch (SchedulerException e) {
             logger.error("Error occurred while shutting down QuartzAgentScheduler", e);
         } finally {
-            QuartzAgentSchedulerRegistry.unregister(schedulerId);
+            registration.release();
         }
     }
 
@@ -873,8 +883,13 @@ public class QuartzAgentScheduler implements AgentScheduler {
          * @throws RuntimeException if initialization fails
          */
         public QuartzAgentScheduler build() {
+            if (schedulerId == null || schedulerId.isBlank()) {
+                throw new IllegalArgumentException("Quartz scheduler ID must not be blank");
+            }
             Scheduler scheduler = this.scheduler;
             boolean internal = false;
+            var registration = QuartzAgentSchedulerRegistry.reserve(schedulerId);
+            boolean built = false;
             try {
                 if (scheduler == null) {
                     scheduler = new StdSchedulerFactory().getScheduler();
@@ -885,13 +900,14 @@ public class QuartzAgentScheduler implements AgentScheduler {
                     throw new IllegalArgumentException("Scheduler must not be null");
                 }
 
+                QuartzAgentScheduler agentScheduler =
+                        new QuartzAgentScheduler(scheduler, registration);
+                registration.publish(agentScheduler);
                 if (autoStart) {
                     scheduler.start();
                     logger.info("Quartz scheduler started successfully");
                 }
-                QuartzAgentScheduler agentScheduler =
-                        new QuartzAgentScheduler(scheduler, schedulerId);
-                agentScheduler.register();
+                built = true;
                 return agentScheduler;
             } catch (SchedulerException e) {
                 if (internal && scheduler != null) {
@@ -903,6 +919,8 @@ public class QuartzAgentScheduler implements AgentScheduler {
                 }
                 logger.error("Failed to build QuartzAgentScheduler", e);
                 throw new RuntimeException(e);
+            } finally {
+                if (!built) registration.release();
             }
         }
     }

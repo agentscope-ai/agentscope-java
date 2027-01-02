@@ -69,6 +69,10 @@ With `fixedDelay(...)`, a failure during Agent execution is recorded by Quartz a
 
 A start-now trigger can fire before `schedule(...)` returns. The task is available for that firing, but not for lookup or management until registration succeeds. Wrappers of the same Quartz `Scheduler` object reserve only the name being changed: a conflicting `schedule(...)` throws `IllegalStateException` instead of waiting inside a listener, and a conflicting named control returns `false`. Retry after the operation finishes. A job or trigger key collision does not replace the existing entry or leave a new durable job behind.
 
+Each live wrapper in a JVM must have a distinct `schedulerId`. The default remains `default-scheduler`; attempting to claim an occupied ID throws `IllegalStateException` before starting Quartz. An ID can be reused after shutdown.
+
+A failure from `schedule(...)` does not prove that Quartz rejected the write: a listener can fail after the job and trigger have been stored. Retry `schedule(...)` on the same wrapper with the same name and configuration. If the stored registration ID matches, the retry returns the original executable task without adding a trigger. If the store cannot yet be read, the registration stays pending until a retry can confirm the outcome. Reconciliation never deletes a job by name.
+
 Cancelling a stored task by handle checks its registration ID, whereas `cancel(name)` targets the current task. A restored handle cannot delete a legacy job without a registration ID; use `cancel(name)` if you intend to delete whichever job currently has that name. Quartz offers `deleteJob(JobKey)`, not an atomic compare-and-delete. If separate `Scheduler` objects, cluster nodes, or direct Quartz callers share a store, one can replace the job between the ID check and deletion. Serialize cancellation and reuse of the same name across those writers, or use a new name for each generation.
 
 Runtime control:

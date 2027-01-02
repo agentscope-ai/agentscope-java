@@ -42,7 +42,9 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.quartz.JobDetail;
 import org.quartz.JobKey;
 import org.quartz.Scheduler;
+import org.quartz.SchedulerException;
 import org.quartz.Trigger.TriggerState;
+import org.quartz.impl.SchedulerRepository;
 import org.quartz.impl.StdSchedulerFactory;
 import org.quartz.listeners.SchedulerListenerSupport;
 
@@ -66,16 +68,13 @@ class QuartzRegistrationListenerTest {
         props.setProperty("org.quartz.scheduler.instanceName", "listener-" + UUID.randomUUID());
         props.setProperty("org.quartz.threadPool.threadCount", "2");
         quartz = new StdSchedulerFactory(props).getScheduler();
-        owner = controller();
-        peer = controller();
-    }
-
-    private QuartzAgentScheduler controller() {
-        return QuartzAgentScheduler.builder()
-                .scheduler(quartz)
-                .schedulerId(UUID.randomUUID().toString())
-                .autoStart(false)
-                .build();
+        owner = QuartzAgentScheduler.builder().scheduler(quartz).autoStart(false).build();
+        peer =
+                QuartzAgentScheduler.builder()
+                        .scheduler(quartz)
+                        .schedulerId(UUID.randomUUID().toString())
+                        .autoStart(false)
+                        .build();
     }
 
     @AfterEach
@@ -116,6 +115,82 @@ class QuartzRegistrationListenerTest {
         var result = caller.submit(() -> owner.schedule(config(NAME, model), SCHEDULE));
         assertTrue(entered.await(5, SECONDS), "expected jobAdded");
         return result;
+    }
+
+    @Test
+    void duplicateDefaultIdDoesNotStartQuartzOrDisplacePendingOwner() throws Exception {
+        var registration = registerInListener(new StubModelConfig());
+        try {
+            assertThrows(
+                    IllegalStateException.class,
+                    () -> QuartzAgentScheduler.builder().scheduler(quartz).build());
+            var schedulers = List.copyOf(SchedulerRepository.getInstance().lookupAll());
+            assertThrows(IllegalStateException.class, () -> QuartzAgentScheduler.builder().build());
+            assertEquals(schedulers, List.copyOf(SchedulerRepository.getInstance().lookupAll()));
+            assertFalse(quartz.isStarted());
+            assertSame(owner, QuartzAgentSchedulerRegistry.get("default-scheduler"));
+            assertNull(peer.getScheduledAgent(NAME));
+            assertTrue(peer.getAllScheduleAgentTasks().isEmpty());
+            assertNull(peer.getStatus(NAME));
+        } finally {
+            release.countDown();
+        }
+        assertSame(registration.get(5, SECONDS), peer.getScheduledAgent(NAME));
+    }
+
+    @Test
+    void jobAddedErrorAfterCommitPreservesTheExecutableRegistration() throws Exception {
+        var error = new AssertionError("jobAdded failed after commit");
+        quartz.getListenerManager()
+                .addSchedulerListener(
+                        new SchedulerListenerSupport() {
+                            @Override
+                            public void jobAdded(JobDetail detail) {
+                                throw error;
+                            }
+                        });
+        var ran = new CountDownLatch(1);
+        var config = config(NAME, new StubModelConfig(ran::countDown));
+        assertSame(
+                error, assertThrows(AssertionError.class, () -> owner.schedule(config, SCHEDULE)));
+        var stored = quartz.getJobDetail(JobKey.jobKey(NAME, "agentscope-quartz"));
+        var task = owner.schedule(config, SCHEDULE);
+        assertEquals(stored.getJobDataMap().getString("registrationId"), task.getId());
+        assertSame(task, peer.getScheduledAgent(NAME));
+        assertEquals(1, quartz.getTriggersOfJob(stored.getKey()).size());
+        quartz.start();
+        assertTrue(ran.await(10, SECONDS));
+    }
+
+    @Test
+    void failureAfterReplacementLeavesTheOtherRegistrationUntouched() throws Exception {
+        var error = new AssertionError("listener replaced the stored job");
+        quartz.getListenerManager()
+                .addSchedulerListener(
+                        new SchedulerListenerSupport() {
+                            @Override
+                            public void jobAdded(JobDetail detail) {
+                                if ("replacement"
+                                        .equals(detail.getJobDataMap().getString("registrationId")))
+                                    return;
+                                var replacement =
+                                        detail.getJobBuilder()
+                                                .usingJobData("registrationId", "replacement")
+                                                .build();
+                                try {
+                                    quartz.addJob(replacement, true);
+                                } catch (SchedulerException e) {
+                                    throw new AssertionError(e);
+                                }
+                                throw error;
+                            }
+                        });
+        var config = config(NAME, new StubModelConfig());
+        assertSame(
+                error, assertThrows(AssertionError.class, () -> owner.schedule(config, SCHEDULE)));
+        assertNull(owner.getLocalTask(NAME));
+        assertEquals("replacement", peer.getScheduledAgent(NAME).getId());
+        assertEquals(TriggerState.NORMAL, peer.getStatus(NAME));
     }
 
     @Test

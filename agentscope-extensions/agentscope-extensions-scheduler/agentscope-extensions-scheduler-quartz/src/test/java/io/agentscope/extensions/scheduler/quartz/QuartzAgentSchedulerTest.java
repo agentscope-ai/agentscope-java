@@ -19,6 +19,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -82,7 +83,7 @@ class QuartzAgentSchedulerTest {
 
     @BeforeEach
     void setUp() {
-        scheduler = QuartzAgentScheduler.builder().autoStart(true).build();
+        scheduler = QuartzAgentScheduler.builder().schedulerId("scheduler-under-test").build();
     }
 
     @Test
@@ -1093,6 +1094,59 @@ class QuartzAgentSchedulerTest {
                         .build();
         return (QuartzScheduleAgentTask)
                 scheduler.schedule(config, ScheduleConfig.builder().fixedDelay(1000L).build());
+    }
+
+    @Test
+    void staleShutdownCannotUnregisterNewOwnerOfSameId() {
+        var previous = QuartzAgentScheduler.builder().scheduler(mock(Scheduler.class)).build();
+        previous.shutdown();
+        var replacement = QuartzAgentScheduler.builder().scheduler(mock(Scheduler.class)).build();
+        try {
+            previous.shutdown();
+            assertSame(replacement, QuartzAgentSchedulerRegistry.get("default-scheduler"));
+        } finally {
+            replacement.shutdown();
+        }
+    }
+
+    @Test
+    void retryConfirmsRegistrationAfterStoreReadFailure() throws SchedulerException {
+        var quartz = mock(Scheduler.class);
+        var controller = QuartzAgentScheduler.builder().scheduler(quartz).build();
+        var config =
+                RuntimeAgentConfig.builder()
+                        .name("uncertain")
+                        .modelConfig(STUB_MODEL_CONFIG)
+                        .build();
+        var schedule = ScheduleConfig.builder().fixedRate(1000L).build();
+        var failure = new AssertionError("listener failed");
+        var readFailure = new SchedulerException("store temporarily unavailable");
+        doAnswer(
+                        call -> {
+                            JobDetail detail = call.getArgument(0);
+                            when(quartz.getJobDetail(detail.getKey()))
+                                    .thenThrow(readFailure)
+                                    .thenReturn(detail);
+                            throw failure;
+                        })
+                .when(quartz)
+                .scheduleJob(any(JobDetail.class), anySet(), eq(false));
+        try {
+            assertSame(
+                    failure,
+                    assertThrows(
+                            AssertionError.class, () -> controller.schedule(config, schedule)));
+            assertSame(readFailure, failure.getSuppressed()[0]);
+            assertNull(controller.getScheduledAgent(config.getName()));
+            var pending = controller.getLocalTask(config.getName());
+            assertNotNull(pending);
+            assertSame(pending, controller.schedule(config, schedule));
+            assertSame(pending, controller.getScheduledAgent(config.getName()));
+            verify(quartz).scheduleJob(any(JobDetail.class), anySet(), eq(false));
+            verify(quartz, never()).deleteJob(any());
+        } finally {
+            controller.shutdown();
+        }
     }
 
     @Test

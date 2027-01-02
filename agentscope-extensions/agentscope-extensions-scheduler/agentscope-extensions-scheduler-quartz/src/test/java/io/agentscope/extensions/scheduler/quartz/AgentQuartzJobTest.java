@@ -56,6 +56,7 @@ class AgentQuartzJobTest {
     private QuartzScheduleAgentTask mockTask;
     private final TriggerKey triggerKey = new TriggerKey("test-trigger");
     private final String schedulerId = "test-scheduler-id";
+    private QuartzAgentSchedulerRegistry.Registration registration;
     private final String taskName = "test-task-name";
 
     @BeforeEach
@@ -81,12 +82,13 @@ class AgentQuartzJobTest {
         when(mockContext.getTrigger()).thenReturn(trigger);
 
         // Register mock scheduler
-        QuartzAgentSchedulerRegistry.register(schedulerId, mockScheduler);
+        registration = QuartzAgentSchedulerRegistry.reserve(schedulerId);
+        registration.publish(mockScheduler);
     }
 
     @AfterEach
     void tearDown() {
-        QuartzAgentSchedulerRegistry.unregister(schedulerId);
+        registration.release();
     }
 
     @Test
@@ -119,7 +121,8 @@ class AgentQuartzJobTest {
 
         // Register default scheduler
         QuartzAgentScheduler defaultScheduler = mock(QuartzAgentScheduler.class);
-        QuartzAgentSchedulerRegistry.register("default-scheduler", defaultScheduler);
+        var defaultRegistration = QuartzAgentSchedulerRegistry.reserve("default-scheduler");
+        defaultRegistration.publish(defaultScheduler);
 
         // Setup task on default scheduler
         QuartzScheduleAgentTask defaultTask = mock(QuartzScheduleAgentTask.class);
@@ -144,14 +147,14 @@ class AgentQuartzJobTest {
             // Verify
             verify(defaultTask, times(1)).runForQuartz(any(Runnable.class));
         } finally {
-            QuartzAgentSchedulerRegistry.unregister("default-scheduler");
+            defaultRegistration.release();
         }
     }
 
     @Test
     void testExecuteSchedulerNotFound() {
         // A persisted trigger fires in a JVM where its scheduler is not registered (e.g. restart)
-        QuartzAgentSchedulerRegistry.unregister(schedulerId);
+        registration.release();
         when(mockJobDetail.getKey()).thenReturn(new JobKey(taskName, "agentscope-quartz"));
 
         JobExecutionException exception =
