@@ -257,8 +257,16 @@ class ReActAgentPermissionPersistenceTest {
     }
 
     @ParameterizedTest
-    @CsvSource({"false,false", "false,true", "true,false", "true,true"})
-    void rebuiltAgentCanApproveOrDenyDurableSuspension(boolean journal, boolean approved) {
+    @CsvSource({
+        "false,false,true",
+        "false,true,true",
+        "true,false,true",
+        "true,true,true",
+        "false,true,false",
+        "true,true,false"
+    })
+    void rebuiltAgentHonorsOnlyItsOwnRegistration(
+            boolean journal, boolean approved, boolean sameRegistration) {
         Fixture f = new Fixture(journal);
         RequireUserConfirmEvent request;
         try (var first = f.agent(true)) {
@@ -273,7 +281,7 @@ class ReActAgentPermissionPersistenceTest {
         // Cancellation cleanup releases the native writer asynchronously; a replacement
         // invocation must wait for that release rather than racing the active lease.
         if (journal) await(f.writerReleased);
-        try (var resumed = f.agent(false)) {
+        try (var resumed = f.agent(false, sameRegistration ? f.toolkit : f.newToolkit())) {
             var input =
                     Msg.builder()
                             .role(MsgRole.USER)
@@ -292,7 +300,8 @@ class ReActAgentPermissionPersistenceTest {
             assertTrue(
                     MessageUtils.pendingToolUseIds(resumed.getAgentState(context()).getContext())
                             .isEmpty());
-            if (!approved)
+            boolean executes = approved && sameRegistration;
+            if (!executes)
                 assertTrue(
                         events.stream()
                                 .anyMatch(
@@ -301,7 +310,7 @@ class ReActAgentPermissionPersistenceTest {
                                                         && end.getState() == ToolResultState.DENIED
                                                         && request.getReplyId()
                                                                 .equals(end.getReplyId())));
-            assertEquals(approved ? 1 : 0, f.executed.get());
+            assertEquals(executes ? 1 : 0, f.executed.get());
         }
     }
 
@@ -326,6 +335,7 @@ class ReActAgentPermissionPersistenceTest {
         final boolean journal;
         ConflictPolicy conflictPolicy = ConflictPolicy.OVERWRITE;
         final AtomicInteger executed = new AtomicInteger();
+        final Toolkit toolkit = newToolkit();
         final CountDownLatch writerReleased = new CountDownLatch(1);
         Runnable beforeSuspensionSave = () -> {};
         final InMemoryThreadJournalStore backing = new InMemoryThreadJournalStore();
@@ -353,6 +363,10 @@ class ReActAgentPermissionPersistenceTest {
         }
 
         ReActAgent agent(boolean ask) {
+            return agent(ask, toolkit);
+        }
+
+        ReActAgent agent(boolean ask, Toolkit toolkit) {
             var calls = new AtomicInteger();
             Model model =
                     new Model() {
@@ -383,6 +397,24 @@ class ReActAgentPermissionPersistenceTest {
                                             .build());
                         }
                     };
+            var builder =
+                    ReActAgent.builder()
+                            .name("permission-agent")
+                            .model(model)
+                            .toolkit(toolkit)
+                            .conflictPolicy(conflictPolicy);
+            if (journal)
+                builder.threadJournalStore(
+                        (key, ctx) ->
+                                new InterceptedLog(
+                                        backing.open(key, ctx),
+                                        () -> beforeSuspensionSave.run(),
+                                        writerReleased));
+            else builder.stateStore(legacy);
+            return builder.build();
+        }
+
+        private Toolkit newToolkit() {
             var toolkit = new Toolkit();
             toolkit.registerAgentTool(
                     new ToolBase(
@@ -407,21 +439,7 @@ class ReActAgentPermissionPersistenceTest {
                             return Mono.just(ToolResultBlock.text("executed"));
                         }
                     });
-            var builder =
-                    ReActAgent.builder()
-                            .name("permission-agent")
-                            .model(model)
-                            .toolkit(toolkit)
-                            .conflictPolicy(conflictPolicy);
-            if (journal)
-                builder.threadJournalStore(
-                        (key, ctx) ->
-                                new InterceptedLog(
-                                        backing.open(key, ctx),
-                                        () -> beforeSuspensionSave.run(),
-                                        writerReleased));
-            else builder.stateStore(legacy);
-            return builder.build();
+            return toolkit;
         }
 
         void assertRecoverable(RequireUserConfirmEvent request) {

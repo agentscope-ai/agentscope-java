@@ -308,11 +308,6 @@ class ToolRegistry {
                         target.registerTool(
                                 toolName,
                                 registration.getTool(),
-                                new RegisteredToolFunction(
-                                        registration.getTool(),
-                                        registration.getExtendedModel(),
-                                        registration.getMcpClientName(),
-                                        registration.getPresetParameters(),
-                                        registration.getInterceptors())));
+                                registration.copyFor(registration.getTool())));
     }
 }

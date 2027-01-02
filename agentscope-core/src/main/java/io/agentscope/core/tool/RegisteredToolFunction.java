@@ -19,6 +19,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 
 /**
  * Wrapper for AgentTool with metadata for schema extension and execution.
@@ -28,6 +29,7 @@ import java.util.Map;
  */
 class RegisteredToolFunction {
 
+    private final String registrationId;
     private final AgentTool tool;
     private final ExtendedModel extendedModel; // null if no extensions
     private final String mcpClientName; // null for non-MCP tools
@@ -91,11 +93,42 @@ class RegisteredToolFunction {
             String mcpClientName,
             Map<String, Object> presetParameters,
             List<ToolCallInterceptor> interceptors) {
+        this(
+                UUID.randomUUID().toString(),
+                tool,
+                extendedModel,
+                mcpClientName,
+                presetParameters,
+                interceptors);
+    }
+
+    private RegisteredToolFunction(
+            String registrationId,
+            AgentTool tool,
+            ExtendedModel extendedModel,
+            String mcpClientName,
+            Map<String, Object> presetParameters,
+            List<ToolCallInterceptor> interceptors) {
+        this.registrationId = registrationId;
         this.tool = tool;
         this.extendedModel = extendedModel;
         this.mcpClientName = mcpClientName;
         this.presetParameters = normalizePresetParameters(presetParameters);
         this.interceptors = interceptors != null ? List.copyOf(interceptors) : List.of();
+    }
+
+    String registrationId() {
+        return registrationId;
+    }
+
+    RegisteredToolFunction copyFor(AgentTool snapshotTool) {
+        return new RegisteredToolFunction(
+                registrationId,
+                snapshotTool,
+                extendedModel,
+                mcpClientName,
+                presetParameters,
+                interceptors);
     }
 
     /**

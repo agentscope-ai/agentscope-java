@@ -331,6 +331,8 @@ Interceptors compose as an onion ordered by `order()` (higher runs outermost). F
 
 Tool batches select registrations on each subscription. In parallel mode, these registrations also determine which calls can run concurrently. A queued call checks the current groups at dispatch. If its registration was removed or replaced, the call returns `NOT_FOUND` without invoking either tool. This does not cancel calls that have already started.
 
+`ReActAgent` selects the registration before checking permissions. A pending approval is valid only for that registration, including when an agent is rebuilt from a copy of the same toolkit. If the registration was replaced, was independently recreated, or cannot be verified from older saved state, the old approval is denied. Issue a new tool call to obtain a fresh permission decision.
+
 An interceptor can also wrap the `ToolEmitter` the tool receives through `wrapEmitter(invocation, emitter)`. Progress chunks emitted through the returned emitter reach `ToolProgressEvent` subscribers and `onActingChunk` hooks only after the wrapper forwards them, so they can be inspected, rewritten, or dropped per tool:
 
 ```java

@@ -755,29 +755,29 @@ class ToolExecutor {
         List<ToolUseBlock> calls = List.copyOf(toolCalls);
         return Mono.defer(
                 () ->
-                        executeBatch(
+                        executeBoundBatch(
                                 calls,
                                 parallel,
                                 executionConfig,
                                 agent,
                                 agentRuntimeContext,
-                                requestConfig,
+                                call -> resolveBinding(call, requestConfig),
                                 executionCallback));
     }
 
-    private Mono<List<ToolResultBlock>> executeBatch(
+    Mono<List<ToolResultBlock>> executeBoundBatch(
             List<ToolUseBlock> toolCalls,
             boolean parallel,
             ExecutionConfig executionConfig,
             Agent agent,
             RuntimeContext agentRuntimeContext,
-            ToolRequestConfig requestConfig,
+            Function<ToolUseBlock, ResolvedTool> binding,
             ToolExecutionCallback executionCallback) {
         // A queued call must never run a replacement under its predecessor's concurrency policy.
         List<Flux<ToolResultBlock>> chunks = new ArrayList<>();
         List<Mono<ToolResultBlock>> safeBatch = new ArrayList<>();
         for (ToolUseBlock toolCall : toolCalls) {
-            ResolvedTool resolved = resolveBinding(toolCall, requestConfig);
+            ResolvedTool resolved = binding.apply(toolCall);
             ToolCallParam param =
                     ToolCallParam.builder()
                             .toolUseBlock(toolCall)

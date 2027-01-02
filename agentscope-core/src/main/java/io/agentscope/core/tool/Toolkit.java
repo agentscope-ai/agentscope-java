@@ -355,6 +355,64 @@ public class Toolkit {
                 .resolveTool(name, this.toolRegistry);
     }
 
+    /** Capture the registrations and group membership for an acting batch before permission checks. */
+    public ToolBindings bindTools(List<ToolUseBlock> calls, ToolRequestConfig requestConfig) {
+        return new ToolBindings(
+                calls, requestConfig != null ? requestConfig : ToolRequestConfig.NONE);
+    }
+
+    /** An invocation-local permission and dispatch view. Missing tools stay missing in this batch. */
+    public final class ToolBindings {
+        private final Map<String, ToolRequestConfig.ResolvedTool> bindings = new LinkedHashMap<>();
+        private final Map<String, Set<String>> groups = new LinkedHashMap<>();
+
+        private ToolBindings(List<ToolUseBlock> calls, ToolRequestConfig requestConfig) {
+            synchronized (toolRegistry) {
+                for (ToolUseBlock call : calls) {
+                    String name = call.getName();
+                    if (bindings.containsKey(name)) continue;
+                    var binding = requestConfig.resolveBinding(name, toolRegistry);
+                    bindings.put(name, binding);
+                    if (binding != null && binding.registration() != null) {
+                        groups.put(name, groupManager.getGroupsOfTool(name));
+                    }
+                }
+            }
+        }
+
+        public AgentTool tool(String name) {
+            var binding = bindings.get(name);
+            return binding == null ? null : binding.tool();
+        }
+
+        public String registrationId(String name) {
+            var binding = bindings.get(name);
+            return binding == null ? "unregistered" : binding.registrationId();
+        }
+
+        public boolean isGranted(String name, CapabilitySurface surface) {
+            return surface == null
+                    || !groups.containsKey(name)
+                    || surface.allowsTool(tool(name), groups.get(name));
+        }
+
+        public Mono<List<ToolResultBlock>> callToolsWithCallback(
+                List<ToolUseBlock> calls,
+                ExecutionConfig executionConfig,
+                Agent agent,
+                RuntimeContext context,
+                ToolExecutionCallback callback) {
+            return executor.executeBoundBatch(
+                    calls,
+                    config.isParallel(),
+                    resolveToolExecutionConfig(executionConfig),
+                    agent,
+                    context,
+                    call -> bindings.get(call.getName()),
+                    callback);
+        }
+    }
+
     /**
      * Gets the names of all registered tools.
      *
@@ -1274,23 +1332,23 @@ public class Toolkit {
      * allowing the agent to activate tool groups during execution.
      */
     public void registerMetaTool() {
-        if (registeredMetaTool != null
-                && toolRegistry.getTool(registeredMetaTool.getName()) == registeredMetaTool) {
-            return; // Already bound to this toolkit (including after an agent builder's copy).
+        synchronized (toolRegistry) {
+            if (registeredMetaTool != null
+                    && toolRegistry.getTool(registeredMetaTool.getName()) == registeredMetaTool) {
+                return; // Already bound to this toolkit (including after an agent builder's copy).
+            }
+            registerMetaTool(null);
         }
-        registerMetaTool(null);
     }
 
     private void registerMetaTool(RegisteredToolFunction copiedRegistration) {
         AgentTool metaTool = metaToolFactory.createResetEquippedToolsAgentTool();
-        registerAgentTool(
-                metaTool,
-                null,
-                copiedRegistration == null ? null : copiedRegistration.getExtendedModel(),
-                null,
-                copiedRegistration == null ? null : copiedRegistration.getPresetParameters(),
-                copiedRegistration == null ? List.of() : copiedRegistration.getInterceptors(),
-                RegistrationMode.REPLACE);
+        if (copiedRegistration == null) {
+            replaceAgentTool(metaTool);
+        } else {
+            toolRegistry.registerTool(
+                    metaTool.getName(), metaTool, copiedRegistration.copyFor(metaTool), true);
+        }
         registeredMetaTool = metaTool;
 
         logger.info("Registered meta tool: reset_equipped_tools");
@@ -1368,19 +1426,21 @@ public class Toolkit {
         Toolkit copy = new Toolkit(this.config);
 
         // Share tool instances (stateless/thread-safe); copy registry metadata into the target.
-        this.toolRegistry.copyTo(copy.toolRegistry);
+        AgentTool sourceMetaTool;
+        synchronized (toolRegistry) {
+            this.toolRegistry.copyTo(copy.toolRegistry);
+            this.groupManager.copyTo(copy.groupManager);
+            sourceMetaTool = registeredMetaTool;
+        }
         for (AgentTool tool : excludedTools) {
             copy.toolRegistry.removeToolIfSame(tool.getName(), tool);
         }
 
-        // Deep-copy tool groups and activation flags for isolated group state.
-        this.groupManager.copyTo(copy.groupManager);
-
         // The framework meta tool captures its owner's group manager; bind it to the copy.
-        if (registeredMetaTool != null) {
+        if (sourceMetaTool != null) {
             RegisteredToolFunction registration =
-                    copy.toolRegistry.getRegisteredTool(registeredMetaTool.getName());
-            if (registration != null && registration.getTool() == registeredMetaTool) {
+                    copy.toolRegistry.getRegisteredTool(sourceMetaTool.getName());
+            if (registration != null && registration.getTool() == sourceMetaTool) {
                 copy.registerMetaTool(registration);
             }
         }

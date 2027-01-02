@@ -16,6 +16,7 @@
 package io.agentscope.core.tool;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
@@ -68,6 +69,28 @@ import reactor.core.publisher.Mono;
 class PerToolInterceptorTest {
 
     private static final Duration TIMEOUT = Duration.ofSeconds(5);
+
+    @Test
+    void toolkitSnapshotsPreserveRegistrationsRatherThanToolObjectIdentity() {
+        Toolkit toolkit = new Toolkit();
+        var tool = new TextTool("lookup", "ok", List.of());
+        toolkit.registerAgentTool(tool);
+        toolkit.registerMetaTool();
+        String meta = "reset_equipped_tools";
+        var calls =
+                List.of(
+                        new ToolUseBlock("call", tool.getName(), Map.of()),
+                        new ToolUseBlock("meta", meta, Map.of()));
+        var original = toolkit.bindTools(calls, ToolRequestConfig.NONE);
+        var copy = toolkit.copy();
+        assertEquals(
+                original.registrationId(meta), copy.bindTools(calls, null).registrationId(meta));
+        String id = original.registrationId(tool.getName());
+        assertEquals(id, copy.bindTools(calls, null).registrationId(tool.getName()));
+        toolkit.replaceAgentTool(tool);
+        assertNotEquals(id, toolkit.bindTools(calls, null).registrationId(tool.getName()));
+        assertEquals(id, copy.bindTools(calls, null).registrationId(tool.getName()));
+    }
 
     /** Concurrency-safe ToolBase subclass recording received inputs and returning a fixed text. */
     static final class TextTool extends ToolBase {

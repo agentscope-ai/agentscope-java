@@ -331,6 +331,8 @@ public class TenantAwareTool extends ToolBase {
 
 工具批次在每次订阅时选择工具注册。并行模式下，这些注册也决定哪些调用可以并发执行。排队的调用在派发时检查当前分组；如果原注册已被移除或替换，调用返回 `NOT_FOUND`，既不执行原工具，也不执行替换工具。已经开始的调用不会因此取消。
 
+`ReActAgent` 在检查权限前选定工具注册。待确认的授权只对该注册有效；从同一 Toolkit 的副本重建智能体时，未变更的注册可继续使用原确认。如果注册已被替换、被独立重建，或旧版保存的状态无法核验注册身份，原确认会被拒绝。此时需要重新发起工具调用以获得新的权限判定。
+
 拦截器还可以通过 `wrapEmitter(invocation, emitter)` 包裹工具收到的 `ToolEmitter`。工具通过返回的 emitter 发出的进度分片，只有经包装器转发后才会到达 `ToolProgressEvent` 订阅者与 `onActingChunk` hook，因此可以按工具查看、改写或丢弃这些分片：
 
 ```java

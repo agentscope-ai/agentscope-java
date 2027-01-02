@@ -80,7 +80,13 @@ public record ToolRequestConfig(
     }
 
     /** A backend binding and its metadata, or a request-scoped external with no registration. */
-    record ResolvedTool(AgentTool tool, RegisteredToolFunction registration) {}
+    record ResolvedTool(AgentTool tool, RegisteredToolFunction registration) {
+        String registrationId() {
+            return registration != null
+                    ? registration.registrationId()
+                    : ((SchemaOnlyTool) tool).requestBindingId();
+        }
+    }
 
     /**
      * Resolves the tool visible for {@code name} under this request config: an external tool takes
