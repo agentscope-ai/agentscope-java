@@ -104,6 +104,10 @@ UserMessage msg =
                 .build();
 ```
 
+### Preprocessing an image
+
+If you use `MediaUtils.urlToRgbaImageInputStream(...)` to convert a local or remote image to an RGBA PNG before creating a media block, the utility closes its source stream when decoding finishes or fails. The returned PNG stream is independent of that source. Close the returned stream with try-with-resources after consuming it.
+
 ### Accessing content
 
 `Msg` provides helpers for extracting specific block types:
