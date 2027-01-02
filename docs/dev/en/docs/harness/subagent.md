@@ -215,6 +215,8 @@ There are three common ways to collect asynchronous results:
 - **Targeted task check**: call `task_output(task_id, block=false)` to inspect one task's current state or final result.
 - **Wait barrier (preferred for must-collect-all)**: call `wait_async_results(task_ids="id1,id2")` or `wait_async_results(wait_all=true)`. Barrier mode waits until the set is terminal and **embeds each task's result in the tool return**, so you can continue immediately. `wait_all=true` uses a snapshot of unfinished tasks at call start and does not add tasks created while waiting.
 
+After two consecutive timeouts in the same session, a barrier call immediately reports that the wait budget is exhausted if any requested task is still running. Notifications from other tasks do not reset this limit. Use `task_list` or `task_output(task_id, block=false)` to check progress.
+
 > **Legacy inbox-any**: calling `wait_async_results` without `task_ids` and without `wait_all` only waits until *any* inbox message arrives. That is not a wait-all barrier — use `task_ids` or `wait_all=true` when every task in a group must finish.
 
 ## Send a follow-up to an existing subagent
