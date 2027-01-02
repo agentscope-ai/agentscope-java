@@ -31,6 +31,8 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anySet;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 
 import io.agentscope.core.hook.Hook;
@@ -54,6 +56,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.quartz.CronTrigger;
 import org.quartz.JobBuilder;
 import org.quartz.JobDetail;
@@ -61,6 +64,7 @@ import org.quartz.JobExecutionContext;
 import org.quartz.JobExecutionException;
 import org.quartz.JobKey;
 import org.quartz.Scheduler;
+import org.quartz.SchedulerException;
 import org.quartz.SimpleTrigger;
 import org.quartz.Trigger;
 import org.quartz.Trigger.TriggerState;
@@ -68,6 +72,7 @@ import org.quartz.TriggerBuilder;
 import org.quartz.TriggerKey;
 import org.quartz.impl.StdSchedulerFactory;
 import org.quartz.listeners.JobListenerSupport;
+import org.quartz.listeners.SchedulerListenerSupport;
 import reactor.core.publisher.Mono;
 
 @Timeout(20)
@@ -536,6 +541,91 @@ class QuartzFixedDelayIntegrationTest {
         var replacement = scheduleFixedDelay(new StubModelConfig(), "replacement");
         restored.cancel();
         assertSame(replacement, scheduler.getScheduledAgent(TASK));
+    }
+
+    @Test
+    void handleRemainsExecutableWhenDeleteFailsAndReadbackIsUnavailable() throws Exception {
+        var facade = mock(Scheduler.class, delegatesTo(quartz));
+        var owner = newController(facade);
+        try {
+            var task =
+                    (QuartzScheduleAgentTask)
+                            owner.schedule(
+                                    config(new StubModelConfig(), "original"),
+                                    ScheduleConfig.builder().fixedDelay(DELAY_MS).build());
+            var key = task.getJobKey();
+            var stored = quartz.getJobDetail(key);
+            doReturn(stored)
+                    .doThrow(new SchedulerException("readback failed"))
+                    .doReturn(stored)
+                    .when(facade)
+                    .getJobDetail(key);
+            doThrow(new SchedulerException("delete failed"))
+                    .doReturn(false)
+                    .doAnswer(call -> quartz.deleteJob(key))
+                    .when(facade)
+                    .deleteJob(key);
+            for (int attempt = 0; attempt < 2; attempt++) {
+                assertThrows(IllegalStateException.class, task::cancel);
+                assertFalse(task.isCancelled());
+                assertSame(task, owner.getScheduledAgent(TASK));
+                assertNotNull(task.run().block());
+            }
+            task.cancel();
+            assertTrue(task.isCancelled());
+            assertFalse(quartz.checkExists(key));
+            assertThrows(IllegalStateException.class, task::run);
+        } finally {
+            owner.shutdown(false);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void deleteFailureAfterCommitRetiresOnlyOriginalRegistration(boolean replace) throws Exception {
+        var task = scheduleFixedDelay(new StubModelConfig(), "original");
+        var key = task.getJobKey();
+        assertTrue(scheduler.pause(TASK));
+        var facade = mock(Scheduler.class, delegatesTo(quartz));
+        var controller = newController(facade);
+        var error = new AssertionError("listener failed after delete");
+        quartz.getListenerManager()
+                .addSchedulerListener(
+                        new SchedulerListenerSupport() {
+                            @Override
+                            public void jobDeleted(JobKey deleted) {
+                                assertEquals(key, deleted);
+                                if (replace) {
+                                    scheduleFixedDelay(new StubModelConfig(), "replacement");
+                                    assertTrue(scheduler.pause(TASK));
+                                }
+                                throw error;
+                            }
+                        });
+        try {
+            assertSame(
+                    error,
+                    assertThrows(
+                            AssertionError.class,
+                            () -> {
+                                if (replace) controller.cancel(TASK);
+                                else task.cancel();
+                            }));
+            assertTrue(task.isCancelled());
+            assertFalse(quartz.getPausedTriggerGroups().contains(task.fixedDelayGroup()));
+            task.cancel();
+            if (replace) {
+                var replacement = scheduler.getLocalTask(TASK);
+                assertNotEquals(task.getId(), replacement.getId());
+                assertFalse(replacement.isCancelled());
+                assertEquals(TriggerState.PAUSED, scheduler.getStatus(TASK));
+            } else {
+                assertNull(scheduler.getLocalTask(TASK));
+                assertFalse(quartz.checkExists(key));
+            }
+        } finally {
+            controller.shutdown(false);
+        }
     }
 
     @Test

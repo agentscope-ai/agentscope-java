@@ -209,8 +209,13 @@ public class BaseScheduleAgentTask implements ScheduleAgentTask<Msg> {
      */
     @Override
     public void cancel() {
-        cancelled.set(true);
+        markCancelled();
         cancelSchedule();
+    }
+
+    /** Disable execution once the task's cancellation is confirmed. */
+    protected final void markCancelled() {
+        cancelled.set(true);
     }
 
     /** Remove this registration from its scheduler. */

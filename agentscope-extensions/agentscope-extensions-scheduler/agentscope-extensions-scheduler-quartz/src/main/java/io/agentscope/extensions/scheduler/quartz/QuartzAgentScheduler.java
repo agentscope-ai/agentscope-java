@@ -247,6 +247,7 @@ public class QuartzAgentScheduler implements AgentScheduler {
                     throw new RuntimeException("Failed to check registration: " + jobName, e);
                 }
                 tasks.remove(jobName, existing);
+                existing.retire();
             }
             return registerTask(jobName, runtimeConfig, scheduleConfig, input);
         } finally {
@@ -404,40 +405,82 @@ public class QuartzAgentScheduler implements AgentScheduler {
     boolean cancelRegistration(String name, QuartzScheduleAgentTask expected) {
         JobKey jobKey = new JobKey(name, "agentscope-quartz");
         if (expected != null && expected.isManualRegistration()) {
-            return tasks.remove(name, expected);
+            tasks.remove(name, expected);
+            expected.retire();
+            return true;
         }
         try {
             JobDetail current = scheduler.getJobDetail(jobKey);
             if (expected != null && !expected.matchesJob(current)) {
                 tasks.remove(name, expected);
-                return false;
+                expected.retire();
+                return true;
             }
             if (current == null) {
                 QuartzScheduleAgentTask local = tasks.get(name);
-                return local != null && tasks.remove(name, local) && isManualTask(local);
+                if (local == null || !tasks.remove(name, local)) return false;
+                local.retire();
+                return isManualTask(local);
             }
-            if (isPending(current) || !scheduler.deleteJob(jobKey)) return false;
-            // Also clear the executable runtime on its owning wrapper (if it is in this JVM).
-            // Removing by instance cannot evict a replacement even if a different facade races us.
-            String ownerId = current.getJobDataMap().getString("schedulerId");
-            QuartzAgentScheduler owner =
-                    ownerId == null ? null : QuartzAgentSchedulerRegistry.get(ownerId);
-            removeMatchingTask(name, current);
-            if (owner != null && owner != this) owner.removeMatchingTask(name, current);
-            String group = current.getJobDataMap().getString("fixedDelayTriggerGroup");
-            if (group != null) {
+            if (isPending(current)) return false;
+            boolean deleted;
+            try {
+                deleted = scheduler.deleteJob(jobKey);
+            } catch (SchedulerException | RuntimeException | Error failure) {
                 try {
-                    scheduler.resumeTriggers(GroupMatcher.triggerGroupEquals(group));
-                } catch (SchedulerException e) {
-                    logger.warn(
-                            "Failed to clear trigger group pause for cancelled task '{}'", name, e);
+                    reconcileDelete(name, current, expected);
+                } catch (SchedulerException | RuntimeException | Error readFailure) {
+                    if (readFailure != failure) failure.addSuppressed(readFailure);
                 }
+                throw failure;
             }
+            if (!deleted) {
+                boolean gone = reconcileDelete(name, current, expected);
+                return expected != null && gone;
+            }
+            finishCancellation(name, current, expected, null);
             logger.info("Successfully cancelled task '{}'", name);
             return true;
         } catch (SchedulerException e) {
             logger.error("Failed to cancel task '{}'", name, e);
             return false;
+        }
+    }
+
+    private boolean reconcileDelete(
+            String name, JobDetail current, QuartzScheduleAgentTask expected)
+            throws SchedulerException {
+        JobDetail remaining = scheduler.getJobDetail(current.getKey());
+        String id = current.getJobDataMap().getString("registrationId");
+        if (remaining != null
+                && (id == null
+                        || id.equals(remaining.getJobDataMap().getString("registrationId")))) {
+            return false;
+        }
+        finishCancellation(name, current, expected, remaining);
+        return true;
+    }
+
+    private void finishCancellation(
+            String name, JobDetail current, QuartzScheduleAgentTask expected, JobDetail remaining) {
+        if (expected != null) expected.retire();
+        // Also clear the executable runtime on its owning wrapper (if it is in this JVM).
+        String ownerId = current.getJobDataMap().getString("schedulerId");
+        QuartzAgentScheduler owner =
+                ownerId == null ? null : QuartzAgentSchedulerRegistry.get(ownerId);
+        removeMatchingTask(name, current);
+        if (owner != null && owner != this) owner.removeMatchingTask(name, current);
+        String group = current.getJobDataMap().getString("fixedDelayTriggerGroup");
+        String remainingGroup =
+                remaining == null
+                        ? null
+                        : remaining.getJobDataMap().getString("fixedDelayTriggerGroup");
+        if (group != null && !group.equals(remainingGroup)) {
+            try {
+                scheduler.resumeTriggers(GroupMatcher.triggerGroupEquals(group));
+            } catch (SchedulerException e) {
+                logger.warn("Failed to clear trigger group pause for cancelled task '{}'", name, e);
+            }
         }
     }
 
@@ -472,7 +515,10 @@ public class QuartzAgentScheduler implements AgentScheduler {
 
     private void removeMatchingTask(String name, JobDetail detail) {
         QuartzScheduleAgentTask local = tasks.get(name);
-        if (local != null && local.matchesJob(detail)) tasks.remove(name, local);
+        if (local != null && local.matchesJob(detail)) {
+            local.retire();
+            tasks.remove(name, local);
+        }
     }
 
     private QuartzScheduleAgentTask findRuntimeTask(JobDetail detail) {

@@ -98,18 +98,20 @@ class QuartzScheduleAgentTask extends BaseScheduleAgentTask {
 
     @Override
     public void cancel() {
+        if (isCancelled()) return;
         if (!scheduler.reserve(getName()))
             throw new IllegalStateException("Task name is busy: " + getName());
         try {
-            super.cancel();
+            if (!scheduler.cancelRegistration(getName(), this)) {
+                throw new IllegalStateException("Could not confirm cancellation: " + getName());
+            }
         } finally {
             scheduler.release(getName());
         }
     }
 
-    @Override
-    protected void cancelSchedule() {
-        scheduler.cancelRegistration(getName(), this);
+    void retire() {
+        markCancelled();
     }
 
     void markRegistered() {
