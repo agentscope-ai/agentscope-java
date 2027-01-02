@@ -40,7 +40,7 @@ The adapter converts AgentScope's `Event` stream (including `REASONING` and `TOO
 
 - Text deltas → `delta.content`
 - Tool calls → `delta.tool_calls[]`. Group by `index` and append `function.arguments` in arrival order; parse the resulting JSON once the call is complete. Parallel calls have distinct indices.
-- With a final answer gate, the root reply is shown only after approval. This includes `returnDirect` tool output: neither progress nor a superseded candidate is shown before the accepted answer. Ordinary tool calls and results remain visible. Without a gate, reasoning text and tool progress stream as they arrive.
+- With a final answer gate, the root reply is shown only after approval. This includes `returnDirect` tool output: neither progress nor a superseded candidate is shown before the accepted answer. When `onModelCall` or `onAgent` middleware can rewrite the reply, root reasoning text also waits for the final result. Otherwise it streams as it arrives. Ordinary tool calls and results remain visible.
 - Stream end → one chunk with `finish_reason` from the final agent reply, as in the JSON response. A provider output limit maps to `length`, a safety filter to `content_filter`. At the iteration limit, the stream emits the final summary text once before the finish chunk. Intermediate model turns, tool results, and subagent replies do not end the stream.
 
 ## Message content

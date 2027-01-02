@@ -37,8 +37,10 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import reactor.core.publisher.Flux;
 
 /**
@@ -87,8 +89,8 @@ public class ChatCompletionsStreamingAdapter {
      *
      * <p><b>Text Deduplication:</b> In incremental mode, agents send text deltas (isLast=false)
      * followed by a final accumulated event (isLast=true). To avoid duplication, we filter text
-     * from the last REASONING event if text deltas were seen. With a final answer gate, the root
-     * reply text comes only from AGENT_RESULT. Tool activity remains visible in either case.
+     * from the last REASONING event if text deltas were seen. When middleware can rewrite the
+     * reply, its authoritative text comes from AGENT_RESULT instead of the early reasoning hooks.
      *
      * @param agent The agent to stream from
      * @param messages The messages to send to the agent
@@ -119,7 +121,14 @@ public class ChatCompletionsStreamingAdapter {
                             StreamToolCalls toolCalls = new StreamToolCalls();
                             boolean gated =
                                     !agent.middlewaresAt(ExtensionPoint.ON_FINAL_ANSWER).isEmpty();
+                            boolean deferRootText =
+                                    gated
+                                            || !agent.middlewaresAt(ExtensionPoint.ON_MODEL_CALL)
+                                                    .isEmpty()
+                                            || !agent.middlewaresAt(ExtensionPoint.ON_AGENT)
+                                                    .isEmpty();
                             AtomicBoolean awaitingFinalSummary = new AtomicBoolean();
+                            AtomicReference<Msg> streamedRootReply = new AtomicReference<>();
                             return events.concatMap(
                                     event -> {
                                         EventSource source = event.getSource();
@@ -133,9 +142,12 @@ public class ChatCompletionsStreamingAdapter {
                                         }
                                         boolean deferText =
                                                 awaitingFinalSummary.get()
-                                                        || (gated && source == null);
+                                                        || (deferRootText && source == null);
                                         boolean includeText = !deferText;
                                         if (type == EventType.REASONING) {
+                                            if (!deferText && source == null && event.isLast()) {
+                                                streamedRootReply.set(event.getMessage());
+                                            }
                                             if (!deferText
                                                     && !event.isLast()
                                                     && event.getMessage()
@@ -148,15 +160,22 @@ public class ChatCompletionsStreamingAdapter {
                                         } else if (type == EventType.AGENT_RESULT) {
                                             incrementalSources.remove(source);
                                             if (source != null) return Flux.empty();
+                                            Msg reply = event.getMessage();
+                                            boolean includeBody =
+                                                    deferText
+                                                            || !sameReply(
+                                                                    streamedRootReply.get(), reply);
+                                            // Ungated returnDirect results already stream as tool
+                                            // output.
+                                            if (reply.getGenerateReason()
+                                                    == GenerateReason.TOOL_RETURN_DIRECT) {
+                                                includeBody = gated || awaitingFinalSummary.get();
+                                            }
                                             return resultChunks(
-                                                    event.getMessage(),
+                                                    reply,
                                                     requestId,
                                                     model,
-                                                    deferText
-                                                            || event.getMessage()
-                                                                            .getGenerateReason()
-                                                                    == GenerateReason
-                                                                            .MAX_ITERATIONS,
+                                                    includeBody,
                                                     toolCalls);
                                         }
                                         Flux<ChatCompletionsChunk> chunks =
@@ -175,6 +194,12 @@ public class ChatCompletionsStreamingAdapter {
                                         return chunks;
                                     });
                         });
+    }
+
+    private static boolean sameReply(Msg streamed, Msg reply) {
+        return streamed != null
+                && Objects.equals(streamed.getId(), reply.getId())
+                && streamed.getContent().equals(reply.getContent());
     }
 
     /**

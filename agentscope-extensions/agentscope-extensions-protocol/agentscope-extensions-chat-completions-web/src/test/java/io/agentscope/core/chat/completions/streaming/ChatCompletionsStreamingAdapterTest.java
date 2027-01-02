@@ -27,6 +27,7 @@ import static org.mockito.Mockito.when;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.agentscope.core.ReActAgent;
+import io.agentscope.core.agent.Agent;
 import io.agentscope.core.agent.Event;
 import io.agentscope.core.agent.EventSource;
 import io.agentscope.core.agent.EventType;
@@ -35,6 +36,8 @@ import io.agentscope.core.agent.StreamOptions;
 import io.agentscope.core.chat.completions.builder.ChatCompletionsResponseBuilder;
 import io.agentscope.core.chat.completions.model.ChatCompletionsChunk;
 import io.agentscope.core.chat.completions.model.ChatCompletionsRequest;
+import io.agentscope.core.event.AgentEvent;
+import io.agentscope.core.event.TextBlockDeltaEvent;
 import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.GenerateReason;
 import io.agentscope.core.message.MessageMetadataKeys;
@@ -47,6 +50,7 @@ import io.agentscope.core.middleware.FinalAnswerDecision;
 import io.agentscope.core.middleware.FinalAnswerInput;
 import io.agentscope.core.middleware.FinishReason;
 import io.agentscope.core.middleware.MiddlewareBase;
+import io.agentscope.core.middleware.ModelCallInput;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.Model;
@@ -60,6 +64,7 @@ import java.time.Duration;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -488,6 +493,83 @@ class ChatCompletionsStreamingAdapterTest {
     @Nested
     @DisplayName("Stream Integration Tests")
     class StreamIntegrationTests {
+
+        @Test
+        void modelCallMiddlewareNeverExposesRawTextInStream() {
+            MiddlewareBase mask =
+                    new MiddlewareBase() {
+                        @Override
+                        public Flux<AgentEvent> onModelCall(
+                                Agent agent,
+                                RuntimeContext ctx,
+                                ModelCallInput input,
+                                Function<ModelCallInput, Flux<AgentEvent>> next) {
+                            return next.apply(input)
+                                    .map(
+                                            event -> {
+                                                if (event instanceof TextBlockDeltaEvent delta) {
+                                                    assertEquals("RAW", delta.getDelta());
+                                                    return new TextBlockDeltaEvent(
+                                                            delta.getReplyId(),
+                                                            delta.getBlockId(),
+                                                            "MASKED");
+                                                }
+                                                return event;
+                                            });
+                        }
+                    };
+            assertStreamMatchesCall(
+                    () ->
+                            ReActAgent.builder()
+                                    .name("test")
+                                    .model(modelReturning(() -> Flux.just(text("RAW"))))
+                                    .middleware(mask)
+                                    .build(),
+                    "MASKED");
+        }
+
+        @Test
+        void interruptBeforeFirstModelChunkStreamsRecoveryMessage() {
+            Model model = modelReturning(() -> Flux.error(new InterruptedException()));
+            assertStreamMatchesCall(
+                    () -> ReActAgent.builder().name("test").model(model).build(),
+                    "I noticed that you have interrupted me. What can I do for you?");
+        }
+
+        private void assertStreamMatchesCall(Supplier<ReActAgent> agents, String expectedBody) {
+            var input = List.of(Msg.builder().role(MsgRole.USER).textContent("hello").build());
+            try (var callAgent = agents.get();
+                    var streamAgent = agents.get()) {
+                var reply = callAgent.call(input).block(Duration.ofSeconds(10));
+                var json =
+                        new ChatCompletionsResponseBuilder()
+                                .buildResponse(new ChatCompletionsRequest(), reply, "id")
+                                .getChoices()
+                                .get(0);
+                assertEquals(expectedBody, json.getMessage().getContent());
+                assertEquals("stop", json.getFinishReason());
+
+                StringBuilder body = new StringBuilder();
+                StepVerifier.create(
+                                adapter.stream(streamAgent, input, "id", "model")
+                                        .map(chunk -> chunk.getChoices().get(0)))
+                        .thenConsumeWhile(
+                                choice -> choice.getFinishReason() == null,
+                                choice -> {
+                                    String delta = choice.getDelta().getContent();
+                                    if (delta != null) body.append(delta);
+                                    assertTrue(expectedBody.startsWith(body.toString()));
+                                })
+                        .assertNext(
+                                choice -> {
+                                    assertEquals(json.getMessage().getContent(), body.toString());
+                                    assertNull(choice.getDelta().getContent());
+                                    assertEquals(json.getFinishReason(), choice.getFinishReason());
+                                })
+                        .expectComplete()
+                        .verify(Duration.ofSeconds(10));
+            }
+        }
 
         @Test
         void ungatedDeltaArrivesBeforeTheModelFinishes() {
@@ -927,6 +1009,10 @@ class ChatCompletionsStreamingAdapterTest {
             Msg first = Msg.builder().role(MsgRole.ASSISTANT).textContent("A").build();
             Msg second = Msg.builder().role(MsgRole.ASSISTANT).textContent("B").build();
             Msg nextTurn = Msg.builder().role(MsgRole.ASSISTANT).textContent("next").build();
+            Msg rootReply =
+                    aIsRoot
+                            ? first
+                            : Msg.builder().role(MsgRole.ASSISTANT).textContent("root").build();
             List<Msg> input = List.of();
             when(agent.stream(eq(input), any(StreamOptions.class)))
                     .thenReturn(
@@ -937,27 +1023,19 @@ class ChatCompletionsStreamingAdapterTest {
                                     new Event(EventType.REASONING, second, true, b),
                                     new Event(EventType.REASONING, nextTurn, true, b),
                                     new Event(EventType.AGENT_RESULT, nextTurn, true, b),
-                                    new Event(EventType.AGENT_RESULT, first, true)));
+                                    new Event(EventType.AGENT_RESULT, rootReply, true)));
 
-            StepVerifier.create(adapter.stream(agent, input, "id", "model"))
-                    .assertNext(
-                            chunk ->
-                                    assertEquals(
-                                            "A", chunk.getChoices().get(0).getDelta().getContent()))
-                    .assertNext(
-                            chunk ->
-                                    assertEquals(
-                                            "B", chunk.getChoices().get(0).getDelta().getContent()))
-                    .assertNext(
-                            chunk ->
-                                    assertEquals(
-                                            "next",
-                                            chunk.getChoices().get(0).getDelta().getContent()))
-                    .assertNext(
-                            chunk ->
-                                    assertEquals(
-                                            "stop", chunk.getChoices().get(0).getFinishReason()))
-                    .verifyComplete();
+            var verifier =
+                    StepVerifier.create(
+                                    adapter.stream(agent, input, "id", "model")
+                                            .map(chunk -> chunk.getChoices().get(0)))
+                            .assertNext(c -> assertEquals("A", c.getDelta().getContent()))
+                            .assertNext(c -> assertEquals("B", c.getDelta().getContent()))
+                            .assertNext(c -> assertEquals("next", c.getDelta().getContent()));
+            if (!aIsRoot) {
+                verifier.assertNext(c -> assertEquals("root", c.getDelta().getContent()));
+            }
+            verifier.assertNext(c -> assertEquals("stop", c.getFinishReason())).verifyComplete();
         }
 
         @Test
