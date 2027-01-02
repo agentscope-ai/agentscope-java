@@ -77,6 +77,17 @@ class ChatCompletionsControllerHttpTest {
               {"id":"call-1","type":"function","function":{"name":"lookup","arguments":"{}"}}
             ]}
             """;
+    private static final String LOOKUP_RESULT =
+            """
+            {"role":"tool","tool_call_id":"call-1","content":""}
+            """;
+    private static final String PARALLEL_CALLS =
+            """
+            {"role":"assistant","tool_calls":[
+              {"id":"call-1","type":"function","function":{"name":"lookup","arguments":"{}"}},
+              {"id":"call-2","type":"function","function":{"name":"search","arguments":"{}"}}
+            ]}
+            """;
     private static final String REMOTE_IMAGE_PART =
             "{\"type\": \"image_url\", \"image_url\": {\"url\": \"https://example.com/cat.png\"}}";
 
@@ -359,8 +370,43 @@ class ChatCompletionsControllerHttpTest {
         verifyNoInteractions(agent);
     }
 
+    @ParameterizedTest
+    @CsvSource({
+        "false,unfinished", "true,unfinished",
+        "false,interrupted", "true,interrupted",
+        "false,duplicate", "true,duplicate"
+    })
+    void shouldRejectInvalidToolBatch(boolean streaming, String scenario) throws Exception {
+        String history =
+                switch (scenario) {
+                    case "unfinished" -> PARALLEL_CALLS + "," + LOOKUP_RESULT;
+                    case "interrupted" ->
+                            LOOKUP_CALL
+                                    + ", {\"role\":\"user\",\"content\":\"next\"},"
+                                    + LOOKUP_RESULT;
+                    case "duplicate" ->
+                            PARALLEL_CALLS.replace("call-2", "call-1") + "," + LOOKUP_RESULT;
+                    default -> throw new AssertionError(scenario);
+                };
+        mockMvc.perform(
+                        post(ENDPOINT)
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .accept(
+                                        streaming
+                                                ? MediaType.TEXT_EVENT_STREAM
+                                                : MediaType.APPLICATION_JSON)
+                                .content(
+                                        """
+                                        {"model":"test-model","stream":%s,"messages":[%s]}
+                                        """
+                                                .formatted(streaming, history)))
+                .andExpect(status().isBadRequest())
+                .andExpect(request().asyncNotStarted());
+        verifyNoInteractions(agent);
+    }
+
     @Test
-    void shouldForwardAnEmptyToolResultWithItsCallId() throws Exception {
+    void shouldForwardOutOfOrderToolResultsWithTheirCallIds() throws Exception {
         when(agent.call(anyList()))
                 .thenReturn(
                         Mono.just(
@@ -373,10 +419,10 @@ class ChatCompletionsControllerHttpTest {
                                                 """
                                                 {"model":"test-model","messages":[
                                                   {"role":"developer","content":"Continue"},
-                                                  %s,{"role":"tool","tool_call_id":"call-1","content":""}
+                                                  %s,{"role":"tool","tool_call_id":"call-2","content":"ok"},%s
                                                 ]}
                                                 """
-                                                        .formatted(LOOKUP_CALL)))
+                                                        .formatted(PARALLEL_CALLS, LOOKUP_RESULT)))
                         .andExpect(request().asyncStarted())
                         .andReturn();
         mockMvc.perform(asyncDispatch(pending))
@@ -385,9 +431,12 @@ class ChatCompletionsControllerHttpTest {
         verify(agent).call(captor.capture());
         List<Msg> messages = captor.getValue();
         assertEquals(
-                List.of(MsgRole.ASSISTANT, MsgRole.TOOL),
+                List.of(MsgRole.ASSISTANT, MsgRole.TOOL, MsgRole.TOOL),
                 messages.stream().map(Msg::getRole).toList());
-        ToolResultBlock result = messages.get(1).getFirstContentBlock(ToolResultBlock.class);
+        ToolResultBlock firstResult = messages.get(1).getFirstContentBlock(ToolResultBlock.class);
+        assertEquals("call-2", firstResult.getId());
+        assertEquals("search", firstResult.getName());
+        ToolResultBlock result = messages.get(2).getFirstContentBlock(ToolResultBlock.class);
         assertEquals("call-1", result.getId());
         assertEquals("lookup", result.getName());
         assertEquals("", assertInstanceOf(TextBlock.class, result.getOutput().get(0)).getText());

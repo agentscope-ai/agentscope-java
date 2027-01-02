@@ -297,13 +297,19 @@ public class ChatCompletionsController {
         Map<String, String> pendingCalls = new HashMap<>();
         boolean hasConversationContent = false;
         for (Msg message : conversation) {
+            if (message.getRole() != MsgRole.TOOL) {
+                requireCompletedToolBatch(pendingCalls);
+            }
             if (message.getRole() == MsgRole.SYSTEM) {
                 throw new IllegalArgumentException(
                         "system and developer messages must precede conversation messages");
             }
             if (message.getRole() == MsgRole.ASSISTANT) {
                 for (ToolUseBlock call : message.getContentBlocks(ToolUseBlock.class)) {
-                    pendingCalls.put(call.getId(), call.getName());
+                    if (pendingCalls.putIfAbsent(call.getId(), call.getName()) != null) {
+                        throw new IllegalArgumentException(
+                                "Duplicate tool call ID: " + call.getId());
+                    }
                 }
             } else if (message.getRole() == MsgRole.TOOL) {
                 for (ToolResultBlock result : message.getContentBlocks(ToolResultBlock.class)) {
@@ -326,6 +332,7 @@ public class ChatCompletionsController {
                                 .anyMatch(ChatCompletionsController::hasConversationContent);
             }
         }
+        requireCompletedToolBatch(pendingCalls);
         if (firstConversation > 0 && !hasConversationContent) {
             throw new IllegalArgumentException(
                     "At least one conversation message with content is required");
@@ -335,6 +342,13 @@ public class ChatCompletionsController {
                         ? null
                         : SystemMessage.builder().name("system").content(instructions).build();
         return new PreparedMessages(conversation, system);
+    }
+
+    private static void requireCompletedToolBatch(Map<String, String> pendingCalls) {
+        if (!pendingCalls.isEmpty()) {
+            throw new IllegalArgumentException(
+                    "Missing tool results for: " + pendingCalls.keySet());
+        }
     }
 
     private static boolean hasConversationContent(ContentBlock block) {

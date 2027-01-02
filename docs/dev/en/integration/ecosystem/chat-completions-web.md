@@ -49,6 +49,7 @@ The adapter converts AgentScope's `Event` stream (including `REASONING` and `TOO
 ## Message content
 
 When sending tool results, include the assistant's preceding `tool_calls` in the same request. A `tool` message needs only `tool_call_id` and `content`: the converter uses the matching call's function name, even when parallel results arrive out of order.
+Each ID in an assistant's tool-call batch must be unique. Follow the batch with exactly one `tool` result per call before sending another role or ending the request; otherwise the endpoint returns HTTP 400.
 
 The HTTP endpoint returns 400 if there is no pending call with that ID or if an explicit `name` differs from the call’s function name. A matching result may have empty `content` (`""`), for example when a tool completes without producing output.
 

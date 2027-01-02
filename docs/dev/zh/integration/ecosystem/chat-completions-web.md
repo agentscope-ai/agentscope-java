@@ -49,6 +49,7 @@ Flux<ChatCompletionsChunk> stream =
 ## 消息内容
 
 回传工具结果时，请在同一请求中保留此前 assistant 消息中的 `tool_calls`。`tool` 消息只需提供 `tool_call_id` 和 `content`：转换器会按 ID 取出对应的函数名，即使并行调用的结果顺序不同也能匹配。
+同一条 assistant 消息内的工具调用 ID 不能重复。其后必须紧跟每个调用各一条 `tool` 结果，全部返回后才能发送其他角色的消息或结束请求，否则接口返回 HTTP 400。
 
 如果该 ID 没有对应的待返回调用，或者显式填写的 `name` 与调用的函数名不同，HTTP 接口会返回 400。如果工具执行完成但没有输出，只要调用匹配，`content` 就可以是空字符串（`""`）。
 
