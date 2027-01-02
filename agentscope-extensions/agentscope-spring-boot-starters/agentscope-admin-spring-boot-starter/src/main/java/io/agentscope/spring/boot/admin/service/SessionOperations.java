@@ -39,6 +39,8 @@ import java.util.Locale;
 import java.util.NoSuchElementException;
 import java.util.Optional;
 import java.util.Set;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
 
@@ -50,6 +52,8 @@ import reactor.core.scheduler.Schedulers;
  * pushed off the request thread via {@link Schedulers#boundedElastic()}.
  */
 public final class SessionOperations {
+
+    private static final Logger log = LoggerFactory.getLogger(SessionOperations.class);
 
     private final AgentRegistry registry;
     private final SummarizationStrategy summarizer;
@@ -171,27 +175,41 @@ public final class SessionOperations {
                             String previousSummary =
                                     state.getSummary() == null ? "" : state.getSummary();
                             int summaryBefore = previousSummary.length();
+                            CompactResponse unchanged =
+                                    new CompactResponse(
+                                            state.getSessionId(),
+                                            before,
+                                            before,
+                                            summaryBefore,
+                                            summaryBefore);
                             if (before <= keepLast) {
-                                return Mono.just(
-                                        new CompactResponse(
-                                                state.getSessionId(),
-                                                before,
-                                                before,
-                                                summaryBefore,
-                                                summaryBefore));
+                                return Mono.just(unchanged);
                             }
 
                             List<Msg> toFold =
                                     new ArrayList<>(context.subList(0, before - keepLast));
-                            // Snapshot BEFORE we touch the live state, so undo can revert.
-                            snapshots.push(state.getSessionId(), state.toJson());
+                            // Capture the original state, but do not change undo/redo until a
+                            // usable summary has actually been produced.
+                            String snapshotJson = state.toJson();
                             // getModel(null) resolves an identity-mode agent's current
                             // instance (plain getModel() returns null there).
-                            return summarizer
-                                    .summarize(react.getModel(null), previousSummary, toFold)
-                                    .defaultIfEmpty(previousSummary)
+                            return Mono.defer(
+                                            () ->
+                                                    summarizer.summarize(
+                                                            react.getModel(null),
+                                                            previousSummary,
+                                                            toFold))
+                                    .filter(summary -> !summary.isBlank())
+                                    .onErrorResume(
+                                            error -> {
+                                                log.warn(
+                                                        "Session compaction summary failed: {}",
+                                                        error.toString());
+                                                return Mono.empty();
+                                            })
                                     .flatMap(
                                             newSummary -> {
+                                                snapshots.push(state.getSessionId(), snapshotJson);
                                                 String merged =
                                                         replace || previousSummary.isBlank()
                                                                 ? newSummary
@@ -214,7 +232,8 @@ public final class SessionOperations {
                                                                         context.size(),
                                                                         summaryBefore,
                                                                         merged.length()));
-                                            });
+                                            })
+                                    .defaultIfEmpty(unchanged);
                         });
     }
 
