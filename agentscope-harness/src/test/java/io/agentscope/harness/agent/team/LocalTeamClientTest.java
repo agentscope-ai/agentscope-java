@@ -20,8 +20,11 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.harness.agent.filesystem.remote.store.InMemoryStore;
+import io.agentscope.harness.agent.filesystem.remote.store.StoreItem;
+import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 
@@ -224,5 +227,131 @@ class LocalTeamClientTest {
         assertEquals(1, wins.get());
         assertEquals(1, conflicts.get());
         assertTrue(client.listClaimableTasks("ns", "race").block().isEmpty());
+    }
+
+    @Test
+    void taskBoardKeepsAllTasksAndAllocatesIdsBeyondTheFirstPage() {
+        LocalTeamClient client = new LocalTeamClient(new InMemoryStore());
+        client.createTeam(new TeamCreateSpec("large", "ns", "obj", "lead", "", List.of())).block();
+
+        for (int index = 1; index <= 551; index++) {
+            TeamTask task =
+                    client.createTask("ns", "large", "work " + index, "", List.of(), "").block();
+            assertEquals("task-" + index, task.taskId());
+        }
+
+        assertEquals(551, client.listTasks("ns", "large").block().size());
+        assertEquals(551, client.listClaimableTasks("ns", "large").block().size());
+    }
+
+    @Test
+    void taskBoardContinuesAfterShortPagesAndFindsCompletedDependencies() {
+        LocalTeamClient client = new LocalTeamClient(new ShortPageStore());
+        client.createTeam(new TeamCreateSpec("short", "ns", "obj", "lead", "", List.of())).block();
+        client.createTask("ns", "short", "first", "", List.of(), "").block();
+        TeamTask upstream = client.createTask("ns", "short", "upstream", "", List.of(), "").block();
+        TeamTask dependent =
+                client.createTask(
+                                "ns", "short", "after upstream", "", List.of(upstream.taskId()), "")
+                        .block();
+        assertEquals("task-3", dependent.taskId());
+        assertEquals(3, client.listTasks("ns", "short").block().size());
+        assertEquals(
+                List.of("task-1", "task-2"),
+                client.listClaimableTasks("ns", "short").block().stream()
+                        .map(TeamTask::taskId)
+                        .toList());
+
+        client.claimTask("ns", "short", upstream.taskId(), "worker", upstream.version()).block();
+        client.completeTask("ns", "short", upstream.taskId(), "done").block();
+
+        assertEquals(
+                List.of("task-1", dependent.taskId()),
+                client.listClaimableTasks("ns", "short").block().stream()
+                        .map(TeamTask::taskId)
+                        .toList());
+    }
+
+    @Test
+    void missingValueInOneKeyPageDoesNotHideLaterTasks() {
+        AtomicBoolean omitSecond = new AtomicBoolean();
+        InMemoryStore store =
+                new ShortPageStore() {
+                    @Override
+                    public List<StoreItem> getMany(List<String> namespace, List<String> keys) {
+                        return super.getMany(namespace, keys).stream()
+                                .filter(item -> !omitSecond.get() || !"task-2".equals(item.key()))
+                                .toList();
+                    }
+                };
+        LocalTeamClient client = new LocalTeamClient(store);
+        client.createTeam(new TeamCreateSpec("missing", "ns", "obj", "lead", "", List.of()))
+                .block();
+        for (int i = 1; i <= 3; i++) {
+            client.createTask("ns", "missing", "work " + i, "", List.of(), "").block();
+        }
+
+        // The key listing still returns task-2, but its value is no longer readable.
+        omitSecond.set(true);
+        assertEquals(
+                List.of("task-1", "task-3"),
+                client.listTasks("ns", "missing").block().stream().map(TeamTask::taskId).toList());
+        assertEquals(
+                List.of("task-1", "task-3"),
+                client.listClaimableTasks("ns", "missing").block().stream()
+                        .map(TeamTask::taskId)
+                        .toList());
+    }
+
+    @Test
+    void concurrentTaskInsertionDoesNotDuplicateTasksAcrossPages() {
+        AtomicBoolean insertDuringRead = new AtomicBoolean();
+        InMemoryStore store =
+                new InMemoryStore() {
+                    @Override
+                    public List<String> listKeys(
+                            List<String> namespace, String prefix, int limit, int offset) {
+                        List<String> keys = super.listKeys(namespace, prefix, limit, offset);
+                        if (offset == 0 && insertDuringRead.compareAndSet(true, false)) {
+                            // Another client inserts after the reader has listed its first page.
+                            // task-501 sorts before the last key in that page.
+                            TeamTask inserted =
+                                    new LocalTeamClient(this)
+                                            .createTask("ns", "overlap", "new", "", List.of(), "")
+                                            .block(Duration.ofSeconds(10));
+                            assertEquals("task-501", inserted.taskId());
+                        }
+                        return keys;
+                    }
+                };
+        LocalTeamClient client = new LocalTeamClient(store);
+        client.createTeam(new TeamCreateSpec("overlap", "ns", "obj", "lead", "", List.of()))
+                .block();
+        for (int i = 1; i <= 500; i++) {
+            client.createTask("ns", "overlap", "work " + i, "", List.of(), "").block();
+        }
+
+        insertDuringRead.set(true);
+        List<TeamTask> during = client.listTasks("ns", "overlap").block(Duration.ofSeconds(10));
+        assertEquals(during.size(), during.stream().map(TeamTask::taskId).distinct().count());
+        assertEquals(500, during.size());
+
+        // A stable read must see every task, including the concurrent insertion.
+        List<TeamTask> after = client.listTasks("ns", "overlap").block();
+        assertEquals(501, after.size());
+        assertEquals(501, after.stream().map(TeamTask::taskId).distinct().count());
+        assertTrue(after.stream().anyMatch(task -> task.taskId().equals("task-501")));
+    }
+
+    private static class ShortPageStore extends InMemoryStore {
+        @Override
+        public List<StoreItem> search(List<String> namespace, int limit, int offset) {
+            return super.search(namespace, Math.min(limit, 1), offset);
+        }
+
+        @Override
+        public List<String> listKeys(List<String> namespace, String prefix, int limit, int offset) {
+            return super.listKeys(namespace, prefix, Math.min(limit, 1), offset);
+        }
     }
 }

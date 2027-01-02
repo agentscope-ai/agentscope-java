@@ -19,10 +19,12 @@ import io.agentscope.harness.agent.filesystem.remote.store.BaseStore;
 import io.agentscope.harness.agent.filesystem.remote.store.StoreItem;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
@@ -581,26 +583,36 @@ public final class LocalTeamClient implements TeamClient {
     }
 
     private List<TeamTask> readAllTasks(String namespace, String teamName) {
-        List<StoreItem> items = store.search(taskNs(namespace, teamName), 500, 0);
+        List<String> ns = taskNs(namespace, teamName);
         List<TeamTask> out = new ArrayList<>();
-        for (StoreItem item : items) {
-            if (item != null && item.value() != null) {
-                TeamTask t = TeamTask.fromMap(item.value());
-                out.add(
-                        new TeamTask(
-                                t.taskId(),
-                                t.teamName(),
-                                t.namespace(),
-                                t.subject(),
-                                t.description(),
-                                t.state(),
-                                t.owner(),
-                                t.blockedBy(),
-                                t.result(),
-                                item.version()));
+        Set<String> seen = new HashSet<>();
+        int offset = 0;
+        while (true) {
+            List<String> keys = store.listKeys(ns, "", 500, offset);
+            if (keys.isEmpty()) {
+                return out;
             }
+            for (StoreItem item : store.getMany(ns, keys)) {
+                if (item != null && item.value() != null && seen.add(item.key())) {
+                    TeamTask t = TeamTask.fromMap(item.value());
+                    out.add(
+                            new TeamTask(
+                                    t.taskId(),
+                                    t.teamName(),
+                                    t.namespace(),
+                                    t.subject(),
+                                    t.description(),
+                                    t.state(),
+                                    t.owner(),
+                                    t.blockedBy(),
+                                    t.result(),
+                                    item.version()));
+                }
+            }
+            // Offset pages can overlap if another client inserts a task during the read.
+            // Advance by listed keys, even when some values were absent or already seen.
+            offset = Math.addExact(offset, keys.size());
         }
-        return out;
     }
 
     private boolean isBlocked(String namespace, String teamName, TeamTask task) {
