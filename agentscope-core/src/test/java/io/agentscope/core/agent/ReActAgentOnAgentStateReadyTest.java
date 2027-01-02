@@ -338,15 +338,18 @@ class ReActAgentOnAgentStateReadyTest {
         assertEquals(1, model.rounds.size());
 
         failing.arm();
+        List<AgentEvent> events = new CopyOnWriteArrayList<>();
         IllegalStateException streamError =
                 assertThrows(
                         IllegalStateException.class,
                         () ->
                                 agent.streamEvents(
                                                 List.of(new UserMessage("stream")), rc("u6", "s6"))
+                                        .doOnNext(events::add)
                                         .collectList()
                                         .block(TIMEOUT));
         assertEquals("boom", streamError.getMessage(), "exception must propagate unchanged");
+        assertTrue(events.isEmpty(), "state setup failure is not a reply start");
         assertEquals(1, model.rounds.size(), "model must not run after the stream failure");
     }
 

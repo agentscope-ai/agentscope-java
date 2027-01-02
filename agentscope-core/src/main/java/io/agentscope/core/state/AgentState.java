@@ -30,7 +30,7 @@ import java.util.UUID;
  * Mutable per-agent runtime state.
  *
  * <p>Carries everything a single agent needs to resume mid-conversation: the conversation buffer,
- * a rolling summary, the per-iteration reply identifier, the permission/tool/task sub-contexts,
+ * a rolling summary, the logical reply identifier, the permission/tool/task sub-contexts,
  * and a counter for the current reasoning iteration.
  *
  * <p>The {@link #context} list is exposed as a defensive copy via {@link #getContext()} and as a
@@ -237,11 +237,16 @@ public final class AgentState implements State {
         return context;
     }
 
+    /**
+     * Logical reply shared by the agent start/end events and all invocations that resume it.
+     * Unlike the per-invocation run ID, it survives a human-in-the-loop pause.
+     */
     @JsonProperty("reply_id")
     public String getReplyId() {
         return replyId;
     }
 
+    /** Restores a reply ID, or generates a fresh one when passed {@code null}. */
     public void setReplyId(String replyId) {
         this.replyId = replyId == null ? newHex() : replyId;
     }

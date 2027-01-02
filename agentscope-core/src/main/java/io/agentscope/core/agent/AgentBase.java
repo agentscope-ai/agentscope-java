@@ -447,6 +447,11 @@ public abstract class AgentBase implements Agent {
         return Mono.empty();
     }
 
+    /** Runs before the body is subscribed, after cancellation can release the acquired scope. */
+    protected Mono<Void> onCallExecutionAcquired(Object scope) {
+        return Mono.empty();
+    }
+
     private Mono<Msg> executeCallBody(
             List<Msg> msgs,
             Function<List<Msg>, Mono<Msg>> doCallFn,
@@ -496,12 +501,14 @@ public abstract class AgentBase implements Agent {
                 scope == null ? body : body.contextWrite(c -> c.put(CALL_SCOPE_KEY, scope));
         // Nested calls own their own control; only the outer execution receives this handle.
         RuntimeContext runtime = runtimeForCall(scope);
-        return scoped.contextWrite(
-                c ->
-                        runtime == null
-                                ? c.delete(RunControl.CONTEXT_KEY)
-                                : c.delete(RunControl.CONTEXT_KEY)
-                                        .put(RUNTIME_CONTEXT_KEY, runtime));
+        return Mono.defer(() -> onCallExecutionAcquired(scope))
+                .then(scoped)
+                .contextWrite(
+                        c ->
+                                runtime == null
+                                        ? c.delete(RunControl.CONTEXT_KEY)
+                                        : c.delete(RunControl.CONTEXT_KEY)
+                                                .put(RUNTIME_CONTEXT_KEY, runtime));
     }
 
     private Mono<Void> finishInvocation(

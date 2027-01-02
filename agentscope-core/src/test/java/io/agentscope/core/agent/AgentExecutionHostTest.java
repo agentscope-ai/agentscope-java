@@ -55,15 +55,17 @@ import reactor.test.StepVerifier;
 class AgentExecutionHostTest {
     @ParameterizedTest
     @CsvSource({
-        "REASONING,false",
-        "REASONING,true",
-        "MODEL,false",
-        "MODEL,true",
-        "FINALIZATION,false",
-        "FINALIZATION,true"
+        "REASONING,false,task",
+        "REASONING,true,task",
+        "MODEL,false,task",
+        "MODEL,true,task",
+        "FINALIZATION,false,task",
+        "FINALIZATION,true,task",
+        "REASONING,false,",
+        "FINALIZATION,true,"
     })
     void cooperativePausePreservesInvocationOutcomeAndResumesWithoutRepeatingAProducedReply(
-            AgentExecutionHost.Boundary boundary, boolean streaming) {
+            AgentExecutionHost.Boundary boundary, boolean streaming, String turnId) {
         var calls = new AtomicInteger();
         var finishes = new AtomicInteger();
         var pausing = new AtomicBoolean(true);
@@ -91,7 +93,7 @@ class AgentExecutionHostTest {
             var context =
                     RuntimeContext.builder()
                             .sessionId("paused")
-                            .turnId("task")
+                            .turnId(turnId)
                             .put(AgentExecutionHost.class, host)
                             .build();
             var input = List.<Msg>of(new UserMessage("original input"));
@@ -131,11 +133,12 @@ class AgentExecutionHostTest {
                                                     && "HOST_PAUSED"
                                                             .equals(e.data().get("reason"))));
 
+            String replyId = context.getAgentState().getReplyId();
             pausing.set(false);
             var resumed =
                     RuntimeContext.builder()
                             .sessionId("paused")
-                            .turnId("task")
+                            .turnId(turnId)
                             .put(AgentExecutionHost.class, host)
                             .build();
             var second = agent.prepareCall(List.of(), resumed);
@@ -145,6 +148,7 @@ class AgentExecutionHostTest {
             assertEquals(
                     RunOutcome.Status.COMPLETED,
                     second.outcome().block(Duration.ofSeconds(5)).status());
+            assertEquals(replyId, resumed.getAgentState().getReplyId());
             assertEquals(1, calls.get(), "A generated final reply must survive pause");
             assertEquals(1, finishes.get());
             assertEquals(

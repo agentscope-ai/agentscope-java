@@ -20,6 +20,9 @@ import com.fasterxml.jackson.annotation.JsonProperty;
 
 /**
  * Emitted when an agent begins processing an invocation.
+ *
+ * <p>For ReActAgent, the invocation has been admitted and its state restored; this event does
+ * not acknowledge subscription to a queued invocation.
  */
 public class AgentStartEvent extends AgentEvent {
 

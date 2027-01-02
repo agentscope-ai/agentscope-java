@@ -111,6 +111,7 @@ public final class InvocationRecorder {
     private final Set<String> inputMessages = new HashSet<>();
     private final Disposable heartbeat;
     private final JournalProjection initial;
+    private final boolean continuing;
     private final JournalExporter exporter;
     private static final Logger LOGGER = LoggerFactory.getLogger(InvocationRecorder.class);
 
@@ -166,7 +167,7 @@ public final class InvocationRecorder {
             modelAnswerId = history.modelAnswerId;
             previousModelAnswerId = modelAnswerId;
             modelContinuationTurnId = history.modelContinuationTurnId;
-            boolean continuing = history.continues(initial);
+            continuing = history.continues(initial);
             interruptedStep = continuing ? history.interruptedStep : null;
             if (continuing && initial.executionPosition() != null) {
                 executionPosition = initial.executionPosition();
@@ -374,6 +375,11 @@ public final class InvocationRecorder {
 
     public String turnId() {
         return turnId;
+    }
+
+    /** Whether this run continues the recorded Turn or an unfinished run without a Turn ID. */
+    public boolean continuesTurn() {
+        return continuing;
     }
 
     /** The active Step, or null outside a recorded reasoning/acting/finalization boundary. */

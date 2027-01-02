@@ -24,6 +24,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import io.agentscope.core.ReActAgent;
 import io.agentscope.core.event.AgentEvent;
 import io.agentscope.core.event.AgentEventEmitter;
+import io.agentscope.core.event.AgentStartEvent;
 import io.agentscope.core.event.ConfirmResult;
 import io.agentscope.core.event.RequireUserConfirmEvent;
 import io.agentscope.core.event.ToolResultEndEvent;
@@ -61,6 +62,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -71,6 +73,33 @@ import reactor.core.scheduler.Schedulers;
 /** Persistence must acknowledge permission suspension before its prompt is observable. */
 class ReActAgentPermissionPersistenceTest {
     private static final Duration TIMEOUT = Duration.ofSeconds(10);
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void cancelOnAgentStartReleasesExecutionWithoutRequestingTheModel(boolean journal) {
+        Fixture f = new Fixture(journal);
+        try (var agent = f.agent(false)) {
+            AgentEvent first =
+                    agent.streamEvents(List.of(), context()).take(1).single().block(TIMEOUT);
+            assertTrue(first instanceof AgentStartEvent);
+            if (journal) {
+                await(f.writerReleased);
+                assertTrue(
+                        f.log().readAfter(0, 1000).stream()
+                                .anyMatch(
+                                        event ->
+                                                "run/end".equals(event.type())
+                                                        && "cancelled"
+                                                                .equals(
+                                                                        event.data()
+                                                                                .get("status"))),
+                        "An emitted start requires the journal's cancellation end record");
+            }
+            // Reenter the same session to await release even without a native journal.
+            assertEquals("done", agent.call(List.of(), context()).block(TIMEOUT).getTextContent());
+            assertEquals(1, f.modelRequests.get(), "only the replacement may reach the model");
+        }
+    }
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
@@ -104,10 +133,13 @@ class ReActAgentPermissionPersistenceTest {
                     f.legacy.save("permission-user", "permission-session", "agent_state", latest);
                 };
         if (conflictBeforePrompt) f.beforeSuspensionSave = concurrentWrite;
+        var replyId = new AtomicReference<String>();
         try (var agent = f.agent(true)) {
             agent.streamEvents(List.of(), context())
                     .doOnNext(
                             event -> {
+                                if (event instanceof AgentStartEvent start)
+                                    replyId.set(start.getReplyId());
                                 if (!conflictBeforePrompt
                                         && event instanceof RequireUserConfirmEvent)
                                     concurrentWrite.run();
@@ -123,6 +155,7 @@ class ReActAgentPermissionPersistenceTest {
                                 "agent_state",
                                 AgentState.class)
                         .orElseThrow();
+        assertEquals(replyId.get(), saved.getReplyId());
         assertEquals(
                 1,
                 saved.getContext().stream()
@@ -274,6 +307,7 @@ class ReActAgentPermissionPersistenceTest {
         // invocation must wait for that release rather than racing the active lease.
         if (journal) await(f.writerReleased);
         try (var resumed = f.agent(false)) {
+            String replyId = resumed.getAgentState(context()).getReplyId();
             var input =
                     Msg.builder()
                             .role(MsgRole.USER)
@@ -288,6 +322,7 @@ class ReActAgentPermissionPersistenceTest {
                             .build();
             var events =
                     resumed.streamEvents(List.of(input), context()).collectList().block(TIMEOUT);
+            assertEquals(replyId, ((AgentStartEvent) events.get(0)).getReplyId());
             assertFalse(events.stream().anyMatch(RequireUserConfirmEvent.class::isInstance));
             assertTrue(
                     MessageUtils.pendingToolUseIds(resumed.getAgentState(context()).getContext())
@@ -326,6 +361,7 @@ class ReActAgentPermissionPersistenceTest {
         final boolean journal;
         ConflictPolicy conflictPolicy = ConflictPolicy.OVERWRITE;
         final AtomicInteger executed = new AtomicInteger();
+        final AtomicInteger modelRequests = new AtomicInteger();
         final CountDownLatch writerReleased = new CountDownLatch(1);
         Runnable beforeSuspensionSave = () -> {};
         final InMemoryThreadJournalStore backing = new InMemoryThreadJournalStore();
@@ -366,6 +402,7 @@ class ReActAgentPermissionPersistenceTest {
                                 List<Msg> messages,
                                 List<ToolSchema> tools,
                                 GenerateOptions options) {
+                            modelRequests.incrementAndGet();
                             return Flux.just(
                                     ChatResponse.builder()
                                             .content(

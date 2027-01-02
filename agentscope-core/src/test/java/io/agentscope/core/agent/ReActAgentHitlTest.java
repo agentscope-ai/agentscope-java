@@ -23,7 +23,9 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.core.ReActAgent;
+import io.agentscope.core.event.AgentEndEvent;
 import io.agentscope.core.event.AgentEvent;
+import io.agentscope.core.event.AgentStartEvent;
 import io.agentscope.core.event.ConfirmResult;
 import io.agentscope.core.event.RequestStopEvent;
 import io.agentscope.core.event.RequireUserConfirmEvent;
@@ -40,6 +42,7 @@ import io.agentscope.core.message.ToolCallState;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolResultState;
 import io.agentscope.core.message.ToolUseBlock;
+import io.agentscope.core.middleware.MiddlewareBase;
 import io.agentscope.core.model.ChatModelBase;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.GenerateOptions;
@@ -53,6 +56,8 @@ import io.agentscope.core.state.InMemoryAgentStateStore;
 import io.agentscope.core.tool.ToolBase;
 import io.agentscope.core.tool.ToolCallParam;
 import io.agentscope.core.tool.Toolkit;
+import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
@@ -451,6 +456,106 @@ class ReActAgentHitlTest {
         assertTrue(
                 deltas.contains("Error: Tool not found: ask"),
                 "the ungranted tool resolves as non-existent");
+    }
+
+    @Test
+    void logicalReplySurvivesConfirmationOnAnotherAgentAndRotatesOnNewInput() {
+        var store = new InMemoryAgentStateStore();
+        var readyIds = new ArrayList<String>();
+        var recorder =
+                new MiddlewareBase() {
+                    @Override
+                    public void onAgentStateReady(
+                            Agent agent, RuntimeContext ctx, AgentState state, List<Msg> msgs) {
+                        readyIds.add(state.getReplyId());
+                    }
+                };
+        var model =
+                new ScriptedModel(
+                        List.of(
+                                () -> Flux.just(toolUseResponse("tc1", "ask", "x")),
+                                () -> Flux.just(textResponse("done")),
+                                () -> Flux.just(textResponse("next"))));
+        Supplier<ReActAgent> factory =
+                () ->
+                        ReActAgent.builder()
+                                .name("asst")
+                                .model(model)
+                                .toolkit(toolkitWith(new AskingTool("ask")))
+                                .stateStore(store)
+                                .middleware(recorder)
+                                .build();
+        var timeout = Duration.ofSeconds(5);
+        try (var first = factory.get();
+                var second = factory.get()) {
+            var paused = first.streamEvents("start").collectList().block(timeout);
+            var start = (AgentStartEvent) paused.get(0);
+            assertEquals(
+                    start.getReplyId(),
+                    ((AgentEndEvent) paused.get(paused.size() - 1)).getReplyId());
+            var request =
+                    (RequireUserConfirmEvent)
+                            paused.get(indexOf(paused, RequireUserConfirmEvent.class));
+            var resumed =
+                    second.streamEvents(confirmMsg(true, request.getToolCalls().get(0)))
+                            .collectList()
+                            .block(timeout);
+            var resumedStart = (AgentStartEvent) resumed.get(0);
+            assertEquals(start.getReplyId(), resumedStart.getReplyId());
+            assertEquals(
+                    start.getReplyId(),
+                    ((AgentEndEvent) resumed.get(resumed.size() - 1)).getReplyId());
+            assertNotEquals(start.getExecution().runId(), resumedStart.getExecution().runId());
+
+            var next = second.streamEvents("new question").collectList().block(timeout);
+            String nextId = ((AgentStartEvent) next.get(0)).getReplyId();
+            assertNotEquals(start.getReplyId(), nextId);
+            assertEquals(List.of(start.getReplyId(), start.getReplyId(), nextId), readyIds);
+        }
+    }
+
+    @Test
+    void confirmationQueuedFromPromptUsesTheReplyThatActuallySuspends() {
+        var model =
+                new ScriptedModel(
+                        List.of(
+                                () -> Flux.just(toolUseResponse("tc1", "ask", "x")),
+                                () -> Flux.just(textResponse("done"))));
+        var firstEvents = new ArrayList<AgentEvent>();
+        try (var agent = buildAgent(model, toolkitWith(new AskingTool("ask")))) {
+            var resumed =
+                    agent.streamEvents("start")
+                            .doOnNext(firstEvents::add)
+                            .ofType(RequireUserConfirmEvent.class)
+                            // Subscribe the confirmation while the first invocation still owns
+                            // this session. Its journal/store writes must precede admission.
+                            .flatMap(
+                                    request ->
+                                            agent.streamEvents(
+                                                    confirmMsg(
+                                                            true, request.getToolCalls().get(0))))
+                            .collectList()
+                            .block(Duration.ofSeconds(5));
+            String replyId = ((AgentStartEvent) firstEvents.get(0)).getReplyId();
+            assertEquals(replyId, ((AgentStartEvent) resumed.get(0)).getReplyId());
+            assertEquals(replyId, ((AgentEndEvent) resumed.get(resumed.size() - 1)).getReplyId());
+        }
+    }
+
+    @Test
+    void completedCallsWithoutInputStillStartNewReplies() {
+        var model =
+                new ScriptedModel(
+                        List.of(
+                                () -> Flux.just(textResponse("one")),
+                                () -> Flux.just(textResponse("two"))));
+        var context = RuntimeContext.builder().sessionId("fresh").build();
+        try (var agent = buildAgent(model, new Toolkit())) {
+            agent.call(List.of(), context).block(Duration.ofSeconds(5));
+            String firstId = context.getAgentState().getReplyId();
+            agent.call(List.of(), context).block(Duration.ofSeconds(5));
+            assertNotEquals(firstId, context.getAgentState().getReplyId());
+        }
     }
 
     @Test

@@ -137,7 +137,7 @@ if (msg.hasContentBlocks(ToolResultBlock.class)) {
 
 ### 事件生命周期
 
-每个事件都携带 `getReplyId()`，将其关联到正在构建的消息。在一次回复中，`getBlockId()` 或 `getToolCallId()` 用作事件关联键，表示事件属于同一个内容块生命周期。事件遵循 **start → delta → end** 模式：
+在一次回复中，`getBlockId()` 或 `getToolCallId()` 用作事件关联键，表示事件属于同一个内容块生命周期。事件遵循 **start → delta → end** 模式：
 
 ```mermaid
 sequenceDiagram
@@ -184,7 +184,11 @@ sequenceDiagram
     Agent->>Client: AgentEndEvent
 ```
 
-同一次回复中的所有事件共享相同的 `replyId`。在回复内部，用 `blockId` 关联文本/思考/数据块事件，用 `toolCallId` 关联工具调用和工具结果事件。`blockId` 是 `replyId` 作用域内的关联键，不要求是全局唯一的随机 ID；当某类内容块在一次回复中最多出现一个生命周期时，实现可以使用稳定的类型标识（如文本块的固定标识）作为 `blockId`。
+在 `ReActAgent` 中，`AgentStartEvent` 和 `AgentEndEvent` 携带同一个逻辑回复 ID，中间件在 `onAgentStateReady` 中可通过 `state.getReplyId()` 读取它。收到用户确认或外部工具结果后恢复执行时，这个 ID 不变；开始新回复时才会生成新 ID。要区分每次调用，请使用 `RuntimeContext.getRunId()`。
+
+`ReActAgent` 在调用获准执行、状态恢复后才发出 `AgentStartEvent`，而不是在订阅时发出。仍在排队时取消，不会发出开始或结束事件。可用 `prepareRun(...)` 返回的句柄查看排队状态。
+
+模型和工具事件保留各自的关联 ID。在一次模型响应内，用 `blockId` 关联文本/思考/数据块事件，用 `toolCallId` 关联工具调用和工具结果事件。`blockId` 是 `replyId` 作用域内的关联键，不要求是全局唯一的随机 ID；当某类内容块在一次回复中最多出现一个生命周期时，实现可以使用稳定的类型标识（如文本块的固定标识）作为 `blockId`。
 
 如果模型没有为正在聚合的工具调用提供 ID，ReAct 会生成一个 ID，并在该调用的参数片段和执行结果中复用。消费端只需用它做关联，不应依赖其格式。
 
@@ -200,12 +204,12 @@ sequenceDiagram
 | `getSource()` | `String` | 事件来源路径。顶层 Agent 为 `null`；子 Agent 事件为斜杠分隔的路径（如 `"main/researcher"`），用于区分父子 Agent 事件 |
 | `getMetadata()` | `Map<String, Object>` | 可选键值元数据。远程子 agent 转发时会写入 `taskId`（`AgentEvent.METADATA_TASK_ID`，对应 harness / Agent Protocol 任务 id）与 `parentSessionId`（`AgentEvent.METADATA_PARENT_SESSION_ID`，对应父 session） |
 
-事件按类别分组如下。除特别说明外，每个事件还携带 `getReplyId()`，关联到正在构建的消息。
+下文按生命周期列出各类事件。
 
 
 <Accordion title="生命周期事件">
 
-**AgentStartEvent** — 智能体开始新的回复。
+**AgentStartEvent** — 智能体开始或恢复一次回复。
 
     | 方法 | 类型 | 说明 |
     |------|------|------|
@@ -214,7 +218,7 @@ sequenceDiagram
     | `getName()` | `String` | 智能体名称 |
     | `getRole()` | `String` | 智能体角色（默认 `"assistant"`） |
 
-    **AgentEndEvent** — 智能体完成回复。
+    **AgentEndEvent** — 本次调用结束，包括暂停并等待输入的情况。
 
     | 方法 | 类型 | 说明 |
     |------|------|------|
