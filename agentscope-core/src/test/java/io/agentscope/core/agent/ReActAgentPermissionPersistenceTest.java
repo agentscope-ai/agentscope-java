@@ -155,6 +155,27 @@ class ReActAgentPermissionPersistenceTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
+    void failedResumeWithoutApprovalKeepsTheOriginalRequest(boolean journal) {
+        Fixture f = new Fixture(journal);
+        try (var agent = f.agent(true)) {
+            var request =
+                    agent.streamEvents(List.of(), context())
+                            .ofType(RequireUserConfirmEvent.class)
+                            .single()
+                            .block(TIMEOUT);
+            assertNotNull(request);
+            var error =
+                    assertThrows(
+                            IllegalStateException.class,
+                            () -> agent.call(List.of(), context()).block(TIMEOUT));
+            assertTrue(error.getMessage().contains("supplied no confirmation"));
+            f.assertRecoverable(request);
+            assertEquals(0, f.executed.get());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
     void confirmationIsRecoverableBeforePublication(boolean journal) {
         Fixture f = new Fixture(journal);
         try (var agent = f.agent(true)) {

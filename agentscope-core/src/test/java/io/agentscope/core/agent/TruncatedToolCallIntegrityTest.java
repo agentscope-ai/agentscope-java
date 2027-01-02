@@ -27,6 +27,7 @@ import io.agentscope.core.event.AgentEventEmitter;
 import io.agentscope.core.event.ToolResultEndEvent;
 import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
+import io.agentscope.core.message.ReplyFinishedReason;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolErrorKind;
 import io.agentscope.core.message.ToolErrorMetadata;
@@ -122,14 +123,16 @@ class TruncatedToolCallIntegrityTest {
         List<AgentEvent> events = new CopyOnWriteArrayList<>();
         try (ReActAgent agent =
                 ReActAgent.builder().name("test").model(model).toolkit(toolkit).build()) {
-            agent.call(List.of())
-                    .contextWrite(
-                            ctx ->
-                                    ctx.put(
-                                            AgentEventEmitter.FORWARDING_CONTEXT_KEY,
-                                            (AgentEventEmitter) events::add))
-                    .block(Duration.ofSeconds(5));
+            Msg reply =
+                    agent.call(List.of())
+                            .contextWrite(
+                                    ctx ->
+                                            ctx.put(
+                                                    AgentEventEmitter.FORWARDING_CONTEXT_KEY,
+                                                    (AgentEventEmitter) events::add))
+                            .block(Duration.ofSeconds(5));
 
+            assertEquals(ReplyFinishedReason.COMPLETED, reply.getFinishedReason());
             assertEquals(0, executions.get(), "truncated tool call must not reach the handler");
 
             ToolResultBlock result = findToolResult(agent.getAgentState().getContext(), "trunc-1");

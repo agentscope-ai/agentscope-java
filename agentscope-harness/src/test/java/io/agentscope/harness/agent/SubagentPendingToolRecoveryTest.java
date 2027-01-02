@@ -173,7 +173,7 @@ class SubagentPendingToolRecoveryTest {
 
     @ParameterizedTest
     @CsvSource({"true,true", "true,false", "false,true", "false,false"})
-    void rebuiltChildRespectsRecoveryAfterPersistedActingFailure(
+    void rebuiltChildUsesPersistedFailureRegardlessOfRecoverySetting(
             boolean declared, boolean enabled) {
         Path stateDirectory = workspace.resolve("state");
         RuntimeException failure = new IllegalStateException("acting failed before tool execution");
@@ -220,45 +220,29 @@ class SubagentPendingToolRecoveryTest {
                 persisted.getContext().stream()
                         .flatMap(msg -> msg.getContentBlocks(ToolUseBlock.class).stream())
                         .anyMatch(tool -> CALL_ID.equals(tool.getId())));
-        assertTrue(results(persisted.getContext()).isEmpty());
+        List<ToolResultBlock> saved = results(persisted.getContext());
+        assertEquals(1, saved.size());
+        assertEquals(CALL_ID, saved.get(0).getId());
+        assertEquals(ToolResultState.ERROR, saved.get(0).getState());
 
         MockModel recoveryModel = new MockModel("recovered");
         HarnessAgent.Builder recoveryParent =
                 parent(recoveryModel, reopenedStore).enablePendingToolRecovery(enabled);
         try (HarnessAgent child = child(recoveryParent, declared)) {
-            if (!enabled) {
-                IllegalStateException thrown =
-                        assertThrows(
-                                IllegalStateException.class,
-                                () ->
-                                        child.call(List.of(user("continue")), context())
-                                                .block(TIMEOUT));
-                assertTrue(
-                        thrown.getMessage().contains("Pending tool calls exist without results"));
-                assertEquals(0, recoveryModel.getCallCount());
-                assertTrue(
-                        results(
-                                        child.getDelegate()
-                                                .getAgentState("user", "child-session")
-                                                .getContext())
-                                .isEmpty());
-                return;
-            }
             assertEquals(
                     "recovered",
                     child.call(List.of(user("continue")), context())
                             .block(TIMEOUT)
                             .getTextContent());
-            List<ToolResultBlock> patchedResults = results(recoveryModel.getLastMessages());
-            assertEquals(1, patchedResults.size());
-            assertEquals(CALL_ID, patchedResults.get(0).getId());
-            assertEquals(ToolResultState.ERROR, patchedResults.get(0).getState());
+            List<ToolResultBlock> savedResults = results(recoveryModel.getLastMessages());
+            assertEquals(1, savedResults.size());
+            assertEquals(CALL_ID, savedResults.get(0).getId());
+            assertEquals(ToolResultState.ERROR, savedResults.get(0).getState());
             assertTrue(
-                    patchedResults.get(0).getOutput().stream()
+                    savedResults.get(0).getOutput().stream()
                             .filter(TextBlock.class::isInstance)
                             .map(TextBlock.class::cast)
-                            .anyMatch(
-                                    text -> text.getText().contains("failed or was interrupted")));
+                            .anyMatch(text -> text.getText().contains("reply_failed")));
             assertTrue(
                     recoveryModel.getLastMessages().stream()
                             .anyMatch(msg -> "continue".equals(msg.getTextContent())));
@@ -267,8 +251,9 @@ class SubagentPendingToolRecoveryTest {
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = {true, false})
-    void childRecoversPendingCallAfterSubscriptionCancellation(boolean declared) throws Exception {
+    @CsvSource({"true,true", "true,false", "false,true", "false,false"})
+    void childRespectsRecoveryAfterSubscriptionCancellation(boolean declared, boolean enabled)
+            throws Exception {
         CountDownLatch actingSubscribed = new CountDownLatch(1);
         CountDownLatch actingCancelled = new CountDownLatch(1);
         AtomicInteger calls = new AtomicInteger();
@@ -293,7 +278,7 @@ class SubagentPendingToolRecoveryTest {
                                                 .build()));
         HarnessAgent.Builder parent =
                 parent(model, new InMemoryAgentStateStore())
-                        .enablePendingToolRecovery(true)
+                        .enablePendingToolRecovery(enabled)
                         .middleware(
                                 new MiddlewareBase() {
                                     @Override
@@ -341,6 +326,24 @@ class SubagentPendingToolRecoveryTest {
                             .flatMap(msg -> msg.getContentBlocks(ToolUseBlock.class).stream())
                             .anyMatch(tool -> CALL_ID.equals(tool.getId())));
 
+            if (!enabled) {
+                IllegalStateException thrown =
+                        assertThrows(
+                                IllegalStateException.class,
+                                () ->
+                                        child.call(List.of(user("continue")), context())
+                                                .block(TIMEOUT));
+                assertTrue(
+                        thrown.getMessage().contains("Pending tool calls exist without results"));
+                assertEquals(2, model.getCallCount());
+                assertTrue(
+                        results(
+                                        child.getDelegate()
+                                                .getAgentState("user", "child-session")
+                                                .getContext())
+                                .isEmpty());
+                return;
+            }
             assertEquals(
                     "recovered",
                     child.call(List.of(user("continue")), context())

@@ -15,6 +15,10 @@
  */
 package io.agentscope.core.observation;
 
+import java.util.Collections;
+import java.util.IdentityHashMap;
+import java.util.Set;
+
 /** An observation could not be acknowledged. Never convert this into a retryable tool result. */
 public final class ActionObservationException extends RuntimeException {
     public ActionObservationException(Throwable cause) {
@@ -24,9 +28,11 @@ public final class ActionObservationException extends RuntimeException {
     }
 
     public static boolean causedBy(Throwable error) {
-        for (Throwable current = error; current != null; current = current.getCause()) {
+        Set<Throwable> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (Throwable current = error;
+                current != null && seen.add(current);
+                current = current.getCause()) {
             if (current instanceof ActionObservationException) return true;
-            if (current.getCause() == current) break;
         }
         return false;
     }

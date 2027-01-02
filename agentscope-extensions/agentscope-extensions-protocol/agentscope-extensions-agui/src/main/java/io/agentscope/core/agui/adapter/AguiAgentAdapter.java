@@ -28,9 +28,12 @@ import io.agentscope.core.agui.converter.AguiMessageConverter;
 import io.agentscope.core.agui.converter.AguiToolConverter;
 import io.agentscope.core.agui.event.AguiEvent;
 import io.agentscope.core.agui.model.RunAgentInput;
+import io.agentscope.core.event.AgentEndEvent;
 import io.agentscope.core.event.AgentEvent;
+import io.agentscope.core.event.AgentResultEvent;
 import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.Msg;
+import io.agentscope.core.message.ReplyFinishedReason;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ThinkingBlock;
 import io.agentscope.core.message.ToolResultBlock;
@@ -233,7 +236,18 @@ public class AguiAgentAdapter {
     }
 
     private Flux<AguiEvent> convertAgentEvents(Flux<AgentEvent> events, AguiStreamContext context) {
-        return events
+        AtomicBoolean resultSeen = new AtomicBoolean();
+        return events.filter(
+                        event -> {
+                            if (event.getSource() != null && !event.getSource().isBlank())
+                                return true;
+                            if (event instanceof AgentResultEvent) resultSeen.set(true);
+                            // Only a failed stream has no result. Its onError owns the terminal
+                            // events.
+                            return !(event instanceof AgentEndEvent end)
+                                    || end.getFinishedReason() != ReplyFinishedReason.ERROR
+                                    || resultSeen.get();
+                        })
                 // Use concatMapIterable to preserve strict event ordering
                 .concatMapIterable(event -> agentEventConverterRegistry.convert(event, context))
                 .onErrorResume(

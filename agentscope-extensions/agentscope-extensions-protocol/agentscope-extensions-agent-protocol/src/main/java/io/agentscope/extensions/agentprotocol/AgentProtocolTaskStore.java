@@ -18,6 +18,7 @@ package io.agentscope.extensions.agentprotocol;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.event.AgentEndEvent;
 import io.agentscope.core.event.AgentEvent;
 import io.agentscope.core.event.AgentResultEvent;
 import io.agentscope.core.event.ConfirmResult;
@@ -25,6 +26,7 @@ import io.agentscope.core.formatter.DocumentReferenceRenderer;
 import io.agentscope.core.message.GenerateReason;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
+import io.agentscope.core.message.ReplyFinishedReason;
 import io.agentscope.core.message.ToolCallState;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.harness.agent.HarnessAgent;
@@ -273,8 +275,18 @@ public final class AgentProtocolTaskStore {
             Flux<AgentEvent> events = agent.streamEvents(msg, ctx);
             events.doOnNext(
                             event -> {
-                                if (event instanceof AgentResultEvent resultEvent) {
+                                boolean root =
+                                        event.getSource() == null || event.getSource().isBlank();
+                                if (root && event instanceof AgentResultEvent resultEvent) {
                                     resultRef.set(resultEvent.getResult());
+                                }
+                                // The catch block publishes the single RUN_ERROR for a failed
+                                // stream.
+                                if (root
+                                        && resultRef.get() == null
+                                        && event instanceof AgentEndEvent end
+                                        && end.getFinishedReason() == ReplyFinishedReason.ERROR) {
+                                    return;
                                 }
                                 if (!properties.isStreamingEnabled()) {
                                     return;
