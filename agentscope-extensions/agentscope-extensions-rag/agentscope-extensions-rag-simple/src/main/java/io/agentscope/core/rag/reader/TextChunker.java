@@ -37,6 +37,9 @@ public final class TextChunker {
     /**
      * Chunks text according to the specified strategy.
      *
+     * <p>Character budgets count UTF-16 code units. Boundaries never split a surrogate pair:
+     * a chunk may exceed its budget by one code unit, and overlap may be one code unit shorter.
+     *
      * @param text the text to chunk
      * @param chunkSize the target size for each chunk (interpreted based on strategy)
      * @param strategy the splitting strategy
@@ -83,7 +86,7 @@ public final class TextChunker {
         int start = 0;
 
         while (start < text.length()) {
-            int end = Math.min(start + chunkSize, text.length());
+            int end = nextCodePointBoundary(text, Math.min(start + chunkSize, text.length()));
             chunks.add(text.substring(start, end));
 
             if (end >= text.length()) {
@@ -91,13 +94,23 @@ public final class TextChunker {
             }
 
             // Move start position forward, accounting for overlap
-            start = end - overlapSize;
+            start = nextCodePointBoundary(text, end - overlapSize);
             if (start < 0) {
                 start = 0;
             }
         }
 
         return chunks;
+    }
+
+    private static int nextCodePointBoundary(String text, int index) {
+        if (index > 0
+                && index < text.length()
+                && Character.isHighSurrogate(text.charAt(index - 1))
+                && Character.isLowSurrogate(text.charAt(index))) {
+            return index + 1;
+        }
+        return index;
     }
 
     /**
@@ -128,7 +141,9 @@ public final class TextChunker {
                 // Add overlap from previous chunk
                 if (!chunks.isEmpty() && overlapSize > 0) {
                     String lastChunk = chunks.get(chunks.size() - 1);
-                    int overlapStart = Math.max(0, lastChunk.length() - overlapSize);
+                    int overlapStart =
+                            nextCodePointBoundary(
+                                    lastChunk, Math.max(0, lastChunk.length() - overlapSize));
                     currentChunk.append(lastChunk.substring(overlapStart));
                 }
             }

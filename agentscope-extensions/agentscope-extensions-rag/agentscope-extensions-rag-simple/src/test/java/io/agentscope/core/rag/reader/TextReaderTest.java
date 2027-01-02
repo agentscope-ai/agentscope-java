@@ -129,6 +129,21 @@ class TextReaderTest {
     }
 
     @Test
+    void preservesSupplementaryCharactersInDocumentContent() {
+        TextReader reader = new TextReader(2, SplitStrategy.CHARACTER, 0);
+
+        StepVerifier.create(reader.read(ReaderInput.fromString("A\uD83D\uDE00B")))
+                .assertNext(
+                        documents ->
+                                assertEquals(
+                                        List.of("A\uD83D\uDE00", "B"),
+                                        documents.stream()
+                                                .map(doc -> doc.getMetadata().getContentText())
+                                                .toList()))
+                .verifyComplete();
+    }
+
+    @Test
     @DisplayName("Should create multiple documents for long text")
     void testMultipleDocuments() throws ReaderException {
         TextReader reader = new TextReader(5, SplitStrategy.CHARACTER, 0);
