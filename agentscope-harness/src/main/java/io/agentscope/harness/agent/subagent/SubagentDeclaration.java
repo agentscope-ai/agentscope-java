@@ -15,6 +15,7 @@
  */
 package io.agentscope.harness.agent.subagent;
 
+import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.harness.agent.HarnessAgent;
 import io.agentscope.harness.agent.memory.compaction.CompactionConfig;
 import io.agentscope.harness.agent.subagent.protocol.RemoteStreamDetail;
@@ -102,6 +103,7 @@ public final class SubagentDeclaration {
     private final Path workspacePath;
     private final String inlineAgentsBody;
     private final String model;
+    private final GenerateOptions generateOptions;
     private final Double temperature;
     private final Double topP;
     private final String variant;
@@ -150,6 +152,7 @@ public final class SubagentDeclaration {
         this.workspacePath = b.workspacePath;
         this.inlineAgentsBody = b.inlineAgentsBody;
         this.model = b.model;
+        this.generateOptions = b.generateOptions;
         this.temperature = b.temperature;
         this.topP = b.topP;
         this.variant = b.variant;
@@ -241,18 +244,28 @@ public final class SubagentDeclaration {
     }
 
     /**
-     * Optional sampling temperature override (e.g. {@code 0.0} for deterministic compaction-like
-     * tasks, {@code 0.7} for creative generation). When {@code null}, the parent's
-     * {@link io.agentscope.core.model.GenerateOptions#getTemperature()} applies unchanged.
+     * Resolves generation parameters for an automatically built local subagent. Explicit
+     * sampling settings take precedence over declaration options, then parent defaults.
+     *
+     * @param parentOptions the parent's generation options, or {@code null}
+     * @return the effective options, or {@code null} if neither agent supplied any
      */
+    public GenerateOptions resolveGenerateOptions(GenerateOptions parentOptions) {
+        GenerateOptions options = GenerateOptions.mergeOptions(generateOptions, parentOptions);
+        if (temperature == null && topP == null) {
+            return options;
+        }
+        GenerateOptions sampling =
+                GenerateOptions.builder().temperature(temperature).topP(topP).build();
+        return GenerateOptions.mergeOptions(sampling, options);
+    }
+
+    /** Returns the explicit temperature override, or {@code null} to use the merged options. */
     public Double getTemperature() {
         return temperature;
     }
 
-    /**
-     * Optional nucleus-sampling override. When {@code null}, the parent's
-     * {@link io.agentscope.core.model.GenerateOptions#getTopP()} applies unchanged.
-     */
+    /** Returns the explicit nucleus-sampling override, or {@code null} to use the merged options. */
     public Double getTopP() {
         return topP;
     }
@@ -433,6 +446,7 @@ public final class SubagentDeclaration {
         private Path workspacePath;
         private String inlineAgentsBody;
         private String model;
+        private GenerateOptions generateOptions;
         private Double temperature;
         private Double topP;
         private String variant;
@@ -536,18 +550,26 @@ public final class SubagentDeclaration {
         }
 
         /**
-         * Optional sampling temperature override. {@code null} (default) means inherit the parent
-         * agent's value. Typical range {@code 0.0 – 2.0}.
+         * Sets model generation options for an automatically built local subagent. Unspecified
+         * fields inherit the parent's options via {@link GenerateOptions#mergeOptions}.
+         * Explicit {@link #temperature(Double)} and {@link #topP(Double)} settings take
+         * precedence regardless of builder call order.
+         *
+         * @param options generation options, or {@code null} to inherit the parent's options
+         * @return this builder
          */
+        public Builder generateOptions(GenerateOptions options) {
+            this.generateOptions = options;
+            return this;
+        }
+
+        /** Overrides the merged temperature. Typical range {@code 0.0 – 2.0}. */
         public Builder temperature(Double temperature) {
             this.temperature = temperature;
             return this;
         }
 
-        /**
-         * Optional nucleus-sampling (top-p) override. {@code null} (default) means inherit the
-         * parent. Typical range {@code 0.0 – 1.0}.
-         */
+        /** Overrides the merged nucleus-sampling probability. Typical range {@code 0.0 – 1.0}. */
         public Builder topP(Double topP) {
             this.topP = topP;
             return this;

@@ -536,6 +536,7 @@ final class HarnessAgentBuilderSupport {
                             .enablePendingToolRecovery(capturedPendingToolRecovery)
                             .description(decl.getDescription())
                             .model(effectiveModel)
+                            .generateOptions(decl.resolveGenerateOptions(capturedGenOpts))
                             .toolkit(
                                     allowlistedInheritedToolkit(
                                             capturedParentToolkit, decl.getTools()))
@@ -547,23 +548,6 @@ final class HarnessAgentBuilderSupport {
                             .sysPrompt(buildSubagentSysPrompt(sysPromptBase));
 
             if (capturedMemoryEnabled) sub.memory(capturedMemoryConfig);
-
-            // Overlay declaration-specified temperature/topP on top of the parent's
-            // GenerateOptions.
-            // Null fields in the overlay fall back to parent via GenerateOptions.mergeOptions.
-            // Note: SubagentDeclaration.variant is parsed and retained on the declaration but is
-            // NOT plumbed into GenerateOptions today because the core Model layer has no variant
-            // concept; treat it as schema-forward storage until variant support lands.
-            if (decl.getTemperature() != null || decl.getTopP() != null) {
-                GenerateOptions overlay =
-                        GenerateOptions.builder()
-                                .temperature(decl.getTemperature())
-                                .topP(decl.getTopP())
-                                .build();
-                sub.generateOptions(GenerateOptions.mergeOptions(overlay, capturedGenOpts));
-            } else if (capturedGenOpts != null) {
-                sub.generateOptions(capturedGenOpts);
-            }
 
             var childTools = childToolsConfig(capturedToolsConfig, decl.getTools());
             if (childTools != null) sub.toolsConfig(childTools);

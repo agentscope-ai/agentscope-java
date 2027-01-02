@@ -23,6 +23,7 @@ import io.agentscope.core.event.TextBlockDeltaEvent;
 import io.agentscope.core.event.ToolCallStartEvent;
 import io.agentscope.core.event.ToolResultEndEvent;
 import io.agentscope.core.message.UserMessage;
+import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.state.InMemoryAgentStateStore;
 import io.agentscope.harness.agent.HarnessAgent;
 import io.agentscope.harness.agent.subagent.SubagentDeclaration;
@@ -85,6 +86,10 @@ public class SubagentStreamingExample {
                                                 "You are a research assistant. Investigate the"
                                                     + " given topic and provide a concise summary"
                                                     + " with key findings.")
+                                        // Limit the researcher's response independently of the
+                                        // parent.
+                                        .generateOptions(
+                                                GenerateOptions.builder().maxTokens(1024).build())
                                         .persistSession(true)
                                         .build())
                         .stateStore(stateStore)

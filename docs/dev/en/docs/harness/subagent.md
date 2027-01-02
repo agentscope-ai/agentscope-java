@@ -83,6 +83,7 @@ HarnessAgent.builder()
         .workspace(Path.of("./defs/reviewer"))
         .workspaceMode(WorkspaceMode.ISOLATED)
         .model("qwen3-max")
+        .generateOptions(GenerateOptions.builder().maxTokens(1024).build())
         .steps(8)
         .tools(List.of("read_file", "grep_files"))
         .build())
@@ -94,6 +95,8 @@ HarnessAgent.builder()
         .build())
     .build();
 ```
+
+The Java declaration above caps each reviewer response at 1,024 output tokens. The parent and sibling agents keep their own limits. For automatically built local subagents, `generateOptions(...)` overrides the parent's generation options field by field using `GenerateOptions.mergeOptions`. Explicit `temperature(...)` and `topP(...)` on the declaration take precedence in either call order. Remote agents and custom factories configure their own models.
 
 Three sources are mutually exclusive: `workspace(...)`, `inlineAgentsBody(...)`, `url(...)` — pick one.
 

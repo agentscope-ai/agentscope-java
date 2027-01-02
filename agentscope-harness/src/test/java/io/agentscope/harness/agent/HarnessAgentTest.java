@@ -2664,6 +2664,61 @@ class HarnessAgentTest {
     }
 
     @Test
+    void declaredSubagentMergesGenerationOptionsWithoutChangingSiblingDefaults() {
+        Model model = stubModel("ok");
+        GenerateOptions defaults =
+                GenerateOptions.builder()
+                        .maxCompletionTokens(2048)
+                        .topK(30)
+                        .temperature(0.7)
+                        .build();
+        var parent =
+                HarnessAgent.builder().model(model).workspace(workspace).generateOptions(defaults);
+        var reviewer =
+                SubagentDeclaration.builder()
+                        .name("reviewer")
+                        .description("review code")
+                        .temperature(0.1)
+                        .generateOptions(
+                                GenerateOptions.builder()
+                                        .maxTokens(512)
+                                        .temperature(0.5)
+                                        .topP(0.9)
+                                        .build())
+                        .build();
+        var sibling =
+                SubagentDeclaration.builder().name("writer").description("write code").build();
+
+        try (var child =
+                        (HarnessAgent)
+                                HarnessAgentBuilderSupport.buildDeclaredFactory(
+                                                parent, reviewer, workspace, null)
+                                        .create(RuntimeContext.empty());
+                var other =
+                        (HarnessAgent)
+                                HarnessAgentBuilderSupport.buildDeclaredFactory(
+                                                parent, sibling, workspace, null)
+                                        .create(RuntimeContext.empty())) {
+            child.call(userText("review")).block(Duration.ofSeconds(15));
+            other.call(userText("write")).block(Duration.ofSeconds(15));
+        }
+
+        ArgumentCaptor<GenerateOptions> calls = ArgumentCaptor.forClass(GenerateOptions.class);
+        verify(model, times(2)).stream(anyList(), any(), calls.capture());
+        GenerateOptions review = calls.getAllValues().get(0);
+        assertEquals(512, review.getMaxTokens());
+        assertNull(review.getMaxCompletionTokens());
+        assertEquals(30, review.getTopK());
+        assertEquals(0.1, review.getTemperature());
+        assertEquals(0.9, review.getTopP());
+        GenerateOptions write = calls.getAllValues().get(1);
+        assertEquals(2048, write.getMaxCompletionTokens());
+        assertNull(write.getMaxTokens());
+        assertEquals(0.7, write.getTemperature());
+        assertNull(write.getTopP());
+    }
+
+    @Test
     void declaredSubagent_explicitCompactionOverridesDisabledParent() throws Exception {
         Files.createDirectories(workspace);
         CompactionConfig subagentCompaction = CompactionConfig.builder().triggerMessages(5).build();

@@ -82,6 +82,7 @@ HarnessAgent.builder()
         .workspace(Path.of("./defs/reviewer"))
         .workspaceMode(WorkspaceMode.ISOLATED)
         .model("qwen3-max")
+        .generateOptions(GenerateOptions.builder().maxTokens(1024).build())
         .steps(8)
         .tools(List.of("read_file", "grep_files"))
         .build())
@@ -93,6 +94,8 @@ HarnessAgent.builder()
         .build())
     .build();
 ```
+
+上面的 Java 声明把审查子 agent 每次回答的输出上限设为 1,024 个 token。父 agent 和其他子 agent 保留各自的上限。框架自动构建本地子 agent 时，通过 `GenerateOptions.mergeOptions` 合并生成参数，`generateOptions(...)` 中未设置的字段沿用父级配置。声明中单独设置的 `temperature(...)` 和 `topP(...)` 优先级最高，与调用顺序无关。远端 agent 和自定义工厂自行配置模型。
 
 三种来源互斥：`workspace(...)`、`inlineAgentsBody(...)`、`url(...)` **三选一**。
 
