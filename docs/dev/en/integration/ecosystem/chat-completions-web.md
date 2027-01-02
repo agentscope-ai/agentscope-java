@@ -43,6 +43,8 @@ The adapter converts AgentScope's `Event` stream (including `REASONING` and `TOO
 - With a final answer gate or `onAgent` middleware, root reasoning text and `returnDirect` tool output wait for the final reply. Neither direct-tool progress nor a superseded candidate is shown. With only `onModelCall` middleware, root reasoning text waits, but direct tool output still streams. Ordinary tool calls and results remain visible.
 - Stream end → one chunk with `finish_reason` from the final agent reply, as in the JSON response. A provider output limit maps to `length`, a safety filter to `content_filter`. At the iteration limit, the stream emits the final summary text once before the finish chunk. Intermediate model turns, tool results, and subagent replies do not end the stream.
 
+`convertEventToChunks` converts a single event without stream history. A root `AGENT_RESULT` produces the full reply followed by the finish chunk. Use `stream` when consuming a sequence of events so content already sent is not repeated.
+
 ## Message content
 
 `messages[].content` accepts both forms of the OpenAI API: a string, or an array of content parts. Each part becomes one AgentScope content block, in order:

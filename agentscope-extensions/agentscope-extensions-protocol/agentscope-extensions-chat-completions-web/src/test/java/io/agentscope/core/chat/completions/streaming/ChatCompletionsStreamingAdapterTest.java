@@ -265,6 +265,24 @@ class ChatCompletionsStreamingAdapterTest {
         }
 
         @Test
+        void standaloneResultIncludesReplyBeforeFinish() {
+            Msg reply = Msg.builder().role(MsgRole.ASSISTANT).textContent("final reply").build();
+            StepVerifier.create(
+                            adapter.convertEventToChunks(
+                                    new Event(EventType.AGENT_RESULT, reply, true), "req", "model"))
+                    .assertNext(
+                            chunk ->
+                                    assertEquals(
+                                            "final reply",
+                                            chunk.getChoices().get(0).getDelta().getContent()))
+                    .assertNext(
+                            chunk ->
+                                    assertEquals(
+                                            "stop", chunk.getChoices().get(0).getFinishReason()))
+                    .verifyComplete();
+        }
+
+        @Test
         @DisplayName("Should add finish chunk with tool_calls reason when has tool calls")
         void shouldAddFinishChunkWithToolCallsReasonWhenHasToolCalls() {
             ToolUseBlock toolUseBlock =
@@ -276,15 +294,9 @@ class ChatCompletionsStreamingAdapterTest {
 
             Msg msg = Msg.builder().role(MsgRole.ASSISTANT).content(toolUseBlock).build();
 
-            Event event = new Event(EventType.REASONING, msg, true); // isLast = true
-
             Flux<ChatCompletionsChunk> result =
-                    adapter.convertEventToChunks(event, "req-123", "gpt-4")
-                            .concatWith(
-                                    adapter.convertEventToChunks(
-                                            new Event(EventType.AGENT_RESULT, msg, true),
-                                            "req-123",
-                                            "gpt-4"));
+                    adapter.convertEventToChunks(
+                            new Event(EventType.AGENT_RESULT, msg, true), "req-123", "gpt-4");
 
             StepVerifier.create(result)
                     .assertNext(

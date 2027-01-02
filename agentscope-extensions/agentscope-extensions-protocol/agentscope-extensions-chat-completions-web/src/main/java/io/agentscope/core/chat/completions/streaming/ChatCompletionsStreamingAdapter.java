@@ -205,7 +205,8 @@ public class ChatCompletionsStreamingAdapter {
     /**
      * Convert an agent event to one or more streaming chunks.
      *
-     * <p>A single event may produce multiple chunks if it contains both text and tool calls.
+     * <p>A root result includes its full reply followed by the finish chunk. Use {@link #stream}
+     * to avoid repeating content already published by earlier events in the same stream.
      *
      * @param event The agent event
      * @param requestId The request ID for tracking
@@ -224,12 +225,7 @@ public class ChatCompletionsStreamingAdapter {
             if (event.getSource() != null) {
                 return Flux.empty();
             }
-            return resultChunks(
-                    msg,
-                    requestId,
-                    model,
-                    msg.getGenerateReason() == GenerateReason.MAX_ITERATIONS,
-                    null);
+            return resultChunks(msg, requestId, model, true, null);
         }
         return contentChunks(
                 event.getType(),
