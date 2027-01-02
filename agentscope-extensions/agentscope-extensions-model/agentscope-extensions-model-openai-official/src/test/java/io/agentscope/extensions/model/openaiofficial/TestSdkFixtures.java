@@ -360,6 +360,29 @@ public final class TestSdkFixtures {
         return ResponseOutputItem.ofMessage(msg);
     }
 
+    /**
+     * Builds a message whose {@code output_text.annotations} field is absent, matching compatible
+     * endpoints that omit the SDK-required field.
+     *
+     * @param text the output text
+     * @return a message output item with missing annotations
+     */
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    public static ResponseOutputItem messageItemWithoutAnnotations(String text) {
+        JsonField missing = JsonMissing.of();
+        ResponseOutputMessage msg =
+                ResponseOutputMessage.builder()
+                        .id(DEFAULT_MSG_ID)
+                        .addContent(
+                                ResponseOutputText.builder()
+                                        .text(text)
+                                        .annotations(missing)
+                                        .build())
+                        .status(ResponseOutputMessage.Status.COMPLETED)
+                        .build();
+        return ResponseOutputItem.ofMessage(msg);
+    }
+
     /** Builds a ResponseOutputMessage with multiple OutputText content parts. */
     public static ResponseOutputItem messageItemMultiText(String... texts) {
         ResponseOutputMessage.Builder builder =

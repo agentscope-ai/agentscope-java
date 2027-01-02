@@ -700,6 +700,27 @@ class ResponsesStreamingAssemblerTest {
         // successful completion.
     }
 
+    @Test
+    void completedEventWithoutOutputTextAnnotationsKeepsStreamUsable() {
+        List<ResponseStreamEvent> events =
+                List.of(
+                        TestSdkFixtures.textDeltaEvent("百炼", "msg_001"),
+                        TestSdkFixtures.completedEvent(
+                                TestSdkFixtures.completedResponse(
+                                        List.of(
+                                                TestSdkFixtures.messageItemWithoutAnnotations(
+                                                        "百炼")))));
+
+        List<ChatResponse> results = assemble(events);
+
+        assertEquals(2, results.size());
+        assertEquals("百炼", ((TextBlock) results.get(0).getContent().get(0)).getText());
+        ChatResponse terminal = terminalBlock(results);
+        assertEquals("completed", terminal.getFinishReason());
+        assertFalse(
+                terminal.getMetadata().containsKey(OpenAIOfficialConstants.MD_RESPONSE_CITATIONS));
+    }
+
     // ── No opt-in: no ThinkingBlock ──────────────────────────────────
 
     @Test

@@ -223,6 +223,21 @@ class ResponsesResponseParserTest {
         assertTrue(result.getContent().isEmpty());
     }
 
+    @Test
+    void missingOutputTextAnnotationsDoesNotFailParsing() {
+        Response response =
+                TestSdkFixtures.completedResponse(
+                        List.of(TestSdkFixtures.messageItemWithoutAnnotations("百炼文本")));
+
+        ChatResponse result = parse(response);
+
+        assertEquals(1, result.getContent().size());
+        assertInstanceOf(TextBlock.class, result.getContent().get(0));
+        assertEquals("百炼文本", ((TextBlock) result.getContent().get(0)).getText());
+        assertFalse(
+                result.getMetadata().containsKey(OpenAIOfficialConstants.MD_RESPONSE_CITATIONS));
+    }
+
     // ── Tool args parse failure ───────────────────────────────────────────
 
     @Test
