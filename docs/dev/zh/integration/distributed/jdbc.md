@@ -140,7 +140,7 @@ SandboxSnapshotSpec spec = new JdbcSnapshotSpec(dataSource, dialect);
 
 分布式锁，锁策略由方言决定：
 
-- **MySQL**：原生 `GET_LOCK()` / `RELEASE_LOCK()`，锁绑定 JDBC 连接，连接关闭时自动释放；lock name 超过 64 字符时自动 hash。
+- **MySQL** 使用 `GET_LOCK()` 和 `RELEASE_LOCK()`，JDBC 连接关闭时自动释放锁。如果包含前缀的完整锁名超过 64 个字符，组件会用 SHA-256 摘要缩短锁名。
 - **PostgreSQL / H2 / SQLite**：基于 `agentscope_distributed_locks` 表的通用锁，不依赖数据库私有语法。
 
 ```java
@@ -151,6 +151,8 @@ SandboxExecutionGuard guard = JdbcSandboxExecutionGuard.builder(dialect)
     .lockTimeout(Duration.ofMinutes(30))
     .build();
 ```
+
+统一 JDBC 模块和旧版 MySQL 模块都要求 `lockTimeout` 大于零。超时时间只取整秒，不足 1 秒按 1 秒计算。例如，`Duration.ofMillis(500)` 的实际超时时间为 1 秒。
 
 > 注意：MySQL named locks 是 server 级别的（非 database 级别）。在共享 MySQL 实例时，使用唯一的 `keyPrefix` 避免冲突。
 
@@ -255,6 +257,8 @@ H2 的旧唯一约束可以按名字 `ALTER TABLE agentscope_skills DROP CONSTRA
 | `new MysqlAgentStateStore(ds)`                                             | `new JdbcAgentStateStore(ds, AbstractJdbcDialect.from(ds).build())`   |
 | `JdbcStore.builder(ds).dialect(mysqlDialect)`                              | `JdbcStore.builder(ds).dialect(AbstractJdbcDialect.from(ds).build())` |
 | `MysqlSkillRepository` / `PostgresSkillRepository`（skill-mysql / skill-postgresql 模块） | `new JdbcAgentSkillRepository(ds, AbstractJdbcDialect.from(ds).enableSkillTables(true).build())` |
+
+当 **MySQL 沙箱锁**的完整锁名超过 64 个字符时，`agentscope-extensions-mysql` 现已采用与统一 JDBC 模块相同的 SHA-256 摘要算法。如果使用了长锁名，请先等旧版本实例上的任务结束，再在升级后的实例上启动新任务。否则，新旧版本可能为同一沙箱获取不同的锁。
 
 skill 仓库迁移要点：
 

@@ -97,13 +97,18 @@ public final class JdbcSandboxExecutionGuard implements SandboxExecutionGuard {
             return this;
         }
 
-        /** Sets the lock timeout duration. */
+        /** Sets the positive lock timeout in whole seconds, with a minimum of one second. */
         public Builder lockTimeout(Duration timeout) {
             Objects.requireNonNull(timeout, "timeout");
             if (timeout.isNegative() || timeout.isZero()) {
                 throw new IllegalArgumentException("timeout must be positive");
             }
-            this.lockTimeoutSeconds = (int) timeout.toSeconds();
+            long seconds = timeout.toSeconds();
+            if (seconds > Integer.MAX_VALUE) {
+                throw new IllegalArgumentException(
+                        "timeout must not exceed " + Integer.MAX_VALUE + " whole seconds");
+            }
+            this.lockTimeoutSeconds = Math.max(1, (int) seconds);
             return this;
         }
 

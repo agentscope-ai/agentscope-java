@@ -142,7 +142,7 @@ SandboxSnapshotSpec spec = new JdbcSnapshotSpec(dataSource, dialect);
 
 Distributed lock; the lock strategy is decided by the dialect:
 
-- **MySQL**: native `GET_LOCK()` / `RELEASE_LOCK()`. The lock is tied to the JDBC connection and auto-released on connection close; lock names longer than 64 characters are hashed automatically.
+- **MySQL** uses `GET_LOCK()` and `RELEASE_LOCK()`. Closing the JDBC connection releases the lock. If the full lock name including the prefix exceeds 64 characters, the guard shortens it using a SHA-256 digest.
 - **PostgreSQL / H2 / SQLite**: a portable lock on the `agentscope_distributed_locks` table, with no database-specific syntax.
 
 ```java
@@ -153,6 +153,8 @@ SandboxExecutionGuard guard = JdbcSandboxExecutionGuard.builder(dialect)
     .lockTimeout(Duration.ofMinutes(30))
     .build();
 ```
+
+Both the JDBC and legacy MySQL guards require a positive `lockTimeout`. They discard fractional seconds and use a minimum of one second, so `Duration.ofMillis(500)` sets a one-second timeout.
 
 > Note: MySQL named locks are server-level, not database-level. Use a unique `keyPrefix` when sharing a MySQL instance.
 
@@ -256,6 +258,8 @@ Continued use of the legacy modules is discouraged — migrate as early as your 
 | `new MysqlAgentStateStore(ds)` | `new JdbcAgentStateStore(ds, AbstractJdbcDialect.from(ds).build())` |
 | `JdbcStore.builder(ds).dialect(mysqlDialect)` | `JdbcStore.builder(ds).dialect(AbstractJdbcDialect.from(ds).build())` |
 | `MysqlSkillRepository` / `PostgresSkillRepository` (skill-mysql / skill-postgresql modules) | `new JdbcAgentSkillRepository(ds, AbstractJdbcDialect.from(ds).enableSkillTables(true).build())` |
+
+For **MySQL sandbox locks** with names longer than 64 characters, `agentscope-extensions-mysql` now uses the same SHA-256 digest as JDBC. If you use long names, let active runs finish on older instances before starting new runs on upgraded instances. Otherwise, the two versions can acquire different locks for the same sandbox.
 
 Migrating the skill repositories:
 
