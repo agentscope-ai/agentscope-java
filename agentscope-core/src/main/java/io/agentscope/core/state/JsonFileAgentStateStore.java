@@ -149,7 +149,6 @@ public class JsonFileAgentStateStore implements AgentStateStore {
         ReentrantLock lock = lockFor(sessionDir);
         lock.lock();
         try {
-            ensureDirectoryExists(file.getParent());
             String storedHash = readHashFile(hashFile);
             long existingCount = countLines(file);
             boolean needsFullRewrite =
@@ -159,8 +158,10 @@ public class JsonFileAgentStateStore implements AgentStateStore {
             } else if (values.size() > existingCount) {
                 List<? extends State> newItems = values.subList((int) existingCount, values.size());
                 appendToList(file, newItems);
+            } else {
+                // A successful empty-list save still persists its hash.
+                ensureDirectoryExists(file.getParent());
             }
-            // else: no change, skip writing
             writeHashFile(hashFile, currentHash);
         } catch (IOException e) {
             throw new RuntimeException("Failed to save list: " + key, e);
@@ -194,13 +195,15 @@ public class JsonFileAgentStateStore implements AgentStateStore {
     }
 
     private void appendToList(Path file, List<? extends State> items) throws IOException {
-        // Serialize before touching the file and undo a write that fails part-way, so a failed
-        // save never leaves part of its tail behind.
+        // Serialize before creating the session directory or touching the file, and undo a
+        // write that fails part-way, so a failed serialization never creates an empty session
+        // or leaves part of its tail behind.
         StringBuilder lines = new StringBuilder();
         for (State item : items) {
             lines.append(JsonUtils.getJsonCodec().toJson(item)).append(System.lineSeparator());
         }
         ByteBuffer bytes = utf8ReplacingEncoder().encode(CharBuffer.wrap(lines));
+        ensureDirectoryExists(file.getParent());
         try (FileChannel channel =
                 FileChannel.open(file, StandardOpenOption.CREATE, StandardOpenOption.APPEND)) {
             long originalSize = channel.size();
