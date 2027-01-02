@@ -54,6 +54,22 @@ final class ValueEquality {
         if (left == null || right == null) {
             return false;
         }
+        if (left instanceof byte[] leftBytes && right instanceof byte[] rightBytes) {
+            return Arrays.equals(leftBytes, rightBytes);
+        }
+        // Jackson serialises byte[] as a canonical Base64 String; after a JSON round-trip the
+        // value comes back as a String, so bridge the two forms here.
+        if (left instanceof byte[] leftBytes && right instanceof String rightStr) {
+            return bytesEqualBase64String(leftBytes, rightStr);
+        }
+        if (left instanceof String leftStr && right instanceof byte[] rightBytes) {
+            return bytesEqualBase64String(rightBytes, leftStr);
+        }
+        // Keep primitive byte[] distinct from boxed numeric arrays (e.g. Byte[]) and other types
+        // so equality stays aligned with hash().
+        if (left instanceof byte[] || right instanceof byte[]) {
+            return false;
+        }
         if (left.getClass().isArray() && right.getClass().isArray()) {
             int length = Array.getLength(left);
             if (length != Array.getLength(right)) {
@@ -65,14 +81,6 @@ final class ValueEquality {
                 }
             }
             return true;
-        }
-        // Jackson serialises byte[] as a Base64 String; after a JSON round-trip the value
-        // comes back as a String, so bridge the two forms here.
-        if (left instanceof byte[] leftBytes && right instanceof String rightStr) {
-            return bytesEqualBase64String(leftBytes, rightStr);
-        }
-        if (left instanceof String leftStr && right instanceof byte[] rightBytes) {
-            return bytesEqualBase64String(rightBytes, leftStr);
         }
         if (left instanceof Map<?, ?> leftMap && right instanceof Map<?, ?> rightMap) {
             return mapsEqual(leftMap, rightMap);
@@ -151,14 +159,8 @@ final class ValueEquality {
         return true;
     }
 
-    /** Decodes the string as Base64 and compares the result to the byte array. */
+    /** Compares the byte array against a canonical Base64 string, matching {@link #hash}. */
     private static boolean bytesEqualBase64String(byte[] bytes, String str) {
-        byte[] decoded;
-        try {
-            decoded = Base64.getDecoder().decode(str);
-        } catch (IllegalArgumentException e) {
-            return false;
-        }
-        return Arrays.equals(bytes, decoded);
+        return Base64.getEncoder().encodeToString(bytes).equals(str);
     }
 }

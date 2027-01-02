@@ -21,8 +21,13 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.core.model.ChatUsage;
+import io.agentscope.core.state.ListHashUtil;
+import io.agentscope.core.util.JsonCodec;
+import io.agentscope.core.util.JsonUtils;
 import java.util.Base64;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.junit.jupiter.api.Test;
 
 class MsgTest {
@@ -243,6 +248,105 @@ class MsgTest {
     }
 
     @Test
+    void binaryMetadataOnlyEqualsCanonicalBase64AndMatchesHash() {
+        Msg binary = messageWithMetadata(new byte[] {1});
+        Msg canonical = messageWithMetadata("AQ==");
+        Msg unpadded = messageWithMetadata("AQ");
+        Msg nonCanonicalPadBits = messageWithMetadata("AR==");
+        Msg whitespacePadded = messageWithMetadata(" AQ== ");
+
+        assertEquals(binary, canonical);
+        assertEquals(canonical, binary);
+        assertEquals(binary.hashCode(), canonical.hashCode());
+
+        assertNotEquals(binary, unpadded);
+        assertNotEquals(unpadded, binary);
+        assertNotEquals(binary, nonCanonicalPadBits);
+        assertNotEquals(binary, whitespacePadded);
+        assertNotEquals(canonical, unpadded);
+    }
+
+    @Test
+    void binaryMetadataRemainsDistinctFromBoxedArraysAndLists() {
+        Msg binary = messageWithMetadata(new byte[] {1});
+        Msg boxed = messageWithMetadata(new Byte[] {1});
+        Msg ints = messageWithMetadata(new int[] {1});
+        Msg list = messageWithMetadata(List.of((byte) 1));
+
+        assertNotEquals(binary, boxed);
+        assertNotEquals(boxed, binary);
+        assertNotEquals(binary, ints);
+        assertNotEquals(binary, list);
+        assertNotEquals(list, binary);
+    }
+
+    @Test
+    void emptyBinaryMetadataMatchesEmptyBase64String() {
+        Msg emptyBytes = messageWithMetadata(new byte[0]);
+        Msg emptyString = messageWithMetadata("");
+        Msg emptyBoxed = messageWithMetadata(new Byte[0]);
+
+        assertEquals(emptyBytes, emptyString);
+        assertEquals(emptyString, emptyBytes);
+        assertEquals(emptyBytes.hashCode(), emptyString.hashCode());
+        assertNotEquals(emptyBytes, emptyBoxed);
+    }
+
+    @Test
+    void nestedBinaryArraysRemainDistinctFromBoxedArrays() {
+        Msg binary = messageWithMetadata(new byte[][] {new byte[] {1}});
+        Msg boxed = messageWithMetadata(new Byte[][] {new Byte[] {1}});
+        Msg objectArrayWithBytes = messageWithMetadata(new Object[] {new byte[] {1}});
+        Msg objectArrayWithBase64 = messageWithMetadata(new Object[] {"AQ=="});
+
+        assertNotEquals(binary, boxed);
+        assertNotEquals(boxed, binary);
+        assertEquals(objectArrayWithBytes, objectArrayWithBase64);
+        assertEquals(objectArrayWithBytes.hashCode(), objectArrayWithBase64.hashCode());
+    }
+
+    @Test
+    void binaryMetadataSurvivesJsonRoundTripAndHasMatches() {
+        JsonCodec codec = JsonUtils.getJsonCodec();
+        for (int length = 0; length < 4; length++) {
+            byte[] payload = new byte[length];
+            for (int i = 0; i < length; i++) {
+                payload[i] = (byte) (i + 1);
+            }
+            Msg original = messageWithMetadata(payload);
+            Msg restored = codec.fromJson(codec.toJson(original), Msg.class);
+            Msg encoded = messageWithMetadata(Base64.getEncoder().encodeToString(payload));
+
+            assertEquals(original, restored);
+            assertEquals(restored, original);
+            assertEquals(encoded, restored);
+            assertEquals(restored, encoded);
+            assertEquals(original.hashCode(), restored.hashCode());
+            assertEquals(encoded.hashCode(), restored.hashCode());
+
+            Set<Msg> seen = Set.of(original);
+            assertTrue(seen.contains(restored));
+            assertEquals(
+                    ListHashUtil.computeHash(List.of(original)),
+                    ListHashUtil.computeHash(List.of(restored)));
+        }
+    }
+
+    @Test
+    void thoughtSignatureSurvivesJsonRoundTrip() {
+        JsonCodec codec = JsonUtils.getJsonCodec();
+        Msg original = signedMessage(new byte[] {1});
+        Msg restored = codec.fromJson(codec.toJson(original), Msg.class);
+
+        assertEquals(original, restored);
+        assertEquals(restored, original);
+        assertEquals(original.hashCode(), restored.hashCode());
+        assertEquals(
+                ListHashUtil.computeHash(List.of(original)),
+                ListHashUtil.computeHash(List.of(restored)));
+    }
+
+    @Test
     void tokenUsageTakesPartInEquality() {
         Msg withoutUsage = message("m-assistant-1", "hello");
         Msg withUsage =
@@ -263,6 +367,16 @@ class MsgTest {
                 .timestamp("2026-05-08 14:00:00.000")
                 .role(MsgRole.USER)
                 .content(TextBlock.builder().text(text).build())
+                .build();
+    }
+
+    private static Msg messageWithMetadata(Object payload) {
+        return Msg.builder()
+                .id("m-meta-1")
+                .timestamp("2026-05-08 14:00:00.000")
+                .role(MsgRole.USER)
+                .content(TextBlock.builder().text("sample").build())
+                .metadata(Map.of("payload", payload))
                 .build();
     }
 
