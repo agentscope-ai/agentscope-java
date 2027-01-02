@@ -63,14 +63,25 @@ AgentScope 当前提供以下内置 tool：
 | Tool | 说明 | 只读 |
 |------|------|------|
 | `TodoTools.todoWrite` | 维护当前会话的结构化任务列表（全列表替换语义；`todo_write` 返回不可变短回执，Java 兼容方法 `todoWrite(...)` 保持完整清单输出） | 否 |
+| `PowerShellTool` | 执行 PowerShell 命令：缓存 `pwsh` → `powershell.exe` 探测、UTF-16LE `-EncodedCommand` 执行、CLIXML stderr 解码（默认 `ASK` 权限） | 否 |
 
 使用方式：
 
 ```java
 Toolkit toolkit = new Toolkit();
 toolkit.registerTool(new io.agentscope.core.tool.builtin.TodoTools());
+toolkit.registerTool(new io.agentscope.core.tool.coding.PowerShellTool());
 ```
 
+`PowerShellTool` 默认在当前目录执行命令，也可以使用传入的工作目录。你还可以指定 PowerShell 可执行文件。如果不指定，工具会先查找 `pwsh`，再尝试 `powershell.exe`。
+
+如果一次调用正在等待另一次调用完成 PowerShell 探测，此时取消等待方不会启动它的命令，也不会妨碍另一方完成探测并执行。Agent 的权限流程默认返回 `ASK`；宿主如果直接调用 `callAsync`，须在执行前自行完成授权。
+
+`timeout` 限制工具等待命令进程退出的时间（默认 120,000 毫秒，最大 600,000 毫秒），而不是整次调用的耗时。拦截器执行、探测可执行文件和最后等待读取输出的时间都不计入该时限。Toolkit 的普通工具超时（默认 5 分钟）不会缩短这一时限，但调用方仍可提前取消。如果命令超时，或取消调用中断了对进程的等待，工具会尝试终止命令进程以及能找到的后代进程。无论是收到超时结果，还是取消订阅，都不代表这些进程此时已全部停止。
+
+工具并发读取标准输出（stdout）和标准错误（stderr），每条管道各保留前 1 MiB。达到上限后，工具继续读取并丢弃多余的字节，以免输出过多导致命令阻塞。截断提示会指出受影响的管道，截断本身不代表执行失败。进程退出或超时后，两条管道共用五秒来完成读取。如果任一管道读取失败或未能在此期限内读完，工具会返回错误，指出哪条管道读取不完整，并保留两条管道已经读到的输出。命令超时或退出码非零也会返回错误。
+
+三参数构造器的 `maxOutputChars` 单独限制显示的字符数（默认 30,000 个 Unicode 码点）。失败时，诊断文本中的出错原因、回显的命令和已捕获的输出合计受此限制，即使命令没有产生输出也不例外。截断提示和读取不完整的提示不计入字符数，缩短文本也不会改变结果的成功或错误状态。传入 `null` 只取消字符数限制。如果需要每条管道字节上限之外的输出，请让命令将输出写入文件，再读取所需部分。
 
 <Note>
 
@@ -579,6 +590,8 @@ ReActAgent agent =
 ```
 
 - **`HarnessAgent`** —— harness 模块自带 workspace 感知的 shell 与文件工具（`execute`、`read_file`、`write_file` 等），无需额外注册。
+
+`ReActAgent` 的 toolkit 如果涉及执行 PowerShell 脚本，请同时注册 `PowerShellTool`（`io.agentscope.core.tool.coding.PowerShellTool`）。
 
 ### Skill + ToolGroup：按需披露工具
 

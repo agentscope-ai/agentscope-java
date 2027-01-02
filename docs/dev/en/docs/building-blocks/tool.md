@@ -63,14 +63,25 @@ AgentScope currently ships these built-in tools:
 | Tool | Description | Read-only |
 |------|-------------|-----------|
 | `TodoTools.todoWrite` | Maintain a structured task list for the current session (full-list-replace semantics; `todo_write` returns an immutable short receipt while `todoWrite(...)` preserves rendered checklist output) | no |
+| `PowerShellTool` | Execute PowerShell commands with cached `pwsh` → `powershell.exe` detection, UTF-16LE `-EncodedCommand` execution, and CLIXML stderr decoding (`ASK` permission by default) | no |
 
 Usage:
 
 ```java
 Toolkit toolkit = new Toolkit();
 toolkit.registerTool(new io.agentscope.core.tool.builtin.TodoTools());
+toolkit.registerTool(new io.agentscope.core.tool.coding.PowerShellTool());
 ```
 
+`PowerShellTool` runs commands in the current directory unless you pass a working directory. You can also specify the executable. Otherwise, the tool looks for `pwsh` first, then `powershell.exe`.
+
+Cancelling a call while it waits for another call to finish shell detection does not start a command for the cancelled call. The other call can finish detection and run normally. The agent's permission flow defaults to `ASK`; a host invoking `callAsync` directly is responsible for authorization before execution.
+
+Set `timeout` to limit how long the tool waits for the command process (default: 120,000 ms; maximum: 600,000 ms). This is not a deadline for the whole call: interceptors, shell detection and the final wait for output are outside this budget. The Toolkit's ordinary tool timeout (five minutes by default) does not shorten it, but the caller can still cancel earlier. If the command times out or cancellation interrupts the wait, the tool attempts to terminate the process and any descendants it can find. Neither a timeout result nor disposing the subscription guarantees that all processes have stopped.
+
+The tool reads stdout and stderr concurrently. It keeps the first 1 MiB of each pipe and continues reading and discarding excess bytes so that reaching the cap does not block the command. A truncation notice names the affected pipe and does not by itself indicate failure. After the process exits or times out, both readers share a five-second deadline to finish. If either pipe fails to read or misses the deadline, the result is an error: it identifies the incomplete pipe and retains the output collected so far from both. A command timeout or a nonzero exit also returns an error.
+
+The three-argument constructor sets `maxOutputChars`, a separate display limit (default: 30,000 Unicode code points). On failure, the diagnostic text, including any echoed command and captured output, shares one character budget even if the process produced no output. Truncation and incomplete-read notices appear outside that budget, and shortening the text does not change the result's success or error state. Passing `null` disables only the character limit. If you need output beyond the per-pipe byte cap, have the command write it to a file and read the part you need.
 
 <Note>
 
@@ -579,6 +590,8 @@ ReActAgent agent =
 ```
 
 - **`HarnessAgent`** — the harness module ships workspace-aware shell and file tools (`execute`, `read_file`, `write_file`, etc.) out of the box; no extra registration needed.
+
+For `ReActAgent` toolkits whose skills run PowerShell scripts, also register `PowerShellTool` (`io.agentscope.core.tool.coding.PowerShellTool`).
 
 ### Skill + ToolGroup: on-demand tool disclosure
 
