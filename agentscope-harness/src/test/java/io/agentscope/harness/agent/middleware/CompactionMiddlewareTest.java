@@ -1795,6 +1795,79 @@ class CompactionMiddlewareTest {
     }
 
     /**
+     * A subscriber that cancels while handling the started event still leaves a paired journal
+     * record: {@code compaction/end} lands before the cancelled run ends and closes the journal.
+     */
+    @Test
+    void cancellingOnCompactionStartedRecordsCompactionEndBeforeRunEnd() throws Exception {
+        List<AgentEvent> events = Collections.synchronizedList(new ArrayList<>());
+        AtomicInteger summaryCalls = new AtomicInteger();
+        ChatModelBase model =
+                new ChatModelBase() {
+                    public String getModelName() {
+                        return "cancel-on-started";
+                    }
+
+                    protected Flux<ChatResponse> doStream(
+                            List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                        if (isSummaryRequest(messages)) summaryCalls.incrementAndGet();
+                        return Flux.just(
+                                ChatResponse.builder()
+                                        .content(List.of(TextBlock.builder().text("reply").build()))
+                                        .build());
+                    }
+                };
+        try (HarnessAgent agent =
+                HarnessAgent.builder()
+                        .name("compaction-cancel")
+                        .model(model)
+                        .workspace(workspace)
+                        .abstractFilesystem(new LocalFilesystem(workspace))
+                        .compaction(
+                                CompactionConfig.builder()
+                                        .triggerMessages(2)
+                                        .keepMessages(1)
+                                        .flushBeforeCompact(false)
+                                        .build())
+                        .threadJournalStore(new InMemoryThreadJournalStore())
+                        .build()) {
+            var ctx = context("user", "cancelled");
+            agent.streamEvents(userMessage("first " + PAD), ctx).blockLast(Duration.ofSeconds(10));
+            var journal = agent.threadJournal(ctx);
+            long firstTurnEnd = journal.head().seq();
+            // takeUntil cancels the call from inside the started callback.
+            agent.streamEvents(userMessage("second"), ctx)
+                    .doOnNext(events::add)
+                    .takeUntil(event -> hasCompactionLifecycle(events))
+                    .blockLast(Duration.ofSeconds(10));
+            assertTrue(hasCompactionLifecycle(events));
+
+            long deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos();
+            while (journal.readAfter(firstTurnEnd, 1000).stream()
+                            .noneMatch(e -> e.type().equals("run/end"))
+                    && System.nanoTime() < deadline) {
+                Thread.sleep(10);
+            }
+            var facts =
+                    journal.readAfter(firstTurnEnd, 1000).stream()
+                            .filter(
+                                    e ->
+                                            e.type().startsWith("compaction/")
+                                                    || e.type().equals("run/end"))
+                            .toList();
+            assertEquals(
+                    List.of("compaction/start", "compaction/end", "run/end"),
+                    facts.stream().map(e -> e.type()).toList());
+            assertEquals(
+                    facts.get(0).data().get("compactionId"),
+                    facts.get(1).data().get("compactionId"));
+            assertEquals("cancelled", facts.get(1).data().get("status"));
+            assertEquals("cancelled", facts.get(2).data().get("status"));
+        }
+        assertEquals(0, summaryCalls.get());
+    }
+
+    /**
      * Emergency compaction after a provider overflow reports the same lifecycle as a proactive
      * one, so a UI can explain the retry instead of showing an unexplained second model call.
      */

@@ -271,52 +271,41 @@ public class ConversationCompactor {
                 () -> {
                     String id = UUID.randomUUID().toString();
                     AtomicBoolean cancelled = new AtomicBoolean();
+                    // The execution is acquired before compaction/start is recorded, so a cancel at
+                    // any later point runs the cleanup within the cancel signal itself, ahead of
+                    // the invocation cleanup that ends the run and closes the journal.
                     return Mono.usingWhen(
-                                    Mono.defer(
-                                            () -> {
-                                                Mono<CompactionExecution> recorded =
-                                                        recorder == null
-                                                                ? Mono.just(
-                                                                        new CompactionExecution(id))
-                                                                : recorder.record(
-                                                                                "compaction/start",
-                                                                                Map.of(
-                                                                                        "compactionId",
-                                                                                        id,
-                                                                                        "inputMessages",
-                                                                                        conversationMessages))
-                                                                        .thenReturn(
-                                                                                new CompactionExecution(
-                                                                                        id));
-                                                // Emit STARTED only after the journal accepted
-                                                // compaction/start.
-                                                return recorded.doOnSuccess(
-                                                        execution ->
-                                                                report(
-                                                                        COMPACTION_STARTED_EVENT,
-                                                                        Map.copyOf(
-                                                                                compactionPayload(
-                                                                                        id,
-                                                                                        beforeMsgCount,
-                                                                                        beforeTokenCount))));
-                                            }),
-                                    execution -> {
-                                        // A subscriber may cancel while handling STARTED: do not
-                                        // start the summary call after that.
-                                        if (cancelled.get())
-                                            return Mono.error(
-                                                    new CancellationException(
-                                                            "Compaction cancelled before it"
-                                                                    + " started"));
-                                        return compactCandidate(
-                                                        rc,
-                                                        conversationMessages,
-                                                        config,
-                                                        agentId,
-                                                        sessionId,
-                                                        batch)
-                                                .doOnSuccess(execution.result::set);
-                                    },
+                                    Mono.just(new CompactionExecution(id)),
+                                    execution ->
+                                            startCompaction(
+                                                            recorder,
+                                                            execution,
+                                                            beforeMsgCount,
+                                                            beforeTokenCount,
+                                                            conversationMessages)
+                                                    .then(
+                                                            Mono.defer(
+                                                                    () -> {
+                                                                        // A subscriber may cancel
+                                                                        // while handling STARTED:
+                                                                        // do not start the summary
+                                                                        // call after that.
+                                                                        if (cancelled.get())
+                                                                            return Mono.error(
+                                                                                    new CancellationException(
+                                                                                            "Compaction"
+                                                                                                + " cancelled"
+                                                                                                + " before"
+                                                                                                + " it started"));
+                                                                        return compactCandidate(
+                                                                                rc,
+                                                                                conversationMessages,
+                                                                                config,
+                                                                                agentId,
+                                                                                sessionId,
+                                                                                batch);
+                                                                    }))
+                                                    .doOnSuccess(execution.result::set),
                                     execution ->
                                             endCompaction(
                                                     rc,
@@ -348,6 +337,39 @@ public class ConversationCompactor {
                 });
     }
 
+    /** Records {@code compaction/start}, then emits STARTED once the journal accepted it. */
+    private Mono<Void> startCompaction(
+            InvocationRecorder recorder,
+            CompactionExecution execution,
+            int beforeMsgCount,
+            long beforeTokenCount,
+            List<Msg> conversationMessages) {
+        return Mono.defer(
+                        () -> {
+                            if (recorder == null) return Mono.<Void>empty();
+                            recorder.append(
+                                    "compaction/start",
+                                    Map.of(
+                                            "compactionId",
+                                            execution.id,
+                                            "inputMessages",
+                                            conversationMessages));
+                            execution.recorded = true;
+                            return recorder.flush();
+                        })
+                .doOnSuccess(
+                        ignored -> {
+                            execution.reported = true;
+                            report(
+                                    COMPACTION_STARTED_EVENT,
+                                    Map.copyOf(
+                                            compactionPayload(
+                                                    execution.id,
+                                                    beforeMsgCount,
+                                                    beforeTokenCount)));
+                        });
+    }
+
     private static boolean isCancellation(Throwable error) {
         // A provider timeout surfaces as ModelException wrapping a TimeoutException; treat it as
         // a compaction failure, not a cancelled call.
@@ -366,11 +388,12 @@ public class ConversationCompactor {
     }
 
     /**
-     * Reports the outcome to subscribers, then records it in the thread journal. Only a completed
-     * compaction carries the after counts. FINISHED is emitted before the record write, and
-     * emitter/metric failures stay isolated; a failed {@code compaction/end} record propagates
-     * as a {@link JournalException} so callers never mistake an unrecorded compaction for a
-     * recorded one, with the original compaction error attached as suppressed when both fail.
+     * Reports the outcome to subscribers, then records it in the thread journal, each only when
+     * the matching start was reported or recorded. Only a completed compaction carries the after
+     * counts. FINISHED is emitted before the record write, and emitter/metric failures stay
+     * isolated; a failed {@code compaction/end} record propagates as a {@link JournalException} so
+     * callers never mistake an unrecorded compaction for a recorded one, with the original
+     * compaction error attached as suppressed when both fail.
      */
     private Mono<Void> endCompaction(
             RuntimeContext rc,
@@ -401,9 +424,9 @@ public class ConversationCompactor {
                     }
                     // Subscribers get an immutable view: a mutated value must not change the
                     // journal record below.
-                    report(COMPACTION_FINISHED_EVENT, Map.copyOf(payload));
+                    if (execution.reported) report(COMPACTION_FINISHED_EVENT, Map.copyOf(payload));
                     var recorder = InvocationRecorder.from(rc);
-                    if (recorder == null || (error != null && JournalException.causedBy(error)))
+                    if (!execution.recorded || (error != null && JournalException.causedBy(error)))
                         return Mono.empty();
                     return recorder.record("compaction/end", payload)
                             .onErrorResume(
@@ -446,6 +469,12 @@ public class ConversationCompactor {
     private static final class CompactionExecution {
         private final String id;
         private final AtomicReference<Optional<List<Msg>>> result = new AtomicReference<>();
+
+        /** {@code compaction/start} was appended to the journal. */
+        private volatile boolean recorded;
+
+        /** STARTED was emitted to subscribers. */
+        private volatile boolean reported;
 
         private CompactionExecution(String id) {
             this.id = id;
