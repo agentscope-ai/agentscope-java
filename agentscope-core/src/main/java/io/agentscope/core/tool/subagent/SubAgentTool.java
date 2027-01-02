@@ -20,6 +20,7 @@ import io.agentscope.core.agent.Agent;
 import io.agentscope.core.agent.AgentExecutionHost;
 import io.agentscope.core.agent.AgentExecutionPosition;
 import io.agentscope.core.agent.Event;
+import io.agentscope.core.agent.EventType;
 import io.agentscope.core.agent.ExecutionIdentity;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.agent.StreamOptions;
@@ -42,6 +43,7 @@ import io.agentscope.core.tool.ToolEmitter;
 import io.agentscope.core.util.JsonUtils;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
@@ -355,18 +357,26 @@ public class SubAgentTool implements AgentTool {
     private Mono<ToolResultBlock> executeWithStreaming(
             Agent agent, Msg userMsg, ToolEmitter emitter, RuntimeContext runtimeContext) {
 
-        StreamOptions streamOptions =
+        StreamOptions forwardingOptions =
                 config.getStreamOptions() != null
                         ? config.getStreamOptions()
                         : StreamOptions.defaults();
+        // The forwarding filter must not suppress the child's final tool result.
+        StreamOptions childOptions = includeAgentResult(forwardingOptions);
 
         return Mono.deferContextual(
                 ctxView ->
-                        streamWithContext(agent, userMsg, streamOptions, runtimeContext)
+                        streamWithContext(agent, userMsg, childOptions, runtimeContext)
                                 .doOnNext(
+                                        event -> {
+                                            if (forwardingOptions.shouldStream(event.getType())) {
+                                                forwardEvent(event, emitter, agent, runtimeContext);
+                                            }
+                                        })
+                                .filter(
                                         event ->
-                                                forwardEvent(event, emitter, agent, runtimeContext))
-                                .filter(Event::isLast)
+                                                event.getType() == EventType.AGENT_RESULT
+                                                        && event.isLast())
                                 .last()
                                 .map(
                                         lastEvent -> {
@@ -384,6 +394,23 @@ public class SubAgentTool implements AgentTool {
                                                     ToolResultBlock.error(
                                                             "Execution error: " + e.getMessage()));
                                         }));
+    }
+
+    private static StreamOptions includeAgentResult(StreamOptions options) {
+        if (options.shouldStream(EventType.AGENT_RESULT)) {
+            return options;
+        }
+        EnumSet<EventType> types = EnumSet.copyOf(options.getEventTypes());
+        types.add(EventType.AGENT_RESULT);
+        return StreamOptions.builder()
+                .eventTypes(types.toArray(EventType[]::new))
+                .incremental(options.isIncremental())
+                .includeReasoningChunk(options.isIncludeReasoningChunk())
+                .includeReasoningResult(options.isIncludeReasoningResult())
+                .includeActingChunk(options.isIncludeActingChunk())
+                .includeSummaryChunk(options.isIncludeSummaryChunk())
+                .includeSummaryResult(options.isIncludeSummaryResult())
+                .build();
     }
 
     /**
