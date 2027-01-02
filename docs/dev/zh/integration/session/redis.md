@@ -102,11 +102,12 @@ AgentStateStore stateStore = RedisAgentStateStore.builder()
 | 类型 | Key 模式 |
 | --- | --- |
 | 单值 | `{prefix}{userSegment}/{sessionId}:{stateKey}`（Redis String，存 JSON） |
+| 版本号 | `{prefix}{userSegment}/{sessionId}:{stateKey}:ver`（乐观并发控制） |
 | 列表 | `{prefix}{userSegment}/{sessionId}:{stateKey}:list`（Redis List，每项一条 JSON） |
 | 列表 hash | `{prefix}{userSegment}/{sessionId}:{stateKey}:list:_hash`（变更检测用） |
 | Session 索引 | `{prefix}{userSegment}/{sessionId}:_keys`（Redis Set，记录该 session 下所有 stateKey） |
 
-`_keys` 索引让 `delete(userId, sessionId)`、`exists(userId, sessionId)` 都只需要常数次 Redis 调用，避免 `KEYS *`。
+`exists(userId, sessionId)` 检查 `_keys` 的集合大小。`delete(userId, sessionId)` 读取索引，逐个删除关联的键，最后移除索引。空闲清理与重试请参阅[会话保留策略](/dev/zh/integration/distributed/redis#会话保留策略)。
 
 ## 挂载到 Agent
 
@@ -118,7 +119,7 @@ ReActAgent agent = ReActAgent.builder()
     .build();
 ```
 
-之后你的 Memory、Workspace、Plan 等组件就会自动通过 Redis 持久化。每次调用读写哪个槽位，由该次调用的 `RuntimeContext` 决定：
+Agent 会根据每次调用的 `RuntimeContext` 中的用户和会话 ID 将状态持久化到 Redis。
 
 ```java
 RuntimeContext rc = RuntimeContext.builder()

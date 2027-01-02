@@ -418,7 +418,6 @@ public class RedisAgentStateStore implements AgentStateStore {
 
             if (trackedKeys != null && !trackedKeys.isEmpty()) {
                 Set<String> keysToDelete = new HashSet<>();
-                keysToDelete.add(keysKey);
 
                 for (String trackedKey : trackedKeys) {
                     if (RedisAgentStateKeyLayout.isListTrackKey(trackedKey)) {
@@ -438,6 +437,8 @@ public class RedisAgentStateStore implements AgentStateStore {
                 for (String keyToDelete : keysToDelete) {
                     client.deleteKeys(keyToDelete);
                 }
+                // Keep the index until every data key is gone so a failed cleanup can be retried.
+                client.deleteKeys(keysKey);
             }
         } catch (Exception e) {
             throw new RuntimeException(

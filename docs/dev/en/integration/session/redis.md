@@ -102,11 +102,12 @@ The `(userId, sessionId)` pair is packed into a single slot id `{userSegment}/{s
 | Type | Key pattern |
 | --- | --- |
 | Single value | `{prefix}{userSegment}/{sessionId}:{stateKey}` (Redis String, JSON value) |
+| Version | `{prefix}{userSegment}/{sessionId}:{stateKey}:ver` (optimistic version) |
 | List | `{prefix}{userSegment}/{sessionId}:{stateKey}:list` (Redis List, one JSON item per element) |
 | List hash | `{prefix}{userSegment}/{sessionId}:{stateKey}:list:_hash` (change detection) |
 | Session index | `{prefix}{userSegment}/{sessionId}:_keys` (Redis Set tracking all stateKeys) |
 
-The `_keys` index makes `delete(userId, sessionId)` and `exists(userId, sessionId)` O(1) without needing `KEYS *`.
+`exists(userId, sessionId)` checks the size of `_keys`. `delete(userId, sessionId)` reads that index, deletes each tracked key separately, then removes the index. See [Session retention](/dev/en/integration/distributed/redis#session-retention) for idle cleanup and retries.
 
 ## Wire into an agent
 
@@ -118,7 +119,7 @@ ReActAgent agent = ReActAgent.builder()
     .build();
 ```
 
-After this, your Memory, Workspace, Plan, etc. are persisted through Redis automatically. The slot each call reads / writes is chosen per-call from the `RuntimeContext`:
+The agent persists its state in Redis using the user and session IDs from each call’s `RuntimeContext`.
 
 ```java
 RuntimeContext rc = RuntimeContext.builder()
