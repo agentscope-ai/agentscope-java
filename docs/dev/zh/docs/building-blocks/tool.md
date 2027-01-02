@@ -580,6 +580,40 @@ ReActAgent agent =
 
 - **`HarnessAgent`** —— harness 模块自带 workspace 感知的 shell 与文件工具（`execute`、`read_file`、`write_file` 等），无需额外注册。
 
+### 按 CLI 类型注入 Shell 环境变量
+
+`ShellCommandTool` 支持为特定 CLI 命令注入环境变量。把 `ShellEnvironment` 挂到单次调用的 `RuntimeContext` 上，将 CLI 类型映射到对应的变量集合：
+
+```java
+import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.tool.coding.ShellEnvironment;
+import java.util.Map;
+
+RuntimeContext context =
+        RuntimeContext.builder()
+                .put(
+                        ShellEnvironment.class,
+                        new ShellEnvironment(
+                                Map.of(
+                                        "git", Map.of("GIT_AUTHOR_NAME", "agent"),
+                                        "npm", Map.of("NPM_CONFIG_REGISTRY", "https://registry.npmjs.org"))))
+                .build();
+
+agent.call("运行测试", context).block();
+```
+
+匹配规则：
+
+- 命令文本中包含某个 CLI 类型名称即命中（`command.contains(cliType)`，区分大小写），所有命中的 CLI 类型变量都会生效。
+- 命中的变量会覆盖写入继承的宿主进程环境；当多个 CLI 类型同时命中并定义了同名变量时，由于 Map 的遍历顺序不确定，最终生效的值也是不确定的（请避免在多个 CLI 类型中为同名变量配置不同值）；未命中的 CLI 类型不注入。
+- 环境优先从调用的 `RuntimeContext` typed 层读取，找不到时回退到旧的 `ToolExecutionContext` 视图。
+
+<Warning>
+
+注入按模型生成的命令文本中的子串进行匹配，**不是安全边界**：任意包含某个 CLI 类型名称的命令都会触发对应变量，模型可以通过任意命令读取或影响这些变量，覆盖 `PATH` 等变量也会影响该命令的解析方式。命中的变量作用于运行整条命令的 shell 进程，同一命令行中的所有命令及其子进程都会继承这些变量。请只挂载允许该 agent 使用的变量。
+
+</Warning>
+
 ### Skill + ToolGroup：按需披露工具
 
 `SkillToolGroup` 把一组 tool 绑定到某个 skill name —— agent 加载该 skill 时 tool group 自动激活，未加载时 tool 不出现在模型 schema 中，减少上下文噪音。
