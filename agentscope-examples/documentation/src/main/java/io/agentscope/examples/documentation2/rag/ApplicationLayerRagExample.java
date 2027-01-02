@@ -16,6 +16,7 @@
 package io.agentscope.examples.documentation2.rag;
 
 import io.agentscope.core.ReActAgent;
+import io.agentscope.core.event.AgentEvent;
 import io.agentscope.core.event.TextBlockDeltaEvent;
 import io.agentscope.core.message.UserMessage;
 import io.agentscope.core.tool.Toolkit;
@@ -24,8 +25,10 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Function;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
+import reactor.core.publisher.Flux;
 
 /**
  * ApplicationLayerRagExample - A minimal v2 retrieval-augmented generation pattern.
@@ -34,9 +37,9 @@ import java.util.stream.Collectors;
  * explicit:
  *
  * <ol>
- *   <li>Retrieve documents relevant to the user question.
- *   <li>Build an application-owned prompt containing the retrieved context.
- *   <li>Send that prompt to a normal {@link ReActAgent}.
+ *   <li>Emit a {@link RetrievalResult} with the documents and their scores.
+ *   <li>Build an application-owned prompt from the same matches.
+ *   <li>Forward each event from a normal {@link ReActAgent} in an {@link AgentUpdate}.
  * </ol>
  *
  * <p>The in-memory keyword retriever keeps this example runnable without a vector database or an
@@ -58,28 +61,28 @@ public class ApplicationLayerRagExample {
             List.of(
                     new KnowledgeDocument(
                             "refund-policy",
+                            "refunds-1",
                             "Refunds are available within 30 days of purchase. "
-                                    + "Annual subscriptions are refunded prorated."),
+                                    + "Annual subscriptions are refunded prorated.",
+                            Map.of("source", "Billing FAQ")),
                     new KnowledgeDocument(
                             "support-hours",
+                            "hours-1",
                             "Customer support is available Monday through Friday, "
-                                    + "09:00 to 18:00 China Standard Time."),
+                                    + "09:00 to 18:00 China Standard Time.",
+                            Map.of("source", "Support FAQ")),
                     new KnowledgeDocument(
                             "security",
+                            "security-1",
                             "Production data is encrypted in transit and at rest. "
-                                    + "Support staff never request account passwords."));
+                                    + "Support staff never request account passwords.",
+                            Map.of("source", "Security FAQ")));
 
     public static void main(String[] args) {
         requireDashScopeApiKey();
 
         String question = "I bought an annual subscription 10 days ago. Can I receive a refund?";
-        KeywordRetriever retriever = new KeywordRetriever(DOCUMENTS);
-        List<KnowledgeDocument> matches = retriever.retrieve(question, 2);
-
         System.out.println("Question: " + question);
-        System.out.println(
-                "Retrieved documents: " + matches.stream().map(KnowledgeDocument::id).toList());
-        System.out.println("\nAnswer: ");
 
         ReActAgent agent =
                 ReActAgent.builder()
@@ -92,15 +95,44 @@ public class ApplicationLayerRagExample {
                         .toolkit(new Toolkit())
                         .build();
 
-        agent.streamEvents(new UserMessage(buildRagPrompt(question, matches)))
+        stream(question, agent::streamEvents)
                 .doOnNext(
                         event -> {
-                            if (event instanceof TextBlockDeltaEvent textDelta) {
+                            if (event instanceof RetrievalResult result) {
+                                for (Match match : result.matches()) {
+                                    KnowledgeDocument doc = match.document();
+                                    System.out.printf(
+                                            "Source: %s (%s, score=%d)%n",
+                                            doc.docId(), doc.chunkId(), match.score());
+                                }
+                                System.out.println("\nAnswer: ");
+                            } else if (event instanceof AgentUpdate update
+                                    && update.event() instanceof TextBlockDeltaEvent textDelta) {
                                 System.out.print(textDelta.getDelta());
                             }
                         })
                 .blockLast();
         System.out.println();
+    }
+
+    sealed interface RagEvent {}
+
+    record RetrievalResult(List<Match> matches) implements RagEvent {}
+
+    record AgentUpdate(AgentEvent event) implements RagEvent {}
+
+    static Flux<RagEvent> stream(
+            String question, Function<UserMessage, Flux<AgentEvent>> streamEvents) {
+        KeywordRetriever retriever = new KeywordRetriever(DOCUMENTS);
+        return Flux.defer(
+                () -> {
+                    List<Match> matches = retriever.retrieve(question, 2);
+                    UserMessage prompt = new UserMessage(buildRagPrompt(question, matches));
+                    return Flux.<RagEvent>just(new RetrievalResult(matches))
+                            .concatWith(
+                                    Flux.defer(() -> streamEvents.apply(prompt))
+                                            .map(AgentUpdate::new));
+                });
     }
 
     private static void requireDashScopeApiKey() {
@@ -111,12 +143,15 @@ public class ApplicationLayerRagExample {
         }
     }
 
-    private static String buildRagPrompt(String question, List<KnowledgeDocument> matches) {
+    private static String buildRagPrompt(String question, List<Match> matches) {
         String context =
                 matches.isEmpty()
                         ? "(No relevant documents were retrieved.)"
                         : matches.stream()
-                                .map(document -> "[" + document.id() + "]\n" + document.content())
+                                .map(Match::document)
+                                .map(
+                                        document ->
+                                                "[" + document.docId() + "]\n" + document.content())
                                 .collect(Collectors.joining("\n\n"));
         return """
         Retrieved context:
@@ -128,7 +163,10 @@ public class ApplicationLayerRagExample {
                 .formatted(context, question);
     }
 
-    private record KnowledgeDocument(String id, String content) {}
+    record KnowledgeDocument(
+            String docId, String chunkId, String content, Map<String, String> metadata) {}
+
+    record Match(KnowledgeDocument document, int score) {}
 
     /** A deliberately small application-owned retriever for this self-contained example. */
     private static final class KeywordRetriever {
@@ -141,17 +179,16 @@ public class ApplicationLayerRagExample {
             this.documents = List.copyOf(documents);
         }
 
-        private List<KnowledgeDocument> retrieve(String query, int limit) {
+        private List<Match> retrieve(String query, int limit) {
             Set<String> queryTerms = terms(query);
             return documents.stream()
-                    .map(document -> Map.entry(document, score(queryTerms, document.content())))
-                    .filter(entry -> entry.getValue() > 0)
+                    .map(document -> new Match(document, score(queryTerms, document.content())))
+                    .filter(match -> match.score() > 0)
                     .sorted(
-                            Map.Entry.<KnowledgeDocument, Integer>comparingByValue(
-                                            Comparator.reverseOrder())
-                                    .thenComparing(entry -> entry.getKey().id()))
+                            Comparator.comparingInt(Match::score)
+                                    .reversed()
+                                    .thenComparing(match -> match.document().docId()))
                     .limit(limit)
-                    .map(Map.Entry::getKey)
                     .toList();
         }
 

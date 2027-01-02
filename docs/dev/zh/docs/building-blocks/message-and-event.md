@@ -456,6 +456,15 @@ agent.streamEvents(new UserMessage("user", "帮我修复这个 bug"))
         .blockLast();
 ```
 
+### 在回答前展示检索来源
+
+在 RAG 界面中，应用可以通过同一条流发送检索来源和回答文本。[ApplicationLayerRagExample](https://github.com/agentscope-ai/agentscope-java/blob/main/agentscope-examples/documentation/src/main/java/io/agentscope/examples/documentation2/rag/ApplicationLayerRagExample.java) 在应用层定义了两种事件：
+
+- 流首先发出 `RetrievalResult`，没有命中时列表为空。每条结果包含分数和文档，文档中保留了 `docId`、`chunkId`、正文和元数据。构造提示词时复用这批结果。
+- 随后，应用将 `agent.streamEvents(...)` 发出的每个原始 `AgentEvent` 按顺序封装为 `AgentUpdate`。界面可以按上例从 `TextBlockDeltaEvent` 中读取回答文本。
+
+每个问题只需订阅一次。收到检索结果后立即取消订阅可以跳过回答生成。向浏览器转发来源前，请检查用户的访问权限，只发送界面需要的字段。
+
 ## 延伸阅读
 
 
