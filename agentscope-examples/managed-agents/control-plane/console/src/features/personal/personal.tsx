@@ -200,7 +200,7 @@ function Chat({
 }) {
   const session = useMemo(() => client.open(id), [client, id]);
   const readOnly = !!managed && managed.chat.status !== "active";
-  const [state, setState] = useState<ManagedSnapshot>(),
+  const [state, setState] = useState<ManagedSnapshot & { commands: string[] }>(),
     [connection, connect] = useState("连接中"),
     [draft, edit] = useState(managed?.retry?.text ?? "");
   const [error, fail] = useState(""),
@@ -213,10 +213,10 @@ function Chat({
   const scroller = useRef<HTMLDivElement>(null),
     bottom = useRef(true),
     request = useRef<string>(managed?.retry?.key ?? crypto.randomUUID());
-  const accept = (snapshot: ManagedSnapshot) =>
+  const accept = ({ snapshot, capabilities }: Awaited<ReturnType<typeof session.bootstrap>>) =>
     setState((old) =>
       !old || BigInt(snapshot.sequence) >= BigInt(old.sequence)
-        ? snapshot
+        ? { ...snapshot, commands: Array.isArray(capabilities?.commands) ? capabilities.commands : [] }
         : old,
     );
   function problem(e: unknown) {
@@ -245,9 +245,10 @@ function Chat({
     const abort = new AbortController(),
       { signal } = abort;
     async function sync() {
-      const { snapshot } = await session.bootstrap(signal);
+      const initial = await session.bootstrap(signal);
       if (signal.aborted) return;
-      accept(snapshot);
+      accept(initial);
+      const { snapshot } = initial;
       onModel({ id, model: snapshot.model });
       let covered = BigInt(snapshot.sequence);
       for await (const event of session.watch({
@@ -277,12 +278,13 @@ function Chat({
           continue;
         const next =
           event.type === "snapshot"
-            ? event.snapshot
-            : await session.snapshot(signal);
-        covered = BigInt(next.sequence);
+            ? { snapshot: event.snapshot, capabilities: await session.capabilities(signal) }
+            : await session.bootstrap(signal);
+        if (signal.aborted) return;
+        covered = BigInt(next.snapshot.sequence);
         accept(next);
         setPreview((old) =>
-          next.turns.some((t) => t.turnId === old?.turn && busy(t.status))
+          next.snapshot.turns.some((t) => t.turnId === old?.turn && busy(t.status))
             ? old
             : undefined,
         );
@@ -290,6 +292,7 @@ function Chat({
     }
     void sync().catch((e) => {
       if (!signal.aborted) {
+        setState((old) => old && { ...old, commands: [] });
         if (e instanceof TypeError) {
           connect("正在重连");
           setTimeout(() => {
@@ -307,16 +310,13 @@ function Chat({
     const panel = scroller.current;
     if (panel && bottom.current) panel.scrollTop = panel.scrollHeight;
   }, [state, preview]);
-  const canSubmit =
-    !readOnly && state &&
-    (!state.collaborative ||
-      state.role === "owner" ||
-      state.role === "contributor");
+  const can = (command: string) => !readOnly && state?.lifecycle === "active" && state.commands.includes(command);
+  const canSubmit = can("submit");
   const approvalTurns = new Set(state?.interactions.map((i) => i.turnId));
   const devices = useDevices(client, !!state?.deviceId);
   const device = devices.list?.find((d) => d.id === state?.deviceId);
   const active = state?.turns.find(
-    (t) => busy(t.status) && t.status !== "queued",
+    (t) => ["running", "waiting", "pausing", "paused"].includes(t.status) && !t.cancellationRequested,
   );
   const waitingForDevice =
     active &&
@@ -326,14 +326,16 @@ function Chat({
         deviceTools.has(tool.name) &&
         ["running", "dispatched"].includes(tool.status),
     );
-  const target = active?.turnId === steering ? steering : "";
+  const canSteer = !!active && can("steer");
+  const target = canSteer && active?.turnId === steering ? steering : "";
+  const canCompose = canSubmit || !!target;
   async function act(action: () => Promise<unknown>) {
     if (working) return;
     setWorking(true);
     fail("");
     try {
       await action();
-      accept(await session.snapshot());
+      accept(await session.bootstrap());
     } catch (e) {
       problem(e);
       if (e instanceof Fault && e.status === 409) reload((n) => n + 1);
@@ -368,12 +370,12 @@ function Chat({
   }
   async function send() {
     const input = draft.trim();
-    if (!input) return;
+    if (!input || !canCompose) return;
     await act(async () => {
       if (steering && !target) {
         steer("");
         request.current = crypto.randomUUID();
-        throw Error("当前任务已结束。再次发送将作为新问题。");
+        throw Error("当前任务不能接收补充指令。再次发送将作为新问题。");
       }
       if (target) await session.steer(target, input, request.current);
       else if (managed) await managed.submit(input, request.current);
@@ -523,8 +525,8 @@ function Chat({
                     : (labels[t.status] ?? t.status)}
                 </small>
                 {t.threadId !== "main" && <small>{t.threadId}</small>}
-                {!readOnly && !state.collaborative &&
-                  t.status === "queued" &&
+                {can("convertQueuedToSteer") &&
+                  t.status === "queued" && !t.cancellationRequested &&
                   active &&
                   t.threadId === active.threadId && (
                     <button
@@ -550,8 +552,7 @@ function Chat({
                     )}
                   </small>
                 )}
-                {!readOnly && (!state.collaborative || state.role === "owner") &&
-                  busy(t.status) && (
+                {can("cancel") && ["queued", "running", "waiting", "pausing", "paused"].includes(t.status) && (
                     <button
                       disabled={working || t.cancellationRequested}
                       onClick={() => void act(() => session.cancel(t.turnId))}
@@ -600,7 +601,7 @@ function Chat({
                       </p>
                     )}
                     <pre>{JSON.stringify(i.args, null, 2)}</pre>
-                    {!readOnly && i.canRespond ? (
+                    {can("respond") && i.canRespond ? (
                       <div className="row">
                         <button
                           disabled={working}
@@ -638,7 +639,7 @@ function Chat({
       </div>
       <div className="bottom column">
         {error && <p role="alert">{error}</p>}
-        {canSubmit && active && (
+        {canSteer && active && (
           <button
             className="steer"
             aria-pressed={!!target}
@@ -648,10 +649,10 @@ function Chat({
             }}
           >
             <CornerDownRight size={16} />
-            {target ? "已切换到补充指令，点击改为排队" : "给当前任务补充指令"}
+            {target ? canSubmit ? "已切换到补充指令，点击改为排队" : "退出补充指令" : "给当前任务补充指令"}
           </button>
         )}
-        {canSubmit && (
+        {canCompose && (
           <form
             className="composer"
             onSubmit={(e) => {
@@ -663,7 +664,7 @@ function Chat({
               rows={2}
               aria-label="消息"
               value={draft}
-              disabled={working || state?.lifecycle !== "active"}
+              disabled={working}
               onChange={(e) => {
                 edit(e.target.value);
                 request.current = crypto.randomUUID();
@@ -689,22 +690,17 @@ function Chat({
             <button
               className="primary"
               aria-label="发送"
-              disabled={
-                working || !draft.trim() || state?.lifecycle !== "active"
-              }
+              disabled={working || !draft.trim()}
             >
               {working ? <LoaderCircle size={18} /> : <ArrowUp size={18} />}
             </button>
           </form>
         )}
         <small>
-          {readOnly ? "当前会话只读，恢复后可继续对话" : state?.role && !canSubmit
-            ? roleNames[state.role] +
-              " · " +
-              "可以查看对话和任务进展"
-            : state?.lifecycle === "archived"
+          {readOnly ? "当前会话只读，恢复后可继续对话" : state?.lifecycle === "archived"
               ? "已归档 · 在会话管理中恢复后可继续"
-              : "Enter 发送 · Shift + Enter 换行"}
+              : canCompose ? "Enter 发送 · Shift + Enter 换行"
+              : (state?.role ? roleNames[state.role] + " · " : "") + "可以查看对话和任务进展"}
         </small>
       </div>
     </>

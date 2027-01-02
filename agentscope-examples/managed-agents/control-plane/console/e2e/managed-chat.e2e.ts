@@ -182,6 +182,7 @@ test('native execution keeps an initial draft after mount', async ({ page }) => 
 });
 
 async function openApprovalHistory(page: Page, exportResponse?: Promise<void>) {
+  let commands: string[] = [];
   const sessions = [
     { id: 'review', title: 'Review report', tool: 'read_report' },
     { id: 'export', title: 'Export summary', tool: 'export_summary' },
@@ -213,7 +214,7 @@ async function openApprovalHistory(page: Page, exportResponse?: Promise<void>) {
     if (resource === 'events') return route.fulfill({ contentType: 'text/event-stream', body: ': heartbeat\n\n' });
     if (resource === 'requests') {
       const body = request.postDataJSON();
-      if (body.operation === 'capabilities') return route.fulfill({ json: { commands: id === 'readonly' ? [] : ['respond', 'respondTask'] } });
+      if (body.operation === 'capabilities') return route.fulfill({ json: { commands: id === 'readonly' ? commands : ['respond', 'respondTask', 'steerTask'] } });
       if (body.operation === 'taskTree') return route.fulfill({ json: { active: 1, succeeded: 0, failed: 0, cancelled: 0, pending: 1,
         tasks: [{ sessionId: id, runId, rootRunId: runId, worker: 'router', status: 'WAITING', pending: [] },
           { sessionId: 'child', runId: 'child-turn', rootRunId: runId, parentId: id, parentRunId: runId, worker: 'worker', status: 'PAUSED',
@@ -230,7 +231,8 @@ async function openApprovalHistory(page: Page, exportResponse?: Promise<void>) {
     return route.fulfill({ json: { id, tenant: 'default', namespace: 'default', lifecycle: 'active',
       agentId: 'worker', metadata: { title: session.title }, resource: { agentVersion: 1 },
       snapshot: { session: { sessionId: id }, cursor: 'cursor-' + sequence, sequence,
-        runs: [{ runId, thread: { threadId: 'main' }, status: pending ? 'WAITING' : 'SUCCEEDED',
+        runs: [...(id === 'readonly' ? [{ runId: 'queued', thread: { threadId: 'main' }, status: 'QUEUED', inputRevision: 1 }] : []),
+          { runId, thread: { threadId: 'main' }, status: pending ? 'WAITING' : 'SUCCEEDED',
           ...(pending ? { waiting: { key: session.tool ? 'interaction:' + interactionId : 'delivery-ready', deadline: 0 } }
             : { output: { content: [{ type: 'text', text: session.title + (decisions.get(id) ? ' allowed' : ' denied') }] } }) }],
         projection: { interactions: session.tool ? { [interactionId]: { id: interactionId, turnId: runId, requestId: 'call-' + id,
@@ -241,7 +243,7 @@ async function openApprovalHistory(page: Page, exportResponse?: Promise<void>) {
   await page.goto('/work/chat');
   const history = page.getByRole('navigation', { name: '会话记录' });
   const open = (name: string) => history.getByRole('button', { name: new RegExp(name) }).click();
-  return { open, writes, errors };
+  return { open, writes, errors, setCommands: (next: string[]) => { commands = next; } };
 }
 
 test('distinguishes a pending approval from a turn waiting for an external result', async ({ page }) => {
@@ -268,6 +270,38 @@ test('a private read-only user sees the pending approval without reply controls'
   expect(writes).toEqual([]);
 });
 
+test('Personal Chat follows individual command grants even when the private session stays active', async ({ page }) => {
+  const { open, writes, setCommands } = await openApprovalHistory(page);
+  const message = page.getByRole('textbox', { name: '消息', exact: true });
+  const button = (name: string) => page.getByRole('button', { name, exact: true });
+  const steer = button('给当前任务补充指令'), convert = button('改为补充指令'), cancel = button('取消任务');
+  await open('Read-only review');
+  await expect(page.getByText('允许执行 review_only 吗？')).toBeVisible();
+  for (const control of [message, button('发送'), steer, convert, cancel]) await expect(control).toHaveCount(0);
+
+  setCommands(['steer', 'cancel']);
+  await button('重新同步').click();
+  await expect(cancel).toHaveCount(2);
+  await expect(convert).toHaveCount(0);
+  await expect(message).toHaveCount(0);
+  await steer.click();
+  await message.fill('A steering draft');
+  await expect(button('发送')).toBeEnabled();
+
+  setCommands(['submit', 'convertQueuedToSteer']);
+  await button('重新同步').click();
+  await expect(convert).toBeVisible();
+  await expect(steer).toHaveCount(0);
+  await expect(cancel).toHaveCount(0);
+  await message.press('Enter');
+  await expect(page.getByRole('alert')).toContainText('再次发送将作为新问题');
+  await expect(message).toHaveValue('A steering draft');
+  setCommands([]);
+  await button('重新同步').click();
+  for (const control of [message, button('发送'), steer, convert, cancel]) await expect(control).toHaveCount(0);
+  expect(writes).toEqual([]);
+});
+
 for (const [name, grant] of [['Export summary', true], ['Read-only review', false]] as const) {
   test(`child approvals in ${name} respect the root respondTask grant`, async ({ page }) => {
     const { open, writes } = await openApprovalHistory(page);
@@ -276,6 +310,8 @@ for (const [name, grant] of [['Export summary', true], ['Read-only review', fals
     await expect(page.getByText('review_child', { exact: true })).toBeVisible();
     for (const name of ['同意子任务', '拒绝子任务'])
       await expect(page.getByRole('button', { name, exact: true })).toHaveCount(grant ? 1 : 0);
+    await expect(page.getByRole('button', { name: '补充指令', exact: true })).toHaveCount(grant ? 1 : 0);
+    await expect(page.getByRole('button', { name: '取消子任务', exact: true })).toHaveCount(0);
     expect(writes).toEqual([]);
   });
 }
