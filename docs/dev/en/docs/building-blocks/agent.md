@@ -272,6 +272,28 @@ Different Threads can execute concurrently. Per-instance execution gates do not 
 
 The full Spring Boot example is `agentscope-examples/documentation/.../streaming/StreamingWebExample.java`.
 
+### Stop one SSE response
+
+In `StreamingWebExample`, a client can still disconnect to cancel its subscription. For a separate Stop button, generate a fresh random UUID for each request. Send it in the optional `X-Cancel-Token` header.
+
+```bash
+token=$(uuidgen)
+curl -N -H "X-Cancel-Token: $token" \
+  "http://localhost:8080/chat?message=Tell+a+long+story" &
+```
+
+Once text starts arriving, run this in the same shell.
+
+```bash
+curl -i -X DELETE -H "X-Cancel-Token: $token" http://localhost:8080/chat
+```
+
+The controller calls `AgentRun.cancel()` on the matching run and ends the SSE response normally. Use `interrupt()` when you want a cooperative stop and a recovery reply. A hard cancellation can skip that reply and cannot undo tool side effects.
+
+A successful stop returns HTTP 204. An unknown or finished run returns 404. Reusing a token while its run is active returns 409. The controller removes each handle on completion, error or disconnect.
+
+The example keeps handles in one process. In production, authorize both requests, bind each run to its authenticated owner and route both requests to the same instance. Keep tokens out of URLs and logs.
+
 ## Execution control in session applications
 
 Use [Durable](/dev/en/docs/durable/index) for background work, persistent task queues and recovery. Core/Harness own individual invocations and native state; they do not provide a second task dispatcher. Direct calls remain available for ordinary conversations and application-managed HITL.

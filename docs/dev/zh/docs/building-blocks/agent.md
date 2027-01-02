@@ -274,6 +274,28 @@ return Mono.using(
 
 Spring Boot 完整示例见 `agentscope-examples/documentation/.../streaming/StreamingWebExample.java`。
 
+### 停止单次 SSE 响应
+
+在 `StreamingWebExample` 中，客户端仍可通过断开连接取消订阅。如果界面有单独的停止按钮，为每次请求生成一个新的随机 UUID，通过可选请求头 `X-Cancel-Token` 发送。
+
+```bash
+token=$(uuidgen)
+curl -N -H "X-Cancel-Token: $token" \
+  "http://localhost:8080/chat?message=Tell+a+long+story" &
+```
+
+开始收到文本后，在同一终端执行下面的命令。
+
+```bash
+curl -i -X DELETE -H "X-Cancel-Token: $token" http://localhost:8080/chat
+```
+
+控制器对匹配的执行句柄调用 `AgentRun.cancel()`，让本次 SSE 响应正常结束。如果希望 Agent 在检查点协作中断并返回恢复消息，请使用 `interrupt()`。直接取消可能跳过恢复消息，也无法撤销工具已经产生的副作用。
+
+停止成功返回 HTTP 204。找不到运行或运行已结束时返回 404。新请求复用尚未结束的请求令牌时返回 409。控制器会在响应结束、出错或断开连接时清理句柄。
+
+示例只在单个进程中保存句柄。生产环境需要对两个请求分别鉴权，把每次运行绑定到已认证的用户，并将两个请求路由到同一实例。避免把令牌写入 URL 或日志。
+
 ## 会话应用的执行控制
 
 需要后台执行、持久任务排队和恢复时，使用 [Durable](/dev/zh/docs/durable/index)。Core/Harness 负责单次调用和原生状态，不再提供第二套任务调度器。普通对话或自行管理 HITL 的应用仍可直接调用。
