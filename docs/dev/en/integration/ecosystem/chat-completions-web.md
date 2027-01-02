@@ -39,8 +39,11 @@ Flux<ChatCompletionsChunk> stream = adapter.stream(agent, request);
 The adapter converts AgentScope's `Event` stream (including `REASONING` and `TOOL_RESULT`) into OpenAI-compatible `ChatCompletionsChunk` objects:
 
 - Text deltas → `delta.content`
-- Tool calls → `delta.tool_calls[]`
-- Stream end → a chunk with `finish_reason`
+- Tool calls → `delta.tool_calls[]`. Group by `index` and append `function.arguments` in arrival order; parse the resulting JSON once the call is complete. Parallel calls have distinct indices.
+- With a final answer gate or `onAgent` middleware, root reasoning text and `returnDirect` tool output wait for the final reply. Neither direct-tool progress nor a superseded candidate is shown. With only `onModelCall` middleware, root reasoning text waits, but direct tool output still streams. Ordinary tool calls and results remain visible.
+- Stream end → one chunk with `finish_reason` from the final agent reply, as in the JSON response. A provider output limit maps to `length`, a safety filter to `content_filter`. At the iteration limit, the stream emits the final summary text once before the finish chunk. Intermediate model turns, tool results, and subagent replies do not end the stream.
+
+`convertEventToChunks` converts a single event without stream history. A root `AGENT_RESULT` produces the full reply followed by the finish chunk. Use `stream` when consuming a sequence of events so content already sent is not repeated.
 
 ## Message content
 

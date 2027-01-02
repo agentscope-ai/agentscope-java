@@ -604,7 +604,10 @@ public class OpenAIResponseParser {
 
                                         contentBlocks.add(
                                                 ToolUseBlock.builder()
-                                                        .id("")
+                                                        .id(
+                                                                toolCall.getId() != null
+                                                                        ? toolCall.getId()
+                                                                        : "")
                                                         .name(FRAGMENT_PLACEHOLDER)
                                                         .input(new HashMap<>())
                                                         .content(arguments)

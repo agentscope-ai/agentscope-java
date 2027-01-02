@@ -24,10 +24,12 @@ import io.agentscope.core.chat.completions.model.ChatMessage;
 import io.agentscope.core.chat.completions.model.ToolCall;
 import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.GenerateReason;
+import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolUseBlock;
+import io.agentscope.core.model.FinishedReason;
 import java.time.Instant;
 import java.util.List;
 import java.util.Locale;
@@ -101,20 +103,29 @@ public class ChatCompletionsResponseBuilder {
         ChatMessage message = convertMsgToChatMessage(reply);
         choice.setMessage(message);
 
-        // Set finish_reason based on GenerateReason or tool calls
-        GenerateReason generateReason = reply != null ? reply.getGenerateReason() : null;
-        if (generateReason == GenerateReason.TOOL_SUSPENDED
-                || (message.getToolCalls() != null && !message.getToolCalls().isEmpty())) {
-            choice.setFinishReason("tool_calls");
-        } else if (generateReason == GenerateReason.MAX_ITERATIONS) {
-            choice.setFinishReason("length");
-        } else {
-            choice.setFinishReason("stop");
-        }
+        choice.setFinishReason(finishReason(reply));
 
         response.setChoices(List.of(choice));
 
         return response;
+    }
+
+    /** Maps the final reply to an OpenAI finish reason; OpenAI has no interrupted wire value. */
+    public static String finishReason(Msg reply) {
+        if (reply == null) {
+            return "stop";
+        }
+        Object reason = reply.getMetadata().get(MessageMetadataKeys.FINISHED_REASON);
+        if (FinishedReason.LENGTH.getValue().equals(reason)
+                || FinishedReason.CONTENT_FILTER.getValue().equals(reason)) {
+            return (String) reason;
+        }
+        if (reply.getGenerateReason() == GenerateReason.TOOL_SUSPENDED
+                || (reply.getRole() == MsgRole.ASSISTANT
+                        && reply.hasContentBlocks(ToolUseBlock.class))) {
+            return "tool_calls";
+        }
+        return reply.getGenerateReason() == GenerateReason.MAX_ITERATIONS ? "length" : "stop";
     }
 
     /**

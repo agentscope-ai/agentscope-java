@@ -743,8 +743,7 @@ public abstract class AgentBase implements Agent {
                                 .generateReason(GenerateReason.HOST_PAUSED)
                                 .build());
             }
-            if (error instanceof InterruptedException
-                    || (error.getCause() instanceof InterruptedException)) {
+            if (error instanceof InterruptedException) {
                 return handleInterrupt(control.interruption().toContext(), originalArgs);
             }
             return notifyError(error).then(Mono.error(error));

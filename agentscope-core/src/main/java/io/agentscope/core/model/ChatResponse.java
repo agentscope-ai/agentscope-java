@@ -50,7 +50,7 @@ public class ChatResponse {
             Map<String, Object> metadata,
             String finishReason) {
         this.id = id;
-        this.content = content;
+        this.content = content == null ? List.of() : content;
         this.usage = usage;
         this.metadata = metadata;
         this.finishReason = finishReason;
@@ -68,7 +68,7 @@ public class ChatResponse {
     /**
      * Gets the content blocks containing the response content.
      *
-     * @return the list of content blocks
+     * @return the list of content blocks, empty for a frame without content
      */
     public List<ContentBlock> getContent() {
         return content;
@@ -93,12 +93,24 @@ public class ChatResponse {
     }
 
     /**
-     * Gets the reason the model stopped generating tokens.
+     * Gets the raw reason the model stopped generating tokens, as reported by the provider.
      *
      * @return the finish reason
      * */
     public String getFinishReason() {
         return finishReason;
+    }
+
+    /**
+     * Gets the normalized termination reason derived from the raw provider finish reason and
+     * response metadata.
+     *
+     * <p>Missing and unrecognized provider values normalize to {@link FinishedReason#COMPLETED}.
+     *
+     * @return the normalized finished reason; never {@code null}
+     */
+    public FinishedReason getFinishedReason() {
+        return FinishReasons.normalize(finishReason, metadata);
     }
 
     /**
