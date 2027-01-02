@@ -933,6 +933,29 @@ class AnthropicResponseParserTest extends AnthropicFormatterTestBase {
     }
 
     @Test
+    void ordinaryResponseDistinguishesOmittedAndExplicitZeroCacheReads() {
+        Message message = mock(Message.class);
+        Usage usage = mock(Usage.class);
+        when(message.id()).thenReturn("msg_cache");
+        when(message.content()).thenReturn(List.of());
+        when(message.usage()).thenReturn(usage);
+        when(usage.inputTokens()).thenReturn(100L);
+        when(usage.outputTokens()).thenReturn(50L);
+
+        when(usage.cacheReadInputTokens()).thenReturn(Optional.empty());
+        assertFalse(
+                AnthropicResponseParser.parseMessage(message, Instant.now())
+                        .getUsage()
+                        .hasCachedTokens());
+
+        when(usage.cacheReadInputTokens()).thenReturn(Optional.of(0L));
+        var reported = AnthropicResponseParser.parseMessage(message, Instant.now()).getUsage();
+        assertTrue(reported.hasCachedTokens());
+        assertEquals(0, reported.getCachedTokens());
+        assertEquals(150, reported.getTotalTokens());
+    }
+
+    @Test
     void testParseStreamEventsCombineStartAndDeltaUsage() {
         // message_start carries prompt usage (input + cached tokens); message_delta carries the
         // final output tokens. The parser must combine them.
@@ -978,6 +1001,7 @@ class AnthropicResponseParserTest extends AnthropicFormatterTestBase {
                             assertNotNull(usage);
                             assertEquals(180, usage.getInputTokens()); // 100 + 50 + 30
                             assertEquals(50, usage.getCachedTokens());
+                            assertTrue(usage.hasCachedTokens());
                             assertEquals(30, usage.getCacheCreationTokens());
                             assertEquals(42, usage.getOutputTokens());
                         })
@@ -1013,6 +1037,7 @@ class AnthropicResponseParserTest extends AnthropicFormatterTestBase {
                             assertNotNull(usage);
                             assertEquals(180, usage.getInputTokens()); // 100 + 50 + 30
                             assertEquals(50, usage.getCachedTokens());
+                            assertTrue(usage.hasCachedTokens());
                             assertEquals(30, usage.getCacheCreationTokens());
                             assertEquals(42, usage.getOutputTokens());
                         })

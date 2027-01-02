@@ -143,7 +143,7 @@ public class GeminiResponseParser {
                 int inputTokens =
                         metadata.promptTokenCount().orElse(0)
                                 + metadata.toolUsePromptTokenCount().orElse(0);
-                int cachedTokens = metadata.cachedContentTokenCount().orElse(0);
+                var cachedTokens = metadata.cachedContentTokenCount();
                 int thinkingTokens = metadata.thoughtsTokenCount().orElse(0);
                 int toolUsePromptTokens = metadata.toolUsePromptTokenCount().orElse(0);
                 int outputTokens = metadata.candidatesTokenCount().orElse(0) + thinkingTokens;
@@ -152,7 +152,7 @@ public class GeminiResponseParser {
                         ChatUsage.builder()
                                 .inputTokens(inputTokens)
                                 .outputTokens(outputTokens)
-                                .cachedTokens(cachedTokens)
+                                .cachedTokens(cachedTokens.orElse(0), cachedTokens.isPresent())
                                 .toolUsePromptTokens(toolUsePromptTokens)
                                 .reasoningTokens(thinkingTokens)
                                 .time(

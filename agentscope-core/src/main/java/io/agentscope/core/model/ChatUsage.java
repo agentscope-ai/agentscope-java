@@ -16,6 +16,7 @@
 package io.agentscope.core.model;
 
 import com.fasterxml.jackson.annotation.JsonCreator;
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import java.util.Objects;
 
@@ -31,6 +32,7 @@ public class ChatUsage {
     private final int inputTokens;
     private final int outputTokens;
     private final int cachedTokens;
+    private final boolean cachedTokensReported;
     private final int cacheCreationTokens;
     private final int reasoningTokens;
     private final int toolUsePromptTokens;
@@ -47,7 +49,7 @@ public class ChatUsage {
      * @param time the execution time in seconds
      */
     public ChatUsage(int inputTokens, int outputTokens, double time) {
-        this(inputTokens, outputTokens, 0, time);
+        this(inputTokens, outputTokens, 0, 0, 0, 0, time, false);
     }
 
     /**
@@ -70,8 +72,6 @@ public class ChatUsage {
     /**
      * Creates a new ChatUsage instance with all token breakdowns.
      *
-     * <p>This constructor is also used by Jackson to deserialize a {@code ChatUsage} object. When
-     * a breakdown property is omitted from JSON, its primitive value defaults to {@code 0}.
      *
      * @param inputTokens the number of tokens used for the input/prompt
      * @param outputTokens the number of tokens used for the output/generated response
@@ -87,7 +87,6 @@ public class ChatUsage {
      *     this information
      * @param time the execution time in seconds
      */
-    @JsonCreator
     public ChatUsage(
             @JsonProperty("inputTokens") int inputTokens,
             @JsonProperty("outputTokens") int outputTokens,
@@ -96,9 +95,35 @@ public class ChatUsage {
             @JsonProperty("reasoningTokens") int reasoningTokens,
             @JsonProperty("toolUsePromptTokens") int toolUsePromptTokens,
             @JsonProperty("time") double time) {
+        this(
+                inputTokens,
+                outputTokens,
+                cachedTokens,
+                cacheCreationTokens,
+                reasoningTokens,
+                toolUsePromptTokens,
+                time,
+                null);
+    }
+
+    @JsonCreator
+    private ChatUsage(
+            @JsonProperty("inputTokens") int inputTokens,
+            @JsonProperty("outputTokens") int outputTokens,
+            @JsonProperty("cachedTokens") Integer cachedTokens,
+            @JsonProperty("cacheCreationTokens") int cacheCreationTokens,
+            @JsonProperty("reasoningTokens") int reasoningTokens,
+            @JsonProperty("toolUsePromptTokens") int toolUsePromptTokens,
+            @JsonProperty("time") double time,
+            @JsonProperty("cachedTokensReported") Boolean cachedTokensReported) {
         this.inputTokens = inputTokens;
         this.outputTokens = outputTokens;
-        this.cachedTokens = cachedTokens;
+        this.cachedTokens = cachedTokens == null ? 0 : cachedTokens;
+        // Legacy constructors and JSON used zero for both missing and explicitly zero.
+        this.cachedTokensReported =
+                cachedTokens != null
+                        && cachedTokens >= 0
+                        && (cachedTokensReported == null ? cachedTokens > 0 : cachedTokensReported);
         this.cacheCreationTokens = cacheCreationTokens;
         this.reasoningTokens = reasoningTokens;
         this.toolUsePromptTokens = toolUsePromptTokens;
@@ -134,6 +159,26 @@ public class ChatUsage {
      */
     public int getCachedTokens() {
         return cachedTokens;
+    }
+
+    /**
+     * Whether the cache-read count is known, including a provider-reported zero.
+     *
+     * <p>For combined usage, every included call must report a count. A zero from older
+     * serialized usage is ambiguous and does not count as reported.
+     *
+     * @return true if the cache-read count is known
+     */
+    public boolean hasCachedTokens() {
+        return cachedTokensReported;
+    }
+
+    @JsonProperty("cachedTokensReported")
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private Boolean serializedCachedTokensReported() {
+        // Keep the existing numeric property. Write a marker only when it changes the legacy
+        // meaning.
+        return cachedTokensReported == (cachedTokens > 0) ? null : cachedTokensReported;
     }
 
     /**
@@ -211,6 +256,7 @@ public class ChatUsage {
         return inputTokens == other.inputTokens
                 && outputTokens == other.outputTokens
                 && cachedTokens == other.cachedTokens
+                && cachedTokensReported == other.cachedTokensReported
                 && cacheCreationTokens == other.cacheCreationTokens
                 && reasoningTokens == other.reasoningTokens
                 && toolUsePromptTokens == other.toolUsePromptTokens
@@ -223,6 +269,7 @@ public class ChatUsage {
                 inputTokens,
                 outputTokens,
                 cachedTokens,
+                cachedTokensReported,
                 cacheCreationTokens,
                 reasoningTokens,
                 toolUsePromptTokens,
@@ -236,6 +283,7 @@ public class ChatUsage {
         private int inputTokens;
         private int outputTokens;
         private int cachedTokens;
+        private boolean cachedTokensReported;
         private int cacheCreationTokens;
         private int reasoningTokens;
         private int toolUsePromptTokens;
@@ -271,7 +319,20 @@ public class ChatUsage {
          * @return this builder instance
          */
         public Builder cachedTokens(int cachedTokens) {
+            return cachedTokens(cachedTokens, true);
+        }
+
+        /**
+         * Sets the numeric cache-read count and whether it is complete. An aggregate can expose
+         * a partial numeric sum while marking it as unreported for cache-hit-rate calculations.
+         *
+         * @param cachedTokens the cached input tokens
+         * @param reported whether the count is complete
+         * @return this builder instance
+         */
+        public Builder cachedTokens(int cachedTokens, boolean reported) {
             this.cachedTokens = cachedTokens;
+            this.cachedTokensReported = reported;
             return this;
         }
 
@@ -335,7 +396,8 @@ public class ChatUsage {
                     cacheCreationTokens,
                     reasoningTokens,
                     toolUsePromptTokens,
-                    time);
+                    time,
+                    cachedTokensReported);
         }
     }
 }

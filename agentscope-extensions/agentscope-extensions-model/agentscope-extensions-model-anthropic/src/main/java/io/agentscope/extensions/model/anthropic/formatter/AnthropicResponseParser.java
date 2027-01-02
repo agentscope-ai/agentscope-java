@@ -121,7 +121,8 @@ public class AnthropicResponseParser {
 
         // Parse usage
         long baseInput = message.usage().inputTokens();
-        long cacheRead = message.usage().cacheReadInputTokens().orElse(0L);
+        var reportedCacheRead = message.usage().cacheReadInputTokens();
+        long cacheRead = reportedCacheRead.orElse(0L);
         long cacheCreate = message.usage().cacheCreationInputTokens().orElse(0L);
         long reasoning =
                 message.usage()
@@ -132,7 +133,7 @@ public class AnthropicResponseParser {
                 ChatUsage.builder()
                         .inputTokens((int) (baseInput + cacheRead + cacheCreate))
                         .outputTokens((int) message.usage().outputTokens())
-                        .cachedTokens((int) cacheRead)
+                        .cachedTokens((int) cacheRead, reportedCacheRead.isPresent())
                         .cacheCreationTokens((int) cacheCreate)
                         .reasoningTokens((int) reasoning)
                         .time(Duration.between(startTime, Instant.now()).toMillis() / 1000.0)
@@ -157,7 +158,7 @@ public class AnthropicResponseParser {
      */
     private static class StreamUsageState {
         int inputTokens;
-        int cachedTokens;
+        Long cachedTokens;
         int cacheCreationTokens;
         final List<Map<String, Object>> citations = new ArrayList<>();
     }
@@ -209,13 +210,13 @@ public class AnthropicResponseParser {
             messageId = resolveMessageId(startMessage);
 
             var startUsage = startMessage.usage();
-            long cacheReadTokens = startUsage.cacheReadInputTokens().orElse(0L);
+            usageState.cachedTokens = startUsage.cacheReadInputTokens().orElse(null);
+            long cacheReadTokens = usageState.cachedTokens == null ? 0L : usageState.cachedTokens;
             long cacheCreationTokens = startUsage.cacheCreationInputTokens().orElse(0L);
             // Anthropic reports input_tokens excluding cached tokens; add them back so
             // cachedTokens stays a subset of inputTokens (ChatUsage invariant).
             usageState.inputTokens =
                     (int) (startUsage.inputTokens() + cacheReadTokens + cacheCreationTokens);
-            usageState.cachedTokens = (int) cacheReadTokens;
             usageState.cacheCreationTokens = (int) cacheCreationTokens;
         }
 
@@ -332,8 +333,9 @@ public class AnthropicResponseParser {
                             .map(StopReason::asString)
                             .orElse(null);
             var deltaUsage = event.asMessageDelta().usage();
-            long cacheReadTokens =
-                    deltaUsage.cacheReadInputTokens().orElse((long) usageState.cachedTokens);
+            Long reportedCacheRead =
+                    deltaUsage.cacheReadInputTokens().orElse(usageState.cachedTokens);
+            long cacheReadTokens = reportedCacheRead == null ? 0L : reportedCacheRead;
             long cacheCreationTokens =
                     deltaUsage
                             .cacheCreationInputTokens()
@@ -350,7 +352,7 @@ public class AnthropicResponseParser {
             usage =
                     ChatUsage.builder()
                             .inputTokens((int) inputTokens)
-                            .cachedTokens((int) cacheReadTokens)
+                            .cachedTokens((int) cacheReadTokens, reportedCacheRead != null)
                             .cacheCreationTokens((int) cacheCreationTokens)
                             .outputTokens((int) deltaUsage.outputTokens())
                             .reasoningTokens((int) reasoningTokens)

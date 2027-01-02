@@ -38,6 +38,14 @@ The core fields on `Msg` (via getters):
 | `getUsage()` | `ChatUsage` | Token usage (assistant messages only) |
 | `getGenerateReason()` | `GenerateReason` | Termination reason: `MODEL_STOP` / `TOOL_SUSPENDED` / `REASONING_STOP_REQUESTED` / `ACTING_STOP_REQUESTED` / `ALL_TOOLS_DENIED` / `INTERRUPTED` / `MAX_ITERATIONS` |
 
+When calculating a prompt-cache hit rate, include a call only if
+`usage.hasCachedTokens()` is true. A reported zero is a cache miss and adds
+to the denominator. A missing or null count is not a cache miss.
+`getCachedTokens()` still returns zero when the provider did not report the
+count. The flag also excludes partial totals across several calls.
+Existing serialized usage without a report flag cannot distinguish an old
+zero from an omitted count; those zeros remain unknown.
+
 ### Content blocks
 
 Message content is composed of typed blocks, each representing one type of information. Block classes live in `io.agentscope.core.message`:

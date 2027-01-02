@@ -657,6 +657,20 @@ class ResponsesStreamingAssemblerTest {
     }
 
     @Test
+    void terminalUsageIncludesAnExplicitZeroCacheReadCount() {
+        var results =
+                assemble(
+                        List.of(
+                                TestSdkFixtures.completedEvent(
+                                        TestSdkFixtures.usageResponse(100L, 50L, 0L, 0L, 0L))));
+        var usage = terminalBlock(results).getUsage();
+        assertNotNull(usage);
+        assertEquals(0, usage.getCachedTokens());
+        assertTrue(usage.hasCachedTokens());
+        assertEquals(150, usage.getTotalTokens());
+    }
+
+    @Test
     void usageAbsentYieldsNullInTerminal() {
         List<ResponseStreamEvent> events =
                 List.of(TestSdkFixtures.completedEvent(TestSdkFixtures.textResponse("hello")));

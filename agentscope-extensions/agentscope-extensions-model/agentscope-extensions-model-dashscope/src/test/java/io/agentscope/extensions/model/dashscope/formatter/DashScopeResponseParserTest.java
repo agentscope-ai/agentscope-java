@@ -16,6 +16,7 @@
 package io.agentscope.extensions.model.dashscope.formatter;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -191,6 +192,24 @@ class DashScopeResponseParserTest {
         assertNotNull(chatResponse.getUsage());
         assertEquals(10, chatResponse.getUsage().getInputTokens());
         assertEquals(5, chatResponse.getUsage().getOutputTokens());
+    }
+
+    @Test
+    void cacheReadPresenceDistinguishesMissingFromZero() {
+        var response =
+                JsonUtils.getJsonCodec()
+                        .fromJson(
+                                "{\"output\":{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"hi\"}}]},"
+                                    + "\"usage\":{\"input_tokens\":100,\"output_tokens\":50}}",
+                                DashScopeResponse.class);
+        assertFalse(parser.parseResponse(response, startTime).getUsage().hasCachedTokens());
+        var details = new DashScopeUsage.PromptTokensDetails();
+        details.setCachedTokens(0);
+        response.getUsage().setPromptTokensDetails(details);
+        var reported = parser.parseResponse(response, startTime).getUsage();
+        assertTrue(reported.hasCachedTokens());
+        assertEquals(0, reported.getCachedTokens());
+        assertEquals(150, reported.getTotalTokens());
     }
 
     @Test

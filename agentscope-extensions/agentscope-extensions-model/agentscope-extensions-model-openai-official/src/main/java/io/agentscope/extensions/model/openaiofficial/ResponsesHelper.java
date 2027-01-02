@@ -159,11 +159,8 @@ final class ResponsesHelper {
         long inputTokens = respUsage.inputTokensOrThrow();
         long outputTokens = respUsage.outputTokensOrThrow();
         // Providers such as DeepSeek may omit breakdown objects while reporting totals.
-        long cachedTokens =
-                respUsage
-                        .inputTokensDetails()
-                        .flatMap(details -> details.cachedTokens())
-                        .orElse(0L);
+        var cachedTokens =
+                respUsage.inputTokensDetails().flatMap(details -> details.cachedTokens());
         long cacheCreationTokens =
                 respUsage
                         .inputTokensDetails()
@@ -180,7 +177,7 @@ final class ResponsesHelper {
         return ChatUsage.builder()
                 .inputTokens((int) inputTokens)
                 .outputTokens((int) outputTokens)
-                .cachedTokens((int) cachedTokens)
+                .cachedTokens(cachedTokens.orElse(0L).intValue(), cachedTokens.isPresent())
                 .cacheCreationTokens((int) cacheCreationTokens)
                 .reasoningTokens((int) reasoningTokens)
                 .time(time)

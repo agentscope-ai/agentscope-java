@@ -16,6 +16,7 @@
 package io.agentscope.extensions.model.openai.formatter;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -1019,6 +1020,37 @@ class OpenAIResponseParserTest {
             assertNotNull(result);
             assertNotNull(result.getUsage());
             assertEquals(0, result.getUsage().getCachedTokens());
+        }
+
+        @Test
+        void cacheReadPresenceIsPreservedForCompletedAndUsageOnlyResponses() {
+            for (boolean stream : new boolean[] {false, true}) {
+                OpenAIResponse response = new OpenAIResponse();
+                response.setObject(stream ? "chat.completion.chunk" : "chat.completion");
+                OpenAIUsage usage = new OpenAIUsage();
+                usage.setPromptTokens(100);
+                usage.setCompletionTokens(50);
+                OpenAIChoice choice = new OpenAIChoice();
+                OpenAIMessage message = new OpenAIMessage();
+                message.setContent("Answer");
+                message.setRole("assistant");
+                choice.setMessage(message);
+                response.setUsage(usage);
+                response.setChoices(stream ? List.of() : List.of(choice));
+
+                assertFalse(parser.parseResponse(response, startTime).getUsage().hasCachedTokens());
+                var details = new OpenAIUsage.PromptTokensDetails();
+                usage.setPromptTokensDetails(details);
+                assertFalse(parser.parseResponse(response, startTime).getUsage().hasCachedTokens());
+
+                for (int reported : new int[] {0, 80}) {
+                    details.setCachedTokens(reported);
+                    var parsed = parser.parseResponse(response, startTime).getUsage();
+                    assertTrue(parsed.hasCachedTokens());
+                    assertEquals(reported, parsed.getCachedTokens());
+                    assertEquals(150, parsed.getTotalTokens());
+                }
+            }
         }
 
         @Test

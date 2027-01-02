@@ -38,6 +38,11 @@ en_link: /dev/en/docs/building-blocks/message-and-event
 | `getUsage()` | `ChatUsage` | Token 用量（仅 assistant 消息） |
 | `getGenerateReason()` | `GenerateReason` | 退出原因：`MODEL_STOP` / `TOOL_SUSPENDED` / `REASONING_STOP_REQUESTED` / `ACTING_STOP_REQUESTED` / `ALL_TOOLS_DENIED` / `INTERRUPTED` / `MAX_ITERATIONS` |
 
+计算提示词缓存命中率时，仅纳入 `usage.hasCachedTokens()` 为真的调用。
+服务商明确返回零表示缓存未命中，应纳入分母；缺失或为 null 的计数不视为未命中。
+服务商未报告计数时，`getCachedTokens()` 仍返回零。若多次调用的合计缺少任意一项计数，该标志也为假。
+旧版序列化数据没有此标记，无法区分历史零值与未报告的计数，因此这些零值按未知处理。
+
 ### 内容块
 
 消息内容由类型化的块组成，每种块代表一类独立信息。块类位于 `io.agentscope.core.message`：

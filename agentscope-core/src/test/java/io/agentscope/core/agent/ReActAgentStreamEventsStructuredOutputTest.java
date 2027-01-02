@@ -16,7 +16,9 @@
 package io.agentscope.core.agent;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -39,6 +41,7 @@ import io.agentscope.core.util.JsonUtils;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -207,6 +210,72 @@ class ReActAgentStreamEventsStructuredOutputTest {
         Msg result = lastResult(events).getResult();
         assertWeather(result);
         assertNotNull(result.getChatUsage(), "final result should expose aggregated token usage");
+    }
+
+    @Test
+    void fallbackResultDoesNotTreatAnAttemptWithoutUsageAsACacheMiss() {
+        ChatUsage known =
+                ChatUsage.builder().inputTokens(100).outputTokens(20).cachedTokens(80).build();
+        for (int scenario = 0; scenario < 3; scenario++) {
+            boolean knownFirst = scenario == 0;
+            boolean anyKnown = scenario < 2;
+            var calls = new AtomicInteger();
+            ReActAgent agent =
+                    agent(
+                            new MockModel(
+                                    messages -> {
+                                        boolean first = calls.getAndIncrement() == 0;
+                                        Map<String, Object> args =
+                                                first
+                                                        ? Map.of(
+                                                                "response",
+                                                                Map.of("location", "San Francisco"))
+                                                        : FALLBACK_TOOL_INPUT;
+                                        return List.of(
+                                                ChatResponse.builder()
+                                                        .id(
+                                                                first
+                                                                        ? "invalid-response"
+                                                                        : "valid-response")
+                                                        .content(
+                                                                List.of(
+                                                                        ToolUseBlock.builder()
+                                                                                .id(
+                                                                                        first
+                                                                                                ? "invalid-tool"
+                                                                                                : "valid-tool")
+                                                                                .name(
+                                                                                        "generate_response")
+                                                                                .input(args)
+                                                                                .content(
+                                                                                        JsonUtils
+                                                                                                .getJsonCodec()
+                                                                                                .toJson(
+                                                                                                        args))
+                                                                                .build()))
+                                                        .usage(
+                                                                anyKnown && first == knownFirst
+                                                                        ? known
+                                                                        : null)
+                                                        .build());
+                                    }));
+            var events =
+                    agent.streamEvents(List.of(userMsg()), weatherSchema(), RuntimeContext.empty())
+                            .collectList()
+                            .block(Duration.ofSeconds(10));
+            assertEquals(2, calls.get());
+            Msg result = lastResult(events).getResult();
+            assertWeather(result);
+            ChatUsage usage = result.getChatUsage();
+            if (anyKnown) {
+                assertNotNull(usage);
+                assertFalse(usage.hasCachedTokens());
+                assertEquals(80, usage.getCachedTokens());
+                assertEquals(120, usage.getTotalTokens());
+            } else {
+                assertNull(usage);
+            }
+        }
     }
 
     @Test

@@ -642,11 +642,18 @@ public class Msg implements State {
         if (metaUsage instanceof Map) {
             @SuppressWarnings("unchecked")
             Map<String, Object> map = (Map<String, Object>) metaUsage;
+            Object cached = map.get("cachedTokens");
+            int cachedTokens = toInt(cached);
+            boolean cachedTokensReported =
+                    cached instanceof Number
+                            && (map.get("cachedTokensReported") instanceof Boolean reported
+                                    ? reported
+                                    : cachedTokens > 0);
             ChatUsage chatUsage =
                     ChatUsage.builder()
                             .inputTokens(toInt(map.get("inputTokens")))
                             .outputTokens(toInt(map.get("outputTokens")))
-                            .cachedTokens(toInt(map.get("cachedTokens")))
+                            .cachedTokens(cachedTokens, cachedTokensReported)
                             .cacheCreationTokens(toInt(map.get("cacheCreationTokens")))
                             .reasoningTokens(toInt(map.get("reasoningTokens")))
                             .toolUsePromptTokens(toInt(map.get("toolUsePromptTokens")))

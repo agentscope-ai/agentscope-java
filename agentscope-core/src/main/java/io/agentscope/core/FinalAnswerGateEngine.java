@@ -101,6 +101,8 @@ final class FinalAnswerGateEngine {
     /** Usage accumulated across all model calls of this call, fed to the gates. */
     ChatUsage cumulativeUsage;
 
+    private boolean missingRoundUsage;
+
     /**
      * Reply id of the most recent model call, correlating the certified projection
      * with its round.
@@ -134,6 +136,8 @@ final class FinalAnswerGateEngine {
 
     /** Audit event name observed (journal only) per rejected candidate. */
     private static final String REJECTED_EVENT = "final_answer.rejected";
+
+    private static final ChatUsage MISSING_USAGE = ChatUsage.builder().build();
 
     /**
      * Creates the per-call engine.
@@ -717,12 +721,20 @@ final class FinalAnswerGateEngine {
     /**
      * Sums one reasoning round's usage into the per-call cumulative gate usage.
      *
-     * @param roundUsage the round's usage; {@code null} is ignored
+     * @param roundUsage the round's usage; {@code null} marks the cache-read total incomplete
      */
     void accumulateUsage(ChatUsage roundUsage) {
-        if (roundUsage != null) {
-            cumulativeUsage = plusUsage(cumulativeUsage, roundUsage);
+        if (roundUsage == null) {
+            missingRoundUsage = true;
+            if (cumulativeUsage != null && cumulativeUsage.hasCachedTokens()) {
+                cumulativeUsage = plusUsage(cumulativeUsage, MISSING_USAGE);
+            }
+            return;
         }
+        // An unreported earlier round contributes no numeric counts, but prevents a known total.
+        ChatUsage total =
+                cumulativeUsage == null && missingRoundUsage ? MISSING_USAGE : cumulativeUsage;
+        cumulativeUsage = plusUsage(total, roundUsage);
     }
 
     /**
@@ -739,7 +751,9 @@ final class FinalAnswerGateEngine {
         return ChatUsage.builder()
                 .inputTokens(total.getInputTokens() + addend.getInputTokens())
                 .outputTokens(total.getOutputTokens() + addend.getOutputTokens())
-                .cachedTokens(total.getCachedTokens() + addend.getCachedTokens())
+                .cachedTokens(
+                        total.getCachedTokens() + addend.getCachedTokens(),
+                        total.hasCachedTokens() && addend.hasCachedTokens())
                 .cacheCreationTokens(
                         total.getCacheCreationTokens() + addend.getCacheCreationTokens())
                 .reasoningTokens(total.getReasoningTokens() + addend.getReasoningTokens())

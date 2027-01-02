@@ -81,6 +81,56 @@ class ReasoningContextTest {
     }
 
     @Test
+    void reportedZeroIsNotDiscardedWhenTheOtherUsageFieldsAreZero() {
+        context.processChunk(
+                ChatResponse.builder()
+                        .content(List.of())
+                        .usage(ChatUsage.builder().cachedTokens(0).build())
+                        .build());
+
+        assertNotNull(context.getChatUsage());
+        assertTrue(context.getChatUsage().hasCachedTokens());
+        assertEquals(0, context.getChatUsage().getTotalTokens());
+    }
+
+    @Test
+    void finalUsageOnlyChunkCanExplicitlyReportZero() {
+        context.processChunk(
+                ChatResponse.builder()
+                        .id("msg")
+                        .content(List.of(TextBlock.builder().text("hello").build()))
+                        .usage(ChatUsage.builder().inputTokens(100).outputTokens(20).build())
+                        .build());
+        assertFalse(context.getChatUsage().hasCachedTokens());
+
+        context.processChunk(
+                ChatResponse.builder()
+                        .id("msg")
+                        .content(List.of())
+                        .usage(
+                                ChatUsage.builder()
+                                        .inputTokens(100)
+                                        .outputTokens(30)
+                                        .cachedTokens(0)
+                                        .build())
+                        .build());
+        assertTrue(context.getChatUsage().hasCachedTokens());
+        assertEquals(0, context.getChatUsage().getCachedTokens());
+
+        context.processChunk(
+                ChatResponse.builder()
+                        .id("msg")
+                        .content(List.of())
+                        .usage(ChatUsage.builder().inputTokens(100).outputTokens(30).build())
+                        .build());
+        var finalUsage = context.buildFinalMessage().getChatUsage();
+        assertNotNull(finalUsage);
+        assertTrue(finalUsage.hasCachedTokens());
+        assertEquals(0, finalUsage.getCachedTokens());
+        assertEquals(130, finalUsage.getTotalTokens());
+    }
+
+    @Test
     @DisplayName("Should propagate cached tokens from chunk usage")
     void testCachedTokensPropagation() {
         ChatUsage usage =

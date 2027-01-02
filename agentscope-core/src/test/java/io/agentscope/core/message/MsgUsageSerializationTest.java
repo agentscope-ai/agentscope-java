@@ -16,8 +16,10 @@
 package io.agentscope.core.message;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.core.model.ChatUsage;
 import io.agentscope.core.util.JsonUtils;
@@ -25,6 +27,52 @@ import java.util.Map;
 import org.junit.jupiter.api.Test;
 
 class MsgUsageSerializationTest {
+
+    @Test
+    void cacheReadPresenceRoundTripsWithoutChangingTheNumericField() {
+        for (ChatUsage usage :
+                new ChatUsage[] {
+                    ChatUsage.builder().inputTokens(100).build(),
+                    ChatUsage.builder().inputTokens(100).cachedTokens(0).build(),
+                    ChatUsage.builder().inputTokens(100).cachedTokens(80).build(),
+                    ChatUsage.builder().inputTokens(100).cachedTokens(80, false).build()
+                }) {
+            var codec = JsonUtils.getJsonCodec();
+            String json = codec.toJson(usage);
+            assertTrue(json.contains("\"cachedTokens\":" + usage.getCachedTokens()));
+            ChatUsage restored = codec.fromJson(json, ChatUsage.class);
+            assertEquals(usage, restored);
+            assertEquals(usage.hasCachedTokens(), restored.hasCachedTokens());
+            assertEquals(usage.getCachedTokens(), restored.getCachedTokens());
+
+            Msg message =
+                    Msg.builder()
+                            .role(MsgRole.ASSISTANT)
+                            .textContent("hello")
+                            .metadata(Map.of(MessageMetadataKeys.CHAT_USAGE, usage))
+                            .build();
+            Msg restoredMessage = codec.fromJson(codec.toJson(message), Msg.class);
+            assertEquals(usage, restoredMessage.getChatUsage());
+        }
+    }
+
+    @Test
+    void oldJsonWithAbsentNullOrZeroCacheReadDoesNotProveAReportedCount() {
+        var codec = JsonUtils.getJsonCodec();
+        for (String serialized :
+                new String[] {
+                    "{\"inputTokens\":100}",
+                    "{\"inputTokens\":100,\"cachedTokens\":null}",
+                    "{\"inputTokens\":100,\"cachedTokens\":0}",
+                    "{\"inputTokens\":100,\"cachedTokens\":null,\"cachedTokensReported\":true}"
+                }) {
+            ChatUsage usage = codec.fromJson(serialized, ChatUsage.class);
+            assertEquals(0, usage.getCachedTokens());
+            assertFalse(usage.hasCachedTokens());
+        }
+        assertFalse(new ChatUsage(100, 20, 0, 1.0).hasCachedTokens());
+        assertTrue(new ChatUsage(100, 20, 10, 1.0).hasCachedTokens());
+    }
 
     @Test
     void usageFieldRoundTripsViaJson() {
@@ -151,6 +199,7 @@ class MsgUsageSerializationTest {
         assertEquals(100, usage.getInputTokens());
         assertEquals(50, usage.getOutputTokens());
         assertEquals(30, usage.getCachedTokens());
+        assertTrue(usage.hasCachedTokens());
         assertEquals(10, usage.getCacheCreationTokens());
         assertEquals(20, usage.getReasoningTokens());
         assertEquals(15, usage.getToolUsePromptTokens());

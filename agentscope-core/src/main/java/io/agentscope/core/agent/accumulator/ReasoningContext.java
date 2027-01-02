@@ -59,6 +59,7 @@ public class ReasoningContext {
     private int inputTokens = 0;
     private int outputTokens = 0;
     private int cachedTokens = 0;
+    private boolean cachedTokensReported;
     private int cacheCreationTokens = 0;
     private int reasoningTokens = 0;
     private int toolUsePromptTokens = 0;
@@ -96,7 +97,11 @@ public class ReasoningContext {
         if (usage != null) {
             inputTokens = usage.getInputTokens();
             outputTokens = usage.getOutputTokens();
-            cachedTokens = usage.getCachedTokens();
+            // A usage snapshot can omit the cache detail even after a prior chunk reported it.
+            if (usage.hasCachedTokens() || !cachedTokensReported) {
+                cachedTokens = usage.getCachedTokens();
+                cachedTokensReported = usage.hasCachedTokens();
+            }
             cacheCreationTokens = usage.getCacheCreationTokens();
             reasoningTokens = usage.getReasoningTokens();
             toolUsePromptTokens = usage.getToolUsePromptTokens();
@@ -198,12 +203,12 @@ public class ReasoningContext {
             metadata.put(MessageMetadataKeys.OUTPUT_LIMIT_REACHED, true);
         }
         ChatUsage chatUsage = null;
-        if (inputTokens > 0 || outputTokens > 0 || time > 0) {
+        if (inputTokens > 0 || outputTokens > 0 || time > 0 || cachedTokensReported) {
             chatUsage =
                     ChatUsage.builder()
                             .inputTokens(inputTokens)
                             .outputTokens(outputTokens)
-                            .cachedTokens(cachedTokens)
+                            .cachedTokens(cachedTokens, cachedTokensReported)
                             .cacheCreationTokens(cacheCreationTokens)
                             .reasoningTokens(reasoningTokens)
                             .toolUsePromptTokens(toolUsePromptTokens)
@@ -324,11 +329,11 @@ public class ReasoningContext {
      * @return ChatUsage with accumulated tokens, or null if no usage data
      */
     public ChatUsage getChatUsage() {
-        if (inputTokens > 0 || outputTokens > 0 || time > 0) {
+        if (inputTokens > 0 || outputTokens > 0 || time > 0 || cachedTokensReported) {
             return ChatUsage.builder()
                     .inputTokens(inputTokens)
                     .outputTokens(outputTokens)
-                    .cachedTokens(cachedTokens)
+                    .cachedTokens(cachedTokens, cachedTokensReported)
                     .cacheCreationTokens(cacheCreationTokens)
                     .reasoningTokens(reasoningTokens)
                     .toolUsePromptTokens(toolUsePromptTokens)

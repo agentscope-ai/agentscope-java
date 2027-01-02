@@ -16,6 +16,8 @@
 package io.agentscope.core.tracing.telemetry;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.model.ChatResponse;
@@ -26,6 +28,26 @@ import org.junit.jupiter.api.Test;
 
 @DisplayName("StreamChatResponseAggregator Tests")
 class StreamChatResponseAggregatorTest {
+
+    @Test
+    void explicitZeroRemainsKnownInCumulativeUsage() {
+        StreamChatResponseAggregator agg = StreamChatResponseAggregator.create();
+        agg.append(
+                ChatResponse.builder()
+                        .id("test")
+                        .content(List.of())
+                        .usage(ChatUsage.builder().inputTokens(100).build())
+                        .build());
+        assertFalse(agg.getResponse().getUsage().hasCachedTokens());
+        agg.append(
+                ChatResponse.builder()
+                        .id("test")
+                        .content(List.of())
+                        .usage(ChatUsage.builder().inputTokens(100).cachedTokens(0).build())
+                        .build());
+        assertTrue(agg.getResponse().getUsage().hasCachedTokens());
+        assertEquals(0, agg.getResponse().getUsage().getCachedTokens());
+    }
 
     @Test
     @DisplayName("Cumulative usage should take max, not sum")

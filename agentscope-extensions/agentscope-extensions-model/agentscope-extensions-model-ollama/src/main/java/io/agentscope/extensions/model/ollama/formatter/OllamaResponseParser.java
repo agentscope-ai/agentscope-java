@@ -95,10 +95,7 @@ public class OllamaResponseParser {
         // 4. Map Usage
         int inputTokens = response.getPromptEvalCount() != null ? response.getPromptEvalCount() : 0;
         int outputTokens = response.getEvalCount() != null ? response.getEvalCount() : 0;
-        int cachedTokens =
-                response.getPromptEvalCachedCount() != null
-                        ? response.getPromptEvalCachedCount()
-                        : 0;
+        Integer cachedTokens = response.getPromptEvalCachedCount();
         // Ollama durations are in nanoseconds, convert to seconds
         double time = response.getTotalDuration() != null ? response.getTotalDuration() / 1e9 : 0.0;
 
@@ -106,7 +103,7 @@ public class OllamaResponseParser {
                 ChatUsage.builder()
                         .inputTokens(inputTokens)
                         .outputTokens(outputTokens)
-                        .cachedTokens(cachedTokens)
+                        .cachedTokens(cachedTokens == null ? 0 : cachedTokens, cachedTokens != null)
                         .time(time)
                         .build();
 
