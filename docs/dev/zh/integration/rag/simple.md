@@ -76,6 +76,8 @@ List<Document> hits = knowledge.retrieve(
 | `OpenAITextEmbedding` | OpenAI 兼容接口 | 文本 |
 | `OllamaTextEmbedding` | Ollama 本地 | 文本 |
 
+默认情况下，内置 Embedding 模型会在单次请求超过 5 分钟后重试，含首次请求在内最多尝试 3 次。若禁用重试，请求超时后会抛出 `EmbeddingException`，其原因为 `TimeoutException`。
+
 也可以实现 `EmbeddingModel` 自行扩展。
 
 ## 内置向量库适配

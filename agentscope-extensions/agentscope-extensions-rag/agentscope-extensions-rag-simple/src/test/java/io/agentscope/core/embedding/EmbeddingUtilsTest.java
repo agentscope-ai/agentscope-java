@@ -16,6 +16,7 @@
 package io.agentscope.core.embedding;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 
@@ -23,6 +24,7 @@ import io.agentscope.core.model.ExecutionConfig;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
@@ -72,7 +74,34 @@ class EmbeddingUtilsTest {
                 EmbeddingUtils.applyTimeoutAndRetry(
                         slowMono, config, "test-model", "test-provider", log);
 
-        StepVerifier.create(result).expectError(EmbeddingException.class).verify();
+        StepVerifier.create(result)
+                .expectErrorSatisfies(
+                        error -> {
+                            assertInstanceOf(EmbeddingException.class, error);
+                            assertInstanceOf(TimeoutException.class, error.getCause());
+                        })
+                .verify();
+    }
+
+    @Test
+    @DisplayName("Should retry a timed-out embedding with the default model policy")
+    void retriesTimeoutWithModelDefaults() {
+        ExecutionConfig config = ExecutionConfig.MODEL_DEFAULTS;
+        AtomicInteger attempts = new AtomicInteger();
+        EmbeddingResponse response = new EmbeddingResponse(new double[] {0.1}, null);
+        Mono<EmbeddingResponse> request =
+                Mono.defer(
+                        () -> attempts.incrementAndGet() == 1 ? Mono.never() : Mono.just(response));
+
+        StepVerifier.withVirtualTime(
+                        () ->
+                                EmbeddingUtils.applyTimeoutAndRetry(
+                                        request, config, "test-model", "test-provider", log))
+                .thenAwait(config.getTimeout().plus(config.getMaxBackoff()))
+                .expectNext(response)
+                .expectComplete()
+                .verify(Duration.ofSeconds(5));
+        assertEquals(2, attempts.get());
     }
 
     @Test
