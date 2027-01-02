@@ -22,6 +22,7 @@ import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.model.ExecutionConfig;
 import io.agentscope.core.model.ToolSchema;
+import io.agentscope.core.tool.ToolRegistry.RegistrationMode;
 import io.agentscope.core.tool.mcp.McpClientWrapper;
 import io.agentscope.core.tool.subagent.SubAgentConfig;
 import io.agentscope.core.tool.subagent.SubAgentProvider;
@@ -166,7 +167,12 @@ public class Toolkit {
      * @param toolObject the object containing tool methods
      */
     public void registerTool(Object toolObject) {
-        registerTool(toolObject, null, null, null, List.of());
+        registerTool(toolObject, null, null, null, List.of(), RegistrationMode.REFRESH);
+    }
+
+    /** Registers hook-provided tools without resetting an existing same-source registration. */
+    public void registerHookTool(Object toolObject) {
+        registerTool(toolObject, null, null, null, List.of(), RegistrationMode.KEEP_SAME_SOURCE);
     }
 
     /**
@@ -178,7 +184,8 @@ public class Toolkit {
             String groupName,
             ExtendedModel extendedModel,
             Map<String, Map<String, Object>> presetParameters,
-            List<ToolCallInterceptor> interceptors) {
+            List<ToolCallInterceptor> interceptors,
+            RegistrationMode mode) {
         if (toolObject == null) {
             throw new IllegalArgumentException("Tool object cannot be null");
         }
@@ -191,7 +198,8 @@ public class Toolkit {
                     (presetParameters != null && presetParameters.containsKey(toolName))
                             ? presetParameters.get(toolName)
                             : null;
-            registerAgentTool(agentTool, groupName, extendedModel, null, toolPresets, interceptors);
+            registerAgentTool(
+                    agentTool, groupName, extendedModel, null, toolPresets, interceptors, mode);
             return;
         }
 
@@ -208,7 +216,13 @@ public class Toolkit {
                                 ? presetParameters.get(toolName)
                                 : null;
                 registerToolMethod(
-                        toolObject, method, groupName, extendedModel, toolPresets, interceptors);
+                        toolObject,
+                        method,
+                        groupName,
+                        extendedModel,
+                        toolPresets,
+                        interceptors,
+                        mode);
             }
         }
     }
@@ -236,7 +250,7 @@ public class Toolkit {
      * @param tool the AgentTool to register, replacing any existing tool with the same name
      */
     public void replaceAgentTool(AgentTool tool) {
-        registerAgentTool(tool, null, null, null, null, List.of(), true);
+        registerAgentTool(tool, null, null, null, null, List.of(), RegistrationMode.REPLACE);
     }
 
     /**
@@ -256,7 +270,7 @@ public class Toolkit {
                 mcpClientName,
                 presetParameters,
                 interceptors,
-                false);
+                RegistrationMode.REFRESH);
     }
 
     /** Shared registration path for annotated tools, direct tools, schemas, MCP and subagents. */
@@ -267,17 +281,12 @@ public class Toolkit {
             String mcpClientName,
             Map<String, Object> presetParameters,
             List<ToolCallInterceptor> interceptors,
-            boolean allowReplace) {
+            RegistrationMode mode) {
         if (tool == null) {
             throw new IllegalArgumentException("AgentTool cannot be null");
         }
 
         String toolName = tool.getName();
-
-        // Validate group exists if specified
-        if (groupName != null) {
-            groupManager.validateGroupExists(groupName);
-        }
 
         // Create registered wrapper with preset parameters
         RegisteredToolFunction registered =
@@ -288,9 +297,10 @@ public class Toolkit {
                 toolName,
                 tool,
                 registered,
-                allowReplace,
+                mode,
                 () -> {
                     if (groupName != null) {
+                        groupManager.validateGroupExists(groupName);
                         groupManager.addToolToGroup(groupName, toolName);
                     }
                 });
@@ -749,7 +759,8 @@ public class Toolkit {
             String groupName,
             ExtendedModel extendedModel,
             Map<String, Object> presetParameters,
-            List<ToolCallInterceptor> interceptors) {
+            List<ToolCallInterceptor> interceptors,
+            RegistrationMode mode) {
         Tool toolAnnotation = method.getAnnotation(Tool.class);
 
         String toolName =
@@ -778,7 +789,7 @@ public class Toolkit {
                         presetParamNames);
 
         registerAgentTool(
-                tool, groupName, extendedModel, null, presetParameters, interceptors, false);
+                tool, groupName, extendedModel, null, presetParameters, interceptors, mode);
     }
 
     /**
@@ -1123,11 +1134,13 @@ public class Toolkit {
      * @throws IllegalArgumentException if the group or tool doesn't exist
      */
     public void addToolToGroup(String groupName, String toolName) {
-        groupManager.validateGroupExists(groupName);
-        if (toolRegistry.getTool(toolName) == null) {
-            throw new IllegalArgumentException("Tool not found: " + toolName);
+        synchronized (toolRegistry) {
+            groupManager.validateGroupExists(groupName);
+            if (toolRegistry.getTool(toolName) == null) {
+                throw new IllegalArgumentException("Tool not found: " + toolName);
+            }
+            groupManager.addToolToGroup(groupName, toolName);
         }
-        groupManager.addToolToGroup(groupName, toolName);
     }
 
     /**
@@ -1195,9 +1208,10 @@ public class Toolkit {
                     "Tool deletion is disabled - ignoring removal of tool groups: {}", groupNames);
             return;
         }
-        Set<String> toolsToRemove = groupManager.removeToolGroups(groupNames);
-        // Remove tools from registry
-        toolRegistry.removeTools(toolsToRemove);
+        synchronized (toolRegistry) {
+            Set<String> toolsToRemove = groupManager.removeToolGroups(groupNames);
+            toolRegistry.removeTools(toolsToRemove);
+        }
     }
 
     /**
@@ -1276,7 +1290,7 @@ public class Toolkit {
                 null,
                 copiedRegistration == null ? null : copiedRegistration.getPresetParameters(),
                 copiedRegistration == null ? List.of() : copiedRegistration.getInterceptors(),
-                true);
+                RegistrationMode.REPLACE);
         registeredMetaTool = metaTool;
 
         logger.info("Registered meta tool: reset_equipped_tools");
@@ -1694,7 +1708,12 @@ public class Toolkit {
 
             if (toolObject != null) {
                 toolkit.registerTool(
-                        toolObject, groupName, extendedModel, presetParameters, interceptors);
+                        toolObject,
+                        groupName,
+                        extendedModel,
+                        presetParameters,
+                        interceptors,
+                        RegistrationMode.REFRESH);
             } else if (agentTool != null) {
                 String toolName = agentTool.getName();
                 Map<String, Object> toolPresets =
@@ -1702,13 +1721,7 @@ public class Toolkit {
                                 ? presetParameters.get(toolName)
                                 : null;
                 toolkit.registerAgentTool(
-                        agentTool,
-                        groupName,
-                        extendedModel,
-                        null,
-                        toolPresets,
-                        interceptors,
-                        false);
+                        agentTool, groupName, extendedModel, null, toolPresets, interceptors);
             } else if (mcpClientWrapper != null) {
                 toolkit.mcpClientManager
                         .registerMcpClient(
@@ -1725,7 +1738,7 @@ public class Toolkit {
             } else if (subAgentProvider != null) {
                 SubAgentTool subAgentTool = new SubAgentTool(subAgentProvider, subAgentConfig);
                 toolkit.registerAgentTool(
-                        subAgentTool, groupName, extendedModel, null, null, interceptors, false);
+                        subAgentTool, groupName, extendedModel, null, null, interceptors);
             }
         }
     }

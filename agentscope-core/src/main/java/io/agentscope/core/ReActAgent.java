@@ -8433,7 +8433,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 }
                 for (Object toolObject : toolObjects) {
                     if (toolObject != null) {
-                        agentToolkit.registerTool(toolObject);
+                        agentToolkit.registerHookTool(toolObject);
                     }
                 }
             }

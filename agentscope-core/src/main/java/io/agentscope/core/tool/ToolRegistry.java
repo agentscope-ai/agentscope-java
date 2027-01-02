@@ -26,8 +26,16 @@ import java.util.concurrent.atomic.AtomicBoolean;
 /**
  * Stores each tool and its metadata in one registration. Per-name atomic updates prevent
  * conflicting registrations and keep binding metadata consistent during replacement and removal.
+ * The registry monitor also guards changes spanning the registry and group index, so dispatch
+ * can read membership for the exact registration it is about to invoke.
  */
 class ToolRegistry {
+
+    enum RegistrationMode {
+        REFRESH,
+        KEEP_SAME_SOURCE,
+        REPLACE
+    }
 
     private final Map<String, RegisteredToolFunction> registeredTools = new ConcurrentHashMap<>();
 
@@ -55,15 +63,15 @@ class ToolRegistry {
      * @param toolName registration name
      * @param tool tool implementation
      * @param registered metadata wrapping the same tool instance
-     * @param allowReplaceExisting whether an existing binding may be deliberately replaced
+     * @param mode how to handle an existing binding
      * @throws IllegalStateException when the name belongs to a different tool
      * @throws IllegalArgumentException when the name, tool or metadata is invalid
      */
-    void registerTool(
+    synchronized void registerTool(
             String toolName,
             AgentTool tool,
             RegisteredToolFunction registered,
-            boolean allowReplaceExisting,
+            RegistrationMode mode,
             Runnable updateGroups) {
         if (toolName == null || toolName.isBlank()) {
             throw new IllegalArgumentException("Tool name cannot be null or blank");
@@ -80,13 +88,15 @@ class ToolRegistry {
                 (name, existingRegistration) -> {
                     AgentTool existing =
                             existingRegistration == null ? null : existingRegistration.getTool();
-                    if (existing != null
-                            && existing != tool
-                            && !allowReplaceExisting
-                            && !isIdempotentRefresh(existing, tool)) {
-                        // Throwing from compute preserves the existing binding and metadata.
-                        throw new IllegalStateException(
-                                duplicateRegistrationMessage(toolName, existing, tool, registered));
+                    if (existing != null && mode != RegistrationMode.REPLACE) {
+                        if (existing != tool && !isIdempotentRefresh(existing, tool)) {
+                            throw new IllegalStateException(
+                                    duplicateRegistrationMessage(
+                                            toolName, existing, tool, registered));
+                        }
+                        if (mode == RegistrationMode.KEEP_SAME_SOURCE) {
+                            return existingRegistration;
+                        }
                     }
                     updateGroups.run();
                     return registered;
@@ -96,23 +106,28 @@ class ToolRegistry {
     /**
      * Register a tool with its metadata, failing fast on a name already bound to a different tool.
      *
-     * @see #registerTool(String, AgentTool, RegisteredToolFunction, boolean, Runnable)
+     * @see #registerTool(String, AgentTool, RegisteredToolFunction, RegistrationMode, Runnable)
      */
     void registerTool(
             String toolName,
             AgentTool tool,
             RegisteredToolFunction registered,
             boolean allowReplaceExisting) {
-        registerTool(toolName, tool, registered, allowReplaceExisting, () -> {});
+        registerTool(
+                toolName,
+                tool,
+                registered,
+                allowReplaceExisting ? RegistrationMode.REPLACE : RegistrationMode.REFRESH,
+                () -> {});
     }
 
     /**
      * Register a tool with its metadata, failing fast on a name already bound to a different tool.
      *
-     * @see #registerTool(String, AgentTool, RegisteredToolFunction, boolean, Runnable)
+     * @see #registerTool(String, AgentTool, RegisteredToolFunction, RegistrationMode, Runnable)
      */
     void registerTool(String toolName, AgentTool tool, RegisteredToolFunction registered) {
-        registerTool(toolName, tool, registered, false, () -> {});
+        registerTool(toolName, tool, registered, false);
     }
 
     /** Identifies both tools and the supported conflict-resolution options. */
@@ -230,7 +245,7 @@ class ToolRegistry {
      *
      * @param toolName Tool name to remove
      */
-    void removeTool(String toolName) {
+    synchronized void removeTool(String toolName) {
         if (toolName == null || toolName.isBlank()) {
             throw new IllegalArgumentException("Tool name cannot be null or blank");
         }
@@ -253,7 +268,7 @@ class ToolRegistry {
     }
 
     /** Runs binding cleanup before another registration can reuse the name. */
-    boolean removeToolIfSame(String toolName, AgentTool expected, Runnable cleanup) {
+    synchronized boolean removeToolIfSame(String toolName, AgentTool expected, Runnable cleanup) {
         AtomicBoolean removed = new AtomicBoolean(false);
         registeredTools.computeIfPresent(
                 toolName,

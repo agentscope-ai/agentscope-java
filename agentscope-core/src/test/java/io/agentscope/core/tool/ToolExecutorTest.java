@@ -17,6 +17,7 @@ package io.agentscope.core.tool;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.core.agent.CapabilitySurface;
@@ -36,6 +37,7 @@ import java.time.Duration;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 import java.util.stream.Collectors;
@@ -43,6 +45,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import reactor.core.publisher.Mono;
 
 /**
@@ -118,43 +122,127 @@ class ToolExecutorTest {
                 "\"HelloWorld\"", extractFirstText(concatResponse), "Concat tool result mismatch");
     }
 
-    @Test
-    void parallelBatchKeepsTheRegistrationUsedForGrouping() {
-        class VersionedTool extends ToolBase {
-            private final String version;
+    private static class VersionedTool extends ToolBase {
+        private final String version;
+        private final AtomicInteger calls = new AtomicInteger();
 
-            VersionedTool(String version, boolean safe) {
-                super(
-                        ToolBase.builder()
-                                .name("version")
-                                .description("Return version")
-                                .inputSchema(Map.of("type", "object"))
-                                .concurrencySafe(safe));
-                this.version = version;
-            }
-
-            @Override
-            public Mono<ToolResultBlock> callAsync(ToolCallParam param) {
-                return Mono.just(ToolResultBlock.text(version));
-            }
+        VersionedTool(String name, String version, boolean safe) {
+            super(
+                    ToolBase.builder()
+                            .name(name)
+                            .description("Return version")
+                            .inputSchema(Map.of("type", "object"))
+                            .concurrencySafe(safe));
+            this.version = version;
         }
 
-        toolkit.registerAgentTool(new VersionedTool("original", true));
-        var calls =
-                List.of(
-                        ToolUseBlock.builder().id("one").name("version").content("{}").build(),
-                        ToolUseBlock.builder().id("two").name("version").content("{}").build());
+        @Override
+        public Mono<ToolResultBlock> callAsync(ToolCallParam param) {
+            calls.incrementAndGet();
+            return Mono.just(ToolResultBlock.text(version));
+        }
+    }
+
+    private static ToolUseBlock call(String id, String name) {
+        return ToolUseBlock.builder().id(id).name(name).content("{}").build();
+    }
+
+    @Test
+    void parallelBatchResolvesRegistrationsOnEachSubscription() {
+        toolkit.registerAgentTool(new VersionedTool("version", "original", true));
+        var calls = List.of(call("one", "version"), call("two", "version"));
         var batch = toolkit.callTools(calls, null, null, grantRc());
-        toolkit.replaceAgentTool(new VersionedTool("replacement", false));
 
         assertEquals(
                 List.of("original", "original"),
                 batch.block(TIMEOUT).stream().map(this::extractFirstText).toList());
+        toolkit.replaceAgentTool(new VersionedTool("version", "replacement", false));
         assertEquals(
                 List.of("replacement", "replacement"),
-                toolkit.callTools(calls, null, null, grantRc()).block(TIMEOUT).stream()
-                        .map(this::extractFirstText)
-                        .toList());
+                batch.block(TIMEOUT).stream().map(this::extractFirstText).toList());
+    }
+
+    @Test
+    void queuedCallUsesCurrentGroupMembership() {
+        var original = new VersionedTool("version", "original", true);
+        toolkit.registerAgentTool(original);
+        toolkit.createToolGroup("selected", "Selected tools", true);
+        toolkit.createToolGroup("other", "Other tools", true);
+        toolkit.addToolToGroup("selected", "version");
+        toolkit.addToolToGroup("other", "version");
+        var rc = RuntimeContext.empty();
+        rc.put(
+                CapabilitySurface.class,
+                new CapabilitySurface(null, Set.of("selected"), Set.of("first")));
+
+        var results =
+                runQueuedBatch(
+                        List.of(call("one", "first"), call("two", "version")),
+                        rc,
+                        () -> toolkit.removeToolGroups(List.of("selected")));
+
+        assertSame(original, toolkit.getTool("version"));
+        assertNotFound(results.get(1), "two", "version");
+        assertEquals(0, original.calls.get());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void queuedCallsDoNotRunRemovedOrReplacedRegistrations(boolean parallel) {
+        toolkit = new Toolkit(ToolkitConfig.builder().parallel(parallel).build());
+        var removed = new VersionedTool("removed", "removed", true);
+        var original = new VersionedTool("version", "original", true);
+        var replacement = new VersionedTool("version", "replacement", false);
+        toolkit.registerAgentTool(removed);
+        toolkit.registerAgentTool(original);
+        toolkit.createToolGroup("temporary", "Temporary tools", true);
+        toolkit.addToolToGroup("temporary", "removed");
+
+        var results =
+                runQueuedBatch(
+                        List.of(
+                                call("one", "first"),
+                                call("two", "removed"),
+                                call("three", "version")),
+                        grantRc(),
+                        () -> {
+                            toolkit.removeToolGroups(List.of("temporary"));
+                            toolkit.replaceAgentTool(replacement);
+                        });
+
+        assertNotFound(results.get(1), "two", "removed");
+        assertNotFound(results.get(2), "three", "version");
+        assertEquals(0, removed.calls.get());
+        assertEquals(0, original.calls.get());
+        assertEquals(0, replacement.calls.get());
+    }
+
+    private List<ToolResultBlock> runQueuedBatch(
+            List<ToolUseBlock> calls, RuntimeContext rc, Runnable afterFirst) {
+        // A non-concurrent first call finishes before the executor subscribes to the next chunk.
+        toolkit.registerAgentTool(new VersionedTool("first", "done", false));
+        var callback =
+                new ToolExecutionCallback() {
+                    @Override
+                    public void onResult(ToolUseBlock call, ToolResultBlock result) {
+                        if (call.getName().equals("first")) {
+                            afterFirst.run();
+                        }
+                    }
+                };
+        var results =
+                toolkit.callToolsWithCallback(calls, null, null, rc, null, callback).block(TIMEOUT);
+        assertNotNull(results);
+        assertEquals(calls.size(), results.size());
+        assertEquals("done", extractFirstText(results.get(0)));
+        return results;
+    }
+
+    private static void assertNotFound(ToolResultBlock result, String id, String name) {
+        assertEquals(id, result.getId());
+        assertEquals(name, result.getName());
+        assertEquals(ToolResultState.ERROR, result.getState());
+        assertEquals(ToolErrorMetadata.of(ToolErrorKind.NOT_FOUND, name), result.getMetadata());
     }
 
     @Test

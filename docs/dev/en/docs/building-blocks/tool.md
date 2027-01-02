@@ -329,6 +329,8 @@ Interceptors compose as an onion ordered by `order()` (higher runs outermost). F
 
 `Toolkit.copy()` and `ReActAgent` builds preserve registration interceptors, including those attached to the built-in `reset_equipped_tools` tool. Replacing a tool with `replaceAgentTool(...)` starts a new registration and does not inherit the previous registration's interceptors.
 
+Tool batches select registrations on each subscription. In parallel mode, these registrations also determine which calls can run concurrently. A queued call checks the current groups at dispatch. If its registration was removed or replaced, the call returns `NOT_FOUND` without invoking either tool. This does not cancel calls that have already started.
+
 An interceptor can also wrap the `ToolEmitter` the tool receives through `wrapEmitter(invocation, emitter)`. Progress chunks emitted through the returned emitter reach `ToolProgressEvent` subscribers and `onActingChunk` hooks only after the wrapper forwards them, so they can be inspected, rewritten, or dropped per tool:
 
 ```java

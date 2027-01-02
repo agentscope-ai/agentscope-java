@@ -39,6 +39,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.function.BiConsumer;
 import java.util.function.Function;
@@ -217,17 +218,14 @@ class ToolExecutor {
      * @return the denial result, or {@code null} when the call proceeds
      */
     private Mono<ToolResultBlock> requireToolGranted(
-            ToolCallParam param, AgentTool tool, boolean fromRequestConfig) {
-        if (fromRequestConfig) {
-            return null;
-        }
+            ToolCallParam param, AgentTool tool, Set<String> groups) {
         RuntimeContext gateRc = param.getRuntimeContext();
         CapabilitySurface surface = gateRc != null ? gateRc.get(CapabilitySurface.class) : null;
         if (surface == null) {
             surface = CapabilitySurface.ALLOW_ALL;
         }
         String toolName = param.getToolUseBlock().getName();
-        if (surface.allowsTool(tool, groupManager.getGroupsOfTool(toolName))) {
+        if (surface.allowsTool(tool, groups)) {
             return null;
         }
         logger.warn(
@@ -289,28 +287,35 @@ class ToolExecutor {
 
         AgentTool tool = resolved.tool();
         RegisteredToolFunction registered = resolved.registration();
-        boolean fromRequestConfig = registered == null;
-        Mono<ToolResultBlock> denial = requireToolGranted(param, tool, fromRequestConfig);
-        if (denial != null) {
-            return denial;
-        }
-
-        // Check tool activation. This gate only applies to backend tools: an external tool injected
-        // via the request config is ungrouped and always callable, so a same-named-but-inactive
-        // backend tool must not reject it (the model was shown the external override and the call
-        // must be honoured). The activation gate is orthogonal to the grant gate above: both must
-        // pass for a backend tool.
-        if (!fromRequestConfig
-                && !groupManager.isActiveTool(toolCall.getName(), resolveActiveGroups(param))) {
-            String errorMsg =
-                    String.format(
-                            "Unauthorized tool call: '%s' is not available", toolCall.getName());
-            logger.warn(errorMsg);
-            return Mono.just(
-                    ToolResultBlock.error(errorMsg)
-                            .withMetadata(
-                                    ToolErrorMetadata.of(
-                                            ToolErrorKind.PERMISSION_DENIED, toolCall.getName())));
+        // Request-scoped external tools are independent of the backend registry and its groups.
+        if (registered != null) {
+            Set<String> groups;
+            boolean active;
+            Collection<String> activeGroups = resolveActiveGroups(param);
+            synchronized (toolRegistry) {
+                if (toolRegistry.getRegisteredTool(toolCall.getName()) != registered) {
+                    return Mono.just(toolNotFound(toolCall.getName()));
+                }
+                groups = groupManager.getGroupsOfTool(toolCall.getName());
+                active = groupManager.hasActiveGroup(groups, activeGroups);
+            }
+            Mono<ToolResultBlock> denial = requireToolGranted(param, tool, groups);
+            if (denial != null) {
+                return denial;
+            }
+            if (!active) {
+                String errorMsg =
+                        String.format(
+                                "Unauthorized tool call: '%s' is not available",
+                                toolCall.getName());
+                logger.warn(errorMsg);
+                return Mono.just(
+                        ToolResultBlock.error(errorMsg)
+                                .withMetadata(
+                                        ToolErrorMetadata.of(
+                                                ToolErrorKind.PERMISSION_DENIED,
+                                                toolCall.getName())));
+            }
         }
 
         // Validate input against schema. Resolve the effective arguments the same way the
@@ -747,12 +752,32 @@ class ToolExecutor {
 
         logger.debug("Executing {} tool calls (parallel={})", toolCalls.size(), parallel);
 
-        // Partition parallel calls using the exact registration that will execute, even if the
-        // registry changes before subscription. Sequential calls need no advance lookup.
+        List<ToolUseBlock> calls = List.copyOf(toolCalls);
+        return Mono.defer(
+                () ->
+                        executeBatch(
+                                calls,
+                                parallel,
+                                executionConfig,
+                                agent,
+                                agentRuntimeContext,
+                                requestConfig,
+                                executionCallback));
+    }
+
+    private Mono<List<ToolResultBlock>> executeBatch(
+            List<ToolUseBlock> toolCalls,
+            boolean parallel,
+            ExecutionConfig executionConfig,
+            Agent agent,
+            RuntimeContext agentRuntimeContext,
+            ToolRequestConfig requestConfig,
+            ToolExecutionCallback executionCallback) {
+        // A queued call must never run a replacement under its predecessor's concurrency policy.
         List<Flux<ToolResultBlock>> chunks = new ArrayList<>();
         List<Mono<ToolResultBlock>> safeBatch = new ArrayList<>();
         for (ToolUseBlock toolCall : toolCalls) {
-            ResolvedTool resolved = parallel ? resolveBinding(toolCall, requestConfig) : null;
+            ResolvedTool resolved = resolveBinding(toolCall, requestConfig);
             ToolCallParam param =
                     ToolCallParam.builder()
                             .toolUseBlock(toolCall)
@@ -761,12 +786,7 @@ class ToolExecutor {
                             .build();
             Mono<ToolResultBlock> mono =
                     executeWithInfrastructure(
-                            param,
-                            executionConfig,
-                            parallel
-                                    ? () -> resolved
-                                    : () -> resolveBinding(toolCall, requestConfig),
-                            executionCallback);
+                            param, executionConfig, () -> resolved, executionCallback);
             // Notify once per call, outside the retry wrapper.
             if (executionCallback != null) {
                 mono =
@@ -833,12 +853,13 @@ class ToolExecutor {
                         param,
                         () -> {
                             ResolvedTool resolved = binding.get();
+                            Mono<ToolResultBlock> dispatch =
+                                    Mono.defer(
+                                            () ->
+                                                    executeUnobserved(
+                                                            param, resolved, executionCallback));
                             return applyTimeout(
-                                    applyScheduling(
-                                            executeUnobserved(param, resolved, executionCallback)),
-                                    executionConfig,
-                                    toolCall,
-                                    resolved);
+                                    applyScheduling(dispatch), executionConfig, toolCall, resolved);
                         });
 
         // Every retry receives a separate observed attempt.

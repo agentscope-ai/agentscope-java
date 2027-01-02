@@ -27,6 +27,7 @@ import io.agentscope.core.agent.test.MockModel;
 import io.agentscope.core.event.AgentEvent;
 import io.agentscope.core.event.ToolProgressEvent;
 import io.agentscope.core.event.ToolResultTextDeltaEvent;
+import io.agentscope.core.hook.Hook;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolResultState;
@@ -695,6 +696,38 @@ class PerToolInterceptorTest {
         callTool(copy, "c1", "alpha");
 
         assertEquals(List.of("registration", "tool"), trace);
+    }
+
+    @Test
+    void hookBuildPreservesSameSourceRegistrationMetadata() {
+        Toolkit source = new Toolkit();
+        StreamingTools reflective = new StreamingTools();
+        TextTool direct = new TextTool("label", "ok", List.of());
+        List<String> calls = new ArrayList<>();
+        source.registration()
+                .tool(reflective)
+                .presetParameters(Map.of("stream_task", Map.of("input", "preset")))
+                .interceptor(new OrderInterceptor("reflective", calls, 1))
+                .apply();
+        source.registration()
+                .agentTool(direct)
+                .interceptor(new OrderInterceptor("direct", calls, 1))
+                .apply();
+        Hook hook = mock(Hook.class);
+        when(hook.tools()).thenReturn(List.of(reflective, direct));
+
+        try (ReActAgent agent =
+                ReActAgent.builder()
+                        .name("test")
+                        .model(new MockModel("done"))
+                        .toolkit(source)
+                        .hook(hook)
+                        .build()) {
+            Toolkit built = agent.getToolkit();
+            assertEquals("final:preset", textOf(callTool(built, streamCall("c1"))));
+            assertEquals("ok", textOf(callTool(built, "c2", "label")));
+            assertEquals(List.of("reflective", "direct"), calls);
+        }
     }
 
     @Test

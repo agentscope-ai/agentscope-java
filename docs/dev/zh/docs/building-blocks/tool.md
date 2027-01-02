@@ -329,6 +329,8 @@ public class TenantAwareTool extends ToolBase {
 
 调用 `Toolkit.copy()` 或构建 `ReActAgent` 时，工具的注册级拦截器会保留下来，包括内置工具 `reset_equipped_tools` 的注册级拦截器。使用 `replaceAgentTool(...)` 替换工具则是一次新的注册，不会继承之前的注册级拦截器。
 
+工具批次在每次订阅时选择工具注册。并行模式下，这些注册也决定哪些调用可以并发执行。排队的调用在派发时检查当前分组；如果原注册已被移除或替换，调用返回 `NOT_FOUND`，既不执行原工具，也不执行替换工具。已经开始的调用不会因此取消。
+
 拦截器还可以通过 `wrapEmitter(invocation, emitter)` 包裹工具收到的 `ToolEmitter`。工具通过返回的 emitter 发出的进度分片，只有经包装器转发后才会到达 `ToolProgressEvent` 订阅者与 `onActingChunk` hook，因此可以按工具查看、改写或丢弃这些分片：
 
 ```java
