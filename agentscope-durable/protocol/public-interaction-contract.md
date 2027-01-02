@@ -130,11 +130,13 @@ STEER_QUEUED 使用输入版本，其他控制为 0。Java 方法隐藏这些内
 除 CANCEL 及原请求重试外，终态/取消中的控制返回 CONFLICT。重复审批的新 requestId 也被拒绝，
 直到原响应被合法撤回。用户响应不能覆盖自动 Worker 结果。普通客户端无需拼接内部信号 key；
 Control.requestId 同时是 signalId，Interaction.id 是响应目标，Interaction.requestId 标识原生请求。
-在同一 Turn 内，用 `Interaction.key` 与 `signal.accepted.data.key` 匹配响应和交互。
-即使已有记录保存的是较长的字面键，快照、重放和实时事件也会提供同一个不透明键。
-撤回响应后，仍用原交互 `id` 和新的控制 `requestId` 重新作答。
+AgentScope 记录工具交互时，在 `Interaction.requestId` 中保留提供方的调用 ID；若字面等待键
+会超过 256 个 UTF-16 码元，则写入紧凑键。同一工具调用获批后，请求人工结果的交互有独立的
+`id` 和等待键。在同一 Turn 内，用 `Interaction.key` 与 `signal.accepted.data.key` 匹配响应和交互。
+快照、重放和实时事件提供同一个不透明键。撤回尚未应用的响应后，仍用原交互 `id` 和新的控制
+`requestId` 重新作答。
 
-匹配到相同的键或重放到审批回执，不代表当前交互已作答。重新连接后读取
+仅凭匹配到的键或重放的审批回执，无法判断当前哪些交互可以作答。重新连接后读取
 `turn.answerableInteractions()`。若 `external_execution` 交互仍在等待人工结果，
 用该交互的 `id`、新的控制 `requestId` 和工具结果调用 `turn.respondTool`。
 重试这次结果提交时复用同一个控制 `requestId`。
