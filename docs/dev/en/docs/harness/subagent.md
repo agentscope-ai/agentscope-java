@@ -108,6 +108,23 @@ behavior. Remote agents and custom factories configure recovery themselves.
 
 Automatically built local children also inherit the parent's `disableWebTools()` setting. Both the default factory and the declaration-aware factory apply it, including for `general-purpose`, so delegating a task does not restore web tools disabled on the parent. If the task needs web access, resolve that restriction in the authorized parent configuration instead of using a child as a workaround.
 
+### Custom factories with instance identity
+
+Use `HarnessAgent.Builder#subagentSpawnFactory` when a local custom factory needs the
+identity of the specific subagent it is creating:
+
+```java
+builder.subagentSpawnFactory(
+        declaration,
+        parent -> createWorker(parent),
+        spawn -> createWorkerForInstance(spawn.parentRuntimeContext(), spawn.sessionId()));
+```
+
+The spawn context exposes the agent ID, agent key, child session ID, normalized label
+(if supplied), and spawn depth. When a persisted entry is restored, the factory receives
+the same instance identity. The parent-only fallback handles callers that materialize
+agents without a spawn identity. Existing factory registrations continue to work.
+
 ### Built-in `general-purpose`
 
 No spec file needed; always available. Its role is "generic fallback" — it mirrors the parent's capability (same model, tools, skills) and shares the parent's workspace. Useful when the parent wants to isolate context for a sub-task without writing a dedicated spec.

@@ -50,6 +50,7 @@ import io.agentscope.harness.agent.subagent.DefaultAgentManager;
 import io.agentscope.harness.agent.subagent.RemoteAskPolicy;
 import io.agentscope.harness.agent.subagent.SubagentDeclaration;
 import io.agentscope.harness.agent.subagent.SubagentExecution;
+import io.agentscope.harness.agent.subagent.SubagentSpawnContext;
 import io.agentscope.harness.agent.subagent.protocol.RemoteConfirmDecision;
 import io.agentscope.harness.agent.subagent.protocol.RemoteEventCodec;
 import io.agentscope.harness.agent.subagent.protocol.RemotePendingConfirm;
@@ -581,7 +582,17 @@ public class AgentSpawnTool implements AutoCloseable {
                                 declOpt);
                     }
                 }
-                Optional<Agent> agentOpt = manager.createAgentIfPresent(agentId, runtimeContext);
+                Optional<Agent> agentOpt =
+                        manager.createSpawnedAgentIfPresent(
+                                spawnContext(
+                                        runtimeContext,
+                                        new SpawnEntry(
+                                                key,
+                                                agentId,
+                                                sessionId,
+                                                canonLabel,
+                                                nextDepth,
+                                                reusable)));
                 if (agentOpt.isEmpty()) {
                     if (lowerLabel != null) {
                         synchronized (registry) {
@@ -1770,6 +1781,16 @@ public class AgentSpawnTool implements AutoCloseable {
         return null;
     }
 
+    private static SubagentSpawnContext spawnContext(RuntimeContext parentRc, SpawnEntry entry) {
+        return new SubagentSpawnContext(
+                parentRc != null ? parentRc : RuntimeContext.empty(),
+                entry.agentId(),
+                entry.key(),
+                entry.sessionId(),
+                entry.label(),
+                entry.depth());
+    }
+
     private ManagedAgent tryRestoreFromState(
             AgentState parentState, String key, RuntimeContext runtimeContext) {
         if (!isParentStateOwner(parentState, runtimeContext)) {
@@ -1783,7 +1804,8 @@ public class AgentSpawnTool implements AutoCloseable {
             return null;
         }
         Optional<Agent> agentOpt =
-                managerFor(runtimeContext).createAgentIfPresent(entry.agentId(), runtimeContext);
+                managerFor(runtimeContext)
+                        .createSpawnedAgentIfPresent(spawnContext(runtimeContext, entry));
         if (agentOpt.isEmpty()) {
             return null;
         }

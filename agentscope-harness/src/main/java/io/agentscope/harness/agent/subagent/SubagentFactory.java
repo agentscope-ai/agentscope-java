@@ -45,4 +45,31 @@ public interface SubagentFactory {
      *     {@link RuntimeContext#empty()} when caller has no scope
      */
     Agent create(RuntimeContext parentRc);
+
+    /** Builds an instance for a spawn or restore, defaulting to the parent-only factory. */
+    default Agent createForSpawn(SubagentSpawnContext context) {
+        return create(context.parentRuntimeContext());
+    }
+
+    /**
+     * Adapts an instance-aware factory with a separate fallback for callers that have no spawn
+     * identity, such as gateway materialization.
+     */
+    static SubagentFactory withSpawnContext(
+            SubagentFactory fallback,
+            java.util.function.Function<SubagentSpawnContext, Agent> spawnFactory) {
+        java.util.Objects.requireNonNull(fallback, "fallback");
+        java.util.Objects.requireNonNull(spawnFactory, "spawnFactory");
+        return new SubagentFactory() {
+            @Override
+            public Agent create(RuntimeContext parentRc) {
+                return fallback.create(parentRc);
+            }
+
+            @Override
+            public Agent createForSpawn(SubagentSpawnContext context) {
+                return spawnFactory.apply(context);
+            }
+        };
+    }
 }
