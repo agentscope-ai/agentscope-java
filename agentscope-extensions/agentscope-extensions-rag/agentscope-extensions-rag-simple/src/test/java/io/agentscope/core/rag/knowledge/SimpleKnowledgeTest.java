@@ -20,15 +20,18 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.agentscope.core.embedding.CachingEmbeddingModel;
 import io.agentscope.core.embedding.EmbeddingModel;
 import io.agentscope.core.embedding.EmbeddingResponse;
 import io.agentscope.core.embedding.EmbeddingUsage;
+import io.agentscope.core.embedding.FileEmbeddingCache;
 import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.rag.model.Document;
 import io.agentscope.core.rag.model.DocumentMetadata;
 import io.agentscope.core.rag.model.RetrieveConfig;
 import io.agentscope.core.rag.store.InMemoryStore;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -38,6 +41,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import reactor.core.publisher.Mono;
 import reactor.test.StepVerifier;
 
@@ -152,6 +156,40 @@ class SimpleKnowledgeTest {
 
         assertEquals(1, observedUsages.size());
         assertEquals(TEST_USAGE, observedUsages.get(0));
+    }
+
+    @Test
+    @DisplayName("Should report a cache hit without billing the document twice")
+    void testCachedUsageAcrossIngestionAndRetrieval(@TempDir Path directory) {
+        List<EmbeddingUsage> observed = new ArrayList<>();
+        embeddingModel.setUsage(TEST_USAGE);
+        SimpleKnowledge kb =
+                SimpleKnowledge.builder()
+                        .embeddingModel(
+                                new CachingEmbeddingModel(
+                                        embeddingModel,
+                                        new FileEmbeddingCache(directory),
+                                        Map.of()))
+                        .embeddingStore(vectorStore)
+                        .usageListener(observed::add)
+                        .build();
+        Document doc = createDocument("doc1", "Machine learning");
+        StepVerifier.create(kb.addDocuments(List.of(doc))).verifyComplete();
+        RetrieveConfig config = RetrieveConfig.builder().limit(1).scoreThreshold(0.0).build();
+        StepVerifier.create(kb.retrieve("Machine learning", config))
+                .assertNext(
+                        results -> {
+                            assertEquals(1, results.size());
+                            assertEquals(doc.getId(), results.get(0).getId());
+                        })
+                .verifyComplete();
+
+        assertEquals(2, observed.size());
+        assertEquals(TEST_USAGE, observed.get(0));
+        assertTrue(observed.get(1).isCacheHit());
+        assertEquals(
+                TEST_USAGE.getTotalTokens(),
+                observed.stream().mapToInt(EmbeddingUsage::getTotalTokens).sum());
     }
 
     @Test

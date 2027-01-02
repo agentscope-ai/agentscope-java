@@ -19,6 +19,8 @@ import com.alibaba.dashscope.embeddings.TextEmbedding;
 import com.alibaba.dashscope.embeddings.TextEmbeddingParam;
 import com.alibaba.dashscope.embeddings.TextEmbeddingResult;
 import com.alibaba.dashscope.embeddings.TextEmbeddingResultItem;
+import com.alibaba.dashscope.utils.Constants;
+import io.agentscope.core.embedding.EmbeddingCacheIdentity;
 import io.agentscope.core.embedding.EmbeddingException;
 import io.agentscope.core.embedding.EmbeddingModel;
 import io.agentscope.core.embedding.EmbeddingResponse;
@@ -30,6 +32,7 @@ import io.agentscope.core.model.ExecutionConfig;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import reactor.core.publisher.Mono;
@@ -46,7 +49,7 @@ import reactor.core.scheduler.Schedulers;
  *
  * <p>Supports timeout and retry configuration through ExecutionConfig.
  */
-public class DashScopeTextEmbedding implements EmbeddingModel {
+public class DashScopeTextEmbedding implements EmbeddingModel, EmbeddingCacheIdentity {
 
     private static final Logger log = LoggerFactory.getLogger(DashScopeTextEmbedding.class);
 
@@ -242,6 +245,12 @@ public class DashScopeTextEmbedding implements EmbeddingModel {
     @Override
     public int getDimensions() {
         return dimensions;
+    }
+
+    @Override
+    public Map<String, String> cacheParameters() {
+        String endpoint = baseUrl != null ? baseUrl : Constants.baseHttpApiUrl;
+        return EmbeddingCacheIdentity.forEndpoint(endpoint);
     }
 
     /**
