@@ -24,9 +24,12 @@ import io.agentscope.core.event.ToolResultDataDeltaEvent;
 import io.agentscope.core.event.ToolResultEndEvent;
 import io.agentscope.core.event.ToolResultStartEvent;
 import io.agentscope.core.event.ToolResultTextDeltaEvent;
+import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.Msg;
+import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolErrorMetadata;
+import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolResultState;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.message.UserMessage;
@@ -97,9 +100,14 @@ import reactor.core.publisher.Mono;
  * <p><b>Reset.</b> Counters are reset after admission of every agent call (a new user turn), on a
  * successful result for the same call (or matching scope when arguments are unavailable), and
  * when the call finishes; per-session state is bounded
- * to {@value #MAX_TRACKED_SESSIONS} sessions and evicted least-recently-used first.
+ * to {@value #MAX_TRACKED_SESSIONS} sessions and evicted least-recently-used first. A host that
+ * splits one user turn over several agent calls sets {@link #TURN_INPUT_CONTEXT_KEY}, and the
+ * counters are then rebuilt from the turn's tool results instead of starting empty.
  */
 public class RepeatedFailureGuard implements HarnessRuntimeMiddleware {
+
+    /** ID of the message that opened the current user turn, when that turn spans agent calls. */
+    public static final String TURN_INPUT_CONTEXT_KEY = "agentscope.repeatedFailure.turnInput";
 
     private static final Logger log = LoggerFactory.getLogger(RepeatedFailureGuard.class);
     private static final ObjectMapper JSON =
@@ -193,6 +201,9 @@ public class RepeatedFailureGuard implements HarnessRuntimeMiddleware {
             state.reset();
             state.owner = invocationToken(ctx);
             state.input = new AgentInput(inputMessages);
+            if (ctx != null && ctx.get(TURN_INPUT_CONTEXT_KEY) instanceof String turnInput) {
+                state.restore(turnInput, agentState.getContext(), inputMessages);
+            }
         }
     }
 
@@ -338,6 +349,33 @@ public class RepeatedFailureGuard implements HarnessRuntimeMiddleware {
             repetitionsSinceReminder.clear();
             interventions = 0;
             pending = null;
+        }
+
+        /** Replays the turn's earlier results, and the reminders they already caused. */
+        void restore(String turnInput, List<Msg> context, List<Msg> inputMessages) {
+            List<Msg> messages = new ArrayList<>(context);
+            messages.addAll(inputMessages);
+            boolean inTurn = false;
+            for (Msg message : messages) {
+                if (!inTurn) {
+                    inTurn = turnInput.equals(message.getId());
+                    continue;
+                }
+                if (message.getRole() == MsgRole.ASSISTANT) {
+                    // The request behind this reply consumed any reminder pending at that point.
+                    takeReminder();
+                }
+                for (ContentBlock block : message.getContent()) {
+                    if (block instanceof ToolUseBlock use && !use.isServerTool()) {
+                        calls.put(use.getId(), new CallObservation(use));
+                    } else if (block instanceof ToolResultBlock result && !result.isSuspended()) {
+                        CallObservation call = calls.remove(result.getId());
+                        if (call != null) {
+                            observe(call.complete(result), call);
+                        }
+                    }
+                }
+            }
         }
 
         void observe(ToolResultEndEvent event, CallObservation call) {
@@ -586,6 +624,22 @@ public class RepeatedFailureGuard implements HarnessRuntimeMiddleware {
             output.update((byte) 0xff);
             valid &= hashJson(data, output);
             output.update((byte) 0xff);
+        }
+
+        /** Digests a stored result the way its live event stream would have been. */
+        ToolResultEndEvent complete(ToolResultBlock result) {
+            for (ContentBlock block : result.getOutput()) {
+                if (block instanceof TextBlock text) {
+                    text(text.getText());
+                } else {
+                    data(block);
+                }
+            }
+            ToolResultEndEvent end =
+                    new ToolResultEndEvent(
+                            null, result.getId(), result.getName(), result.completedState());
+            end.withMetadata(result.getMetadata());
+            return end;
         }
     }
 

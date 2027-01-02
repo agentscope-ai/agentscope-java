@@ -4673,6 +4673,115 @@ class AgentScopeAdapterTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void repeatedRoutedCallsAreRemindedAcrossSuspensionsWithinOneTurn(boolean error) {
+        var binding =
+                new ToolBinding(
+                        "lookup",
+                        "1",
+                        "hands",
+                        DurableJson.value(
+                                Map.of(
+                                        "name",
+                                        "lookup",
+                                        "description",
+                                        "Look up",
+                                        "parameters",
+                                        Map.of("type", "object"))),
+                        DurableJson.value(Map.of("server", Map.of("readOnly", true))));
+        var requests = new ArrayList<List<Msg>>();
+        var model = mock(Model.class);
+        doReturn("fixture").when(model).getModelName();
+        doAnswer(
+                invocation -> {
+                    requests.add(List.copyOf(invocation.getArgument(0)));
+                    int request = requests.size();
+                    // Six calls in the first turn, two in the second.
+                    boolean done = request == 7 || request == 10;
+                    return Flux.just(
+                            ChatResponse.builder()
+                                    .content(
+                                            List.of(
+                                                    done
+                                                            ? TextBlock.builder()
+                                                                    .text("done")
+                                                                    .build()
+                                                            : ToolUseBlock.builder()
+                                                                    .id("call-" + request)
+                                                                    .name("lookup")
+                                                                    .input(Map.of())
+                                                                    .build()))
+                                    .build());
+                })
+                .when(model)
+                .stream(any(), any(), any());
+        var adapter =
+                AgentScopeAdapter.forHarness(
+                        invocation ->
+                                HarnessAgent.builder()
+                                        .name("harness")
+                                        .stateStore(new InMemoryAgentStateStore())
+                                        .model(model)
+                                        .workspace(directory.resolve("workspace"))
+                                        .abstractFilesystem(
+                                                new RemoteFilesystem(
+                                                        invocation.workspace(),
+                                                        List.of("workspace"))),
+                        List.of(binding));
+        var executor = mock(Executor.class);
+        doReturn(new Executor.Capabilities(true, true, true)).when(executor).capabilities();
+        doAnswer(
+                        invocation -> {
+                            ExecutionRequest request = invocation.getArgument(0);
+                            return new ExecutionResult(
+                                    ExecutionState.SUCCEEDED,
+                                    request.executionId(),
+                                    DurableJson.value(
+                                            Map.of(
+                                                    "format",
+                                                    "mcp.result.v1",
+                                                    "result",
+                                                    Map.of(
+                                                            "isError",
+                                                            error,
+                                                            "content",
+                                                            List.of(
+                                                                    Map.of(
+                                                                            "type",
+                                                                            "text",
+                                                                            "text",
+                                                                            "same data"))))),
+                                    null);
+                        })
+                .when(executor)
+                .startExecution(any());
+        var thread = new ThreadKey(key, "main");
+        try (var backend = LocalBackend.open(directory.resolve("repeated"));
+                var runtime =
+                        DurableRuntime.builder()
+                                .backend(backend)
+                                .harness("agent", "v1", adapter)
+                                .executor("hands", executor)
+                                .build()) {
+            var session = runtime.createSession(key, "agent");
+            for (var input : List.of("first", "second")) {
+                var turn = session.submit(input, "look it up");
+                for (int i = 0; i < 50 && !turn.status().status().terminal(); i++)
+                    runtime.tick(thread);
+                assertNull(runtime.lastFailure(thread));
+                assertEquals(TurnStatus.SUCCEEDED, turn.status().status());
+            }
+        }
+        var reminded = new ArrayList<Integer>();
+        for (int i = 0; i < requests.size(); i++)
+            if (requests.get(i).stream()
+                    .anyMatch(m -> "repeated_failure".equals(m.getMetadata().get("reminderKind"))))
+                reminded.add(i + 1);
+        assertEquals(10, requests.size());
+        assertEquals(List.of(4, 7), reminded);
+    }
+
     @Test
     void confirmationIsDurableAndDoesNotBypassNativePermissions() throws Exception {
         var backend =
