@@ -137,7 +137,7 @@ Events are the streaming counterpart of messages. While the agent runs, it emits
 
 ### Event lifecycle
 
-Every event carries `getReplyId()`, tying it to the message being assembled. Within a reply, `getBlockId()` or `getToolCallId()` acts as a correlation key for events that belong to the same content-block lifecycle. Events follow a **start → delta → end** pattern:
+A successful ReAct invocation can span several model calls and tool executions. Within each phase, content blocks follow a **start → delta → end** pattern.
 
 ```mermaid
 sequenceDiagram
@@ -181,10 +181,11 @@ sequenceDiagram
         end
     end
 
+    Agent->>Client: AgentResultEvent (Msg)
     Agent->>Client: AgentEndEvent
 ```
 
-All events in one reply share the same `replyId`. Within a reply, `blockId` ties text/thinking/data block events together; `toolCallId` ties tool calls and tool results. A `blockId` is scoped to its `replyId` and does not have to be a globally unique generated ID. When a block type can have at most one lifecycle within a reply, an implementation may use a stable type key, such as a fixed key for the text block.
+Group text and thinking fragments by source, block type, `replyId` and `blockId`. A later model call can reuse a block ID under a different reply ID. Match tool calls and their results by source and `toolCallId`, since tool execution can have a different `replyId` from the model call.
 
 When a model does not provide an ID for an accumulated tool call, ReAct generates one and reuses it for that call's argument fragments and execution result. Use the ID as an opaque correlation key.
 
@@ -200,7 +201,7 @@ All events extend `AgentEvent` (`io.agentscope.core.event`), which exposes the c
 | `getSource()` | `String` | Source path identifying the originating agent. `null` for top-level agent events; a slash-separated path (e.g. `"main/researcher"`) for events forwarded from a subagent |
 | `getMetadata()` | `Map<String, Object>` | Optional key/value bag. Remote subagent forwards also set `taskId` (`AgentEvent.METADATA_TASK_ID`) to the harness / Agent Protocol task id and `parentSessionId` (`AgentEvent.METADATA_PARENT_SESSION_ID`) to the parent session when events are task-backed |
 
-Events are grouped below; unless noted otherwise, every event also carries `getReplyId()` linking it to the message being assembled.
+The following event types expose additional fields for their part of the invocation.
 
 
 <Accordion title="Lifecycle events">
@@ -213,6 +214,8 @@ Events are grouped below; unless noted otherwise, every event also carries `getR
     | `getSessionId()` | `String` | Session ID |
     | `getName()` | `String` | Agent name |
     | `getRole()` | `String` | Agent role (default `"assistant"`) |
+
+    **AgentResultEvent** — a successful ReAct invocation emits its final `Msg` via `getResult()` before `AgentEndEvent`. This event has no `getReplyId()`.
 
     **AgentEndEvent** — agent finishes a reply.
 
@@ -385,37 +388,20 @@ Events are grouped below; unless noted otherwise, every event also carries `getR
 
 ## Reconstructing messages from events
 
-Events and messages are not separate worlds — they are two views of the same data. The event stream from `streamEvents` can be aggregated by `replyId` / `blockId` / `toolCallId` to reconstruct a complete `AssistantMessage`, ensuring the final message state is fully recoverable from events alone.
+If you only need the final message, use `agent.call(userMsg)`. If you already consume `streamEvents`, take the root `AgentResultEvent` from that same subscription (`getSource() == null`). Calling the agent again would start another invocation.
 
-See `agentscope-core`'s `agent/StreamingHook.java` and `agentscope-examples/documentation/.../streaming/AgentEventStreamExample.java` for the standard pattern of grouping by block ID and accumulating content with Reactor operators.
+For a live preview, [ReplySnapshotExample](https://github.com/agentscope-ai/agentscope-java/blob/main/agentscope-examples/documentation/src/main/java/io/agentscope/examples/documentation2/streaming/ReplySnapshotExample.java) builds a new snapshot as each fragment arrives. Run its `main` method locally without an API key, or copy the example into your application and pass in your event stream.
 
 ```java
-import io.agentscope.core.event.AgentEvent;
-import io.agentscope.core.event.AgentStartEvent;
-import io.agentscope.core.event.AgentEndEvent;
-import io.agentscope.core.event.TextBlockDeltaEvent;
-import io.agentscope.core.event.ToolCallStartEvent;
-import io.agentscope.core.event.ToolResultEndEvent;
-
-StringBuilder accumulated = new StringBuilder();
-
-agent.streamEvents(userMsg)
-        .doOnNext(event -> {
-            if (event instanceof AgentStartEvent start) {
-                System.out.println("[start replyId=" + start.getReplyId() + "]");
-            } else if (event instanceof TextBlockDeltaEvent delta) {
-                accumulated.append(delta.getDelta());
-            } else if (event instanceof ToolCallStartEvent tc) {
-                System.out.println("[tool] " + tc.getToolCallName());
-            } else if (event instanceof ToolResultEndEvent end) {
-                System.out.println("[tool result state=" + end.getState() + "]");
-            } else if (event instanceof AgentEndEvent end) {
-                System.out.println("\n[end] full text:\n" + accumulated);
-            }
+ReplySnapshotExample.snapshots(agent.streamEvents(userMsg))
+        .doOnNext(view -> {
+            String source = view.source() == null ? "main" : view.source();
+            System.out.println(source + " — " + view.text());
         })
         .blockLast();
 ```
 
+Replace the previous preview for each source with the latest snapshot. For example, “Hel” and “lo” produce “Hel” and then “Hello”. When the final message arrives, `text()` takes its text directly and `result()` exposes the original `Msg`. The preview keeps thinking and tool details separate from the displayed text. It skips binary fragments. Cancellation propagates upstream without generating a final message.
 
 <Tip>
 

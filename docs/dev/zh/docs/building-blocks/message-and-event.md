@@ -137,7 +137,7 @@ if (msg.hasContentBlocks(ToolResultBlock.class)) {
 
 ### 事件生命周期
 
-每个事件都携带 `getReplyId()`，将其关联到正在构建的消息。在一次回复中，`getBlockId()` 或 `getToolCallId()` 用作事件关联键，表示事件属于同一个内容块生命周期。事件遵循 **start → delta → end** 模式：
+一次成功的 ReAct 调用可能包含多次模型调用和工具执行。每个阶段中的内容块都遵循 **start → delta → end** 模式。
 
 ```mermaid
 sequenceDiagram
@@ -181,10 +181,11 @@ sequenceDiagram
         end
     end
 
+    Agent->>Client: AgentResultEvent (Msg)
     Agent->>Client: AgentEndEvent
 ```
 
-同一次回复中的所有事件共享相同的 `replyId`。在回复内部，用 `blockId` 关联文本/思考/数据块事件，用 `toolCallId` 关联工具调用和工具结果事件。`blockId` 是 `replyId` 作用域内的关联键，不要求是全局唯一的随机 ID；当某类内容块在一次回复中最多出现一个生命周期时，实现可以使用稳定的类型标识（如文本块的固定标识）作为 `blockId`。
+聚合文本和思考片段时，先区分事件来源和内容块类型，再按 `replyId` 和 `blockId` 分组。后续模型调用可能在不同的回复中复用相同的块 ID。工具执行与模型调用的 `replyId` 可能不同，因此要按来源和 `toolCallId` 匹配工具调用与结果。
 
 如果模型没有为正在聚合的工具调用提供 ID，ReAct 会生成一个 ID，并在该调用的参数片段和执行结果中复用。消费端只需用它做关联，不应依赖其格式。
 
@@ -200,7 +201,7 @@ sequenceDiagram
 | `getSource()` | `String` | 事件来源路径。顶层 Agent 为 `null`；子 Agent 事件为斜杠分隔的路径（如 `"main/researcher"`），用于区分父子 Agent 事件 |
 | `getMetadata()` | `Map<String, Object>` | 可选键值元数据。远程子 agent 转发时会写入 `taskId`（`AgentEvent.METADATA_TASK_ID`，对应 harness / Agent Protocol 任务 id）与 `parentSessionId`（`AgentEvent.METADATA_PARENT_SESSION_ID`，对应父 session） |
 
-事件按类别分组如下。除特别说明外，每个事件还携带 `getReplyId()`，关联到正在构建的消息。
+下列事件还提供对应执行阶段的专有字段。
 
 
 <Accordion title="生命周期事件">
@@ -213,6 +214,8 @@ sequenceDiagram
     | `getSessionId()` | `String` | 会话 ID |
     | `getName()` | `String` | 智能体名称 |
     | `getRole()` | `String` | 智能体角色（默认 `"assistant"`） |
+
+    **AgentResultEvent** — ReAct 调用成功后，在 `AgentEndEvent` 之前发出该事件。通过 `getResult()` 取出最终的 `Msg`。该事件没有 `getReplyId()`。
 
     **AgentEndEvent** — 智能体完成回复。
 
@@ -389,37 +392,20 @@ sequenceDiagram
 
 ## 从事件流重建消息
 
-事件与消息并非相互独立，而是同一数据的两种视图。`streamEvents` 产出的事件流可以按 `replyId` / `blockId` / `toolCallId` 聚合还原成完整的 `AssistantMessage`。这保证了最终消息状态可以仅凭事件流完整还原。
+如果只需要最终消息，直接使用 `agent.call(userMsg)`。如果已经订阅了 `streamEvents`，从同一次订阅中获取顶层的 `AgentResultEvent`（`getSource() == null`）。再次调用 Agent 会重新执行任务。
 
-可以参考 `agentscope-core` 中的 `agent/StreamingHook.java` 与 `agentscope-examples/documentation/.../streaming/AgentEventStreamExample.java`，它们演示了用 Reactor 算子按 block 分组并累积内容的标准做法。
+[ReplySnapshotExample](https://github.com/agentscope-ai/agentscope-java/blob/main/agentscope-examples/documentation/src/main/java/io/agentscope/examples/documentation2/streaming/ReplySnapshotExample.java) 演示了如何在收到每个片段时生成一份新的预览快照。可以直接在本地运行示例的 `main` 方法，无需 API 密钥。也可以将示例复制到应用中，传入自己的事件流。
 
 ```java
-import io.agentscope.core.event.AgentEvent;
-import io.agentscope.core.event.AgentStartEvent;
-import io.agentscope.core.event.AgentEndEvent;
-import io.agentscope.core.event.TextBlockDeltaEvent;
-import io.agentscope.core.event.ToolCallStartEvent;
-import io.agentscope.core.event.ToolResultEndEvent;
-
-StringBuilder accumulated = new StringBuilder();
-
-agent.streamEvents(userMsg)
-        .doOnNext(event -> {
-            if (event instanceof AgentStartEvent start) {
-                System.out.println("[start replyId=" + start.getReplyId() + "]");
-            } else if (event instanceof TextBlockDeltaEvent delta) {
-                accumulated.append(delta.getDelta());
-            } else if (event instanceof ToolCallStartEvent tc) {
-                System.out.println("[tool] " + tc.getToolCallName());
-            } else if (event instanceof ToolResultEndEvent end) {
-                System.out.println("[tool result state=" + end.getState() + "]");
-            } else if (event instanceof AgentEndEvent end) {
-                System.out.println("\n[end] full text:\n" + accumulated);
-            }
+ReplySnapshotExample.snapshots(agent.streamEvents(userMsg))
+        .doOnNext(view -> {
+            String source = view.source() == null ? "main" : view.source();
+            System.out.println(source + " — " + view.text());
         })
         .blockLast();
 ```
 
+每次收到快照时，用它替换对应来源的上一份预览。例如，先后收到 “Hel” 和 “lo” 两个片段时，界面先显示 “Hel”，再显示 “Hello”。最终消息到达后，`text()` 直接返回该消息的文本，`result()` 保留原始 `Msg`。示例将思考内容和工具信息与正文分开，并跳过二进制片段。取消订阅会向上游传递取消信号，不会额外生成最终消息。
 
 <Tip>
 
