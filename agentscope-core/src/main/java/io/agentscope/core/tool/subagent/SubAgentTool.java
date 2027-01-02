@@ -23,6 +23,7 @@ import io.agentscope.core.agent.Event;
 import io.agentscope.core.agent.ExecutionIdentity;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.agent.StreamOptions;
+import io.agentscope.core.agent.ThreadKey;
 import io.agentscope.core.journal.InvocationRecorder;
 import io.agentscope.core.journal.JournalExportSink;
 import io.agentscope.core.journal.ModelInvocation;
@@ -46,6 +47,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -61,6 +63,11 @@ import reactor.core.publisher.SignalType;
  *
  * <p>Thread safety is ensured by using {@link SubAgentProvider} to create a fresh agent instance
  * for each new session.
+ *
+ * <p>When retrying an interrupted parent tool call, callers must reuse its non-blank
+ * {@link io.agentscope.core.message.ToolUseBlock} id. The id, tool name, and effective sub-agent
+ * session/message then reproduce the same input identity; calls without that correlation metadata
+ * remain independent.
  *
  * <p>The tool exposes two parameters:
  *
@@ -167,8 +174,10 @@ public class SubAgentTool implements AgentTool {
                         }
 
                         // Build user message
+                        String messageId = inputMessageId(param, sessionId, message);
                         Msg userMsg =
                                 Msg.builder()
+                                        .id(messageId)
                                         .role(MsgRole.USER)
                                         .content(TextBlock.builder().text(message).build())
                                         .build();
@@ -219,6 +228,92 @@ public class SubAgentTool implements AgentTool {
                                         "AgentStateStore setup failed: " + e.getMessage()));
                     }
                 });
+    }
+
+    /**
+     * Resolves the sub-agent input identity from the effective tool invocation.
+     *
+     * <p>Tool presets and interceptors have already produced {@link ToolCallParam#getInput()} when
+     * this tool is called. The session and message read from that map are therefore the complete
+     * effective input for {@code SubAgentTool}. Reusing a non-blank parent tool-call id with those
+     * same values identifies an exact retry; changing the call, session, or message produces a new
+     * id. Calls without a usable parent id retain the historical random-id behavior because they
+     * cannot be correlated safely.
+     */
+    static String inputMessageId(ToolCallParam param, String sessionId, String message) {
+        var toolCall = param.getToolUseBlock();
+        RuntimeContext parent = param.getRuntimeContext();
+        ThreadKey parentThread = null;
+        if (parent != null
+                && parent.get(ExecutionIdentity.CONTEXT_KEY)
+                        instanceof ExecutionIdentity identity) {
+            parentThread =
+                    new ThreadKey(
+                            parent.getUserId(),
+                            identity.agentId(),
+                            identity.sessionId(),
+                            identity.threadId());
+        } else if (parent != null && param.getAgent() instanceof ReActAgent agent) {
+            parentThread = agent.threadKey(parent);
+        }
+        if (parentThread == null
+                || toolCall == null
+                || toolCall.getId() == null
+                || toolCall.getId().isBlank()) {
+            return UUID.randomUUID().toString();
+        }
+
+        var invocation = parentInvocation(parent, toolCall);
+        if (invocation == null) {
+            return UUID.randomUUID().toString();
+        }
+
+        StringBuilder identity = new StringBuilder("subagent-input-v3");
+        appendIdentityPart(identity, parentThread.userId());
+        appendIdentityPart(identity, parentThread.agentId());
+        appendIdentityPart(identity, parentThread.sessionId());
+        appendIdentityPart(identity, parentThread.threadId());
+        appendIdentityPart(identity, invocation.replyMessageId());
+        appendIdentityPart(identity, Integer.toString(invocation.position()));
+        appendIdentityPart(identity, toolCall.getName());
+        appendIdentityPart(identity, toolCall.getId());
+        appendIdentityPart(identity, sessionId);
+        appendIdentityPart(identity, message);
+        return UUID.nameUUIDFromBytes(identity.toString().getBytes(StandardCharsets.UTF_8))
+                .toString();
+    }
+
+    private record ParentInvocation(String replyMessageId, int position) {}
+
+    private static ParentInvocation parentInvocation(RuntimeContext parent, ToolUseBlock tool) {
+        AgentState state = parent.getAgentState();
+        if (state == null) return null;
+        List<Msg> messages = state.getContext();
+        for (int m = messages.size() - 1; m >= 0; m--) {
+            Msg message = messages.get(m);
+            if (message.getRole() != MsgRole.ASSISTANT
+                    || !message.hasContentBlocks(ToolUseBlock.class)) continue;
+            int position = -1;
+            var content = message.getContent();
+            for (int i = 0; i < content.size(); i++) {
+                if (content.get(i) instanceof ToolUseBlock block
+                        && tool.getId().equals(block.getId())
+                        && Objects.equals(tool.getName(), block.getName())) {
+                    if (position >= 0) return null;
+                    position = i;
+                }
+            }
+            String id = message.getId();
+            return position < 0 || id == null || id.isBlank()
+                    ? null
+                    : new ParentInvocation(id, position);
+        }
+        return null;
+    }
+
+    private static void appendIdentityPart(StringBuilder identity, String value) {
+        String nonNullValue = value == null ? "" : value;
+        identity.append('|').append(nonNullValue.length()).append(':').append(nonNullValue);
     }
 
     /**
@@ -301,6 +396,8 @@ public class SubAgentTool implements AgentTool {
         live.setReplyId(loaded.getReplyId());
         live.setCurIter(loaded.getCurIter());
         live.setShutdownInterrupted(loaded.isShutdownInterrupted());
+        live.setShutdownInputMessageIds(loaded.getShutdownInputMessageIds());
+        live.setShutdownAppliedInputs(loaded.getShutdownAppliedInputs());
         live.getToolContext().setActivatedGroups(loaded.getToolContext().getActivatedGroups());
     }
 

@@ -18,9 +18,13 @@ package io.agentscope.core.shutdown;
 import io.agentscope.core.agent.Agent;
 import io.agentscope.core.agent.AgentBase;
 import io.agentscope.core.agent.RunControl;
+import io.agentscope.core.message.Msg;
 import io.agentscope.core.state.AgentState;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -161,9 +165,40 @@ public final class GracefulShutdownManager {
     public boolean checkAndClearShutdownInterruptedForState(AgentState state) {
         if (state != null && state.isShutdownInterrupted()) {
             state.setShutdownInterrupted(false);
+            state.setShutdownInputMessageIds(null);
+            state.setShutdownAppliedInputs(null);
             return true;
         }
         return false;
+    }
+
+    /**
+     * Match the complete ordered caller IDs before applying recovery inputs. This does not
+     * establish that the messages are already in the saved context. Null or blank IDs never match.
+     */
+    public boolean matchesShutdownInputs(AgentState state, List<Msg> inputs) {
+        if (state == null || !state.isShutdownInterrupted()) {
+            return false;
+        }
+        List<String> interruptedInputIds = state.getShutdownInputMessageIds();
+
+        if (interruptedInputIds == null
+                || interruptedInputIds.stream().anyMatch(id -> id == null || id.isBlank())) {
+            return false;
+        }
+
+        return interruptedInputIds.equals(inputMessageIds(inputs));
+    }
+
+    static List<String> inputMessageIds(List<Msg> inputs) {
+        if (inputs == null) {
+            return List.of();
+        }
+        List<String> ids = new ArrayList<>(inputs.size());
+        for (Msg input : inputs) {
+            ids.add(input == null ? null : input.getId());
+        }
+        return ids;
     }
 
     public boolean isAcceptingRequests() {
@@ -203,6 +238,28 @@ public final class GracefulShutdownManager {
             return;
         }
         getActiveRequest(requestId).ifPresent(ctx -> ctx.bindState(state));
+    }
+
+    /** Bind the input messages currently accepted for an in-flight request. */
+    public void bindRequestInputs(String requestId, List<Msg> inputs) {
+        getActiveRequest(requestId).ifPresent(ctx -> ctx.bindInputs(inputs));
+    }
+
+    /** Bind caller identity without declaring that its messages have been applied. */
+    public void bindPendingRequestInputs(String requestId, List<Msg> inputs) {
+        getActiveRequest(requestId).ifPresent(ctx -> ctx.bindPendingInputs(inputs));
+    }
+
+    /** Apply a request's messages and publish its shutdown evidence as one operation. */
+    public void applyRequestInputs(
+            String requestId,
+            List<Msg> inputs,
+            List<Msg> applied,
+            Map<Msg, String> digests,
+            Runnable apply) {
+        var request = getActiveRequest(requestId);
+        if (request.isPresent()) request.get().applyInputs(inputs, applied, digests, apply);
+        else apply.run();
     }
 
     public void unregisterRequest(String requestId) {

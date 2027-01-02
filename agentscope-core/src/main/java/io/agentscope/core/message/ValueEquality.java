@@ -16,6 +16,7 @@
 package io.agentscope.core.message;
 
 import java.lang.reflect.Array;
+import java.math.BigInteger;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.List;
@@ -48,11 +49,31 @@ final class ValueEquality {
 
     /** Returns {@code true} when both arguments hold the same content. */
     static boolean equal(Object left, Object right) {
+        return equal(left, right, false);
+    }
+
+    static boolean equalCheckpointMetadata(Object left, Object right) {
+        return equal(left, right, true);
+    }
+
+    private static boolean equal(Object left, Object right, boolean checkpoint) {
         if (left == right) {
             return true;
         }
         if (left == null || right == null) {
             return false;
+        }
+        // Untyped checkpoint JSON does not retain the Java integral number width.
+        if (checkpoint && isIntegral(left) && isIntegral(right)) {
+            return new BigInteger(left.toString()).equals(new BigInteger(right.toString()));
+        }
+        if (checkpoint) {
+            if (left instanceof Float leftFloat && right instanceof Double rightDouble) {
+                return sameCheckpointFloat(leftFloat, rightDouble);
+            }
+            if (left instanceof Double leftDouble && right instanceof Float rightFloat) {
+                return sameCheckpointFloat(rightFloat, leftDouble);
+            }
         }
         if (left.getClass().isArray() && right.getClass().isArray()) {
             int length = Array.getLength(left);
@@ -60,7 +81,7 @@ final class ValueEquality {
                 return false;
             }
             for (int i = 0; i < length; i++) {
-                if (!equal(Array.get(left, i), Array.get(right, i))) {
+                if (!equal(Array.get(left, i), Array.get(right, i), checkpoint)) {
                     return false;
                 }
             }
@@ -75,16 +96,36 @@ final class ValueEquality {
             return bytesEqualBase64String(rightBytes, leftStr);
         }
         if (left instanceof Map<?, ?> leftMap && right instanceof Map<?, ?> rightMap) {
-            return mapsEqual(leftMap, rightMap);
+            return mapsEqual(leftMap, rightMap, checkpoint);
         }
         if (left instanceof List<?> leftList && right instanceof List<?> rightList) {
-            return listsEqual(leftList, rightList);
+            return listsEqual(leftList, rightList, checkpoint);
         }
         return left.equals(right);
     }
 
+    private static boolean sameCheckpointFloat(float original, double restored) {
+        // JSON writes the decimal Float representation, then restores it as a Double.
+        // Compare that exact decoded value rather than widening the binary Float or using a
+        // tolerance.
+        return Float.isFinite(original)
+                && Double.compare(Double.parseDouble(Float.toString(original)), restored) == 0;
+    }
+
+    private static boolean isIntegral(Object value) {
+        return value instanceof Byte
+                || value instanceof Short
+                || value instanceof Integer
+                || value instanceof Long
+                || value instanceof BigInteger;
+    }
+
     /** Compares two maps entry by entry, recursing into array values. */
     static boolean mapsEqual(Map<?, ?> left, Map<?, ?> right) {
+        return mapsEqual(left, right, false);
+    }
+
+    private static boolean mapsEqual(Map<?, ?> left, Map<?, ?> right, boolean checkpoint) {
         if (left == right) {
             return true;
         }
@@ -96,7 +137,7 @@ final class ValueEquality {
             if (!right.containsKey(key)) {
                 return false;
             }
-            if (!equal(entry.getValue(), right.get(key))) {
+            if (!equal(entry.getValue(), right.get(key), checkpoint)) {
                 return false;
             }
         }
@@ -138,13 +179,13 @@ final class ValueEquality {
         return value.hashCode();
     }
 
-    private static boolean listsEqual(List<?> left, List<?> right) {
+    private static boolean listsEqual(List<?> left, List<?> right, boolean checkpoint) {
         int size = left.size();
         if (size != right.size()) {
             return false;
         }
         for (int i = 0; i < size; i++) {
-            if (!equal(left.get(i), right.get(i))) {
+            if (!equal(left.get(i), right.get(i), checkpoint)) {
                 return false;
             }
         }
