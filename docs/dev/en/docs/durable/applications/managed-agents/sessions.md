@@ -75,6 +75,16 @@ The stream covers the entire session and may include other tasks. Save the curso
 
 When work needs a decision, inspect pending items in `projection.interactions` in the snapshot. Check the arguments, owning Turn and current user's approval rights, then respond with the original interaction ID. If two clients respond, refresh the snapshot to see the accepted decision. Use `steer` to adjust active work or `submit` to queue another question. Check the final state after a `cancel` request is accepted.
 
+The Console's Execution view uses the session's `capabilities` response and the selected Turn's state to show controls. In a private session, read-only access lets you follow progress without command or budget controls. In a shared session, contributors can submit and steer, approvers can answer confirmations, and owners can do both and cancel; viewers can follow progress. Each command also requires the corresponding grant: an owner with read-only access can only follow progress. Shared sessions do not support context injection or model budget changes.
+
+If you select another Turn while a submission is in flight, acceptance clears the sent draft but keeps your selection. If you start a new draft before acceptance, the new draft stays in the editor. If capabilities are temporarily unavailable, you cannot send a steer or inject command, but your draft and retry key are preserved for the same eligible Turn.
+
+Personal Chat also checks each command separately: sending a new question, steering a Turn, converting a queued question to a steer, and cancelling a Turn each require their own grant. With no commands, you can follow the conversation but cannot send messages or control Turns.
+
+A paused Turn can still accept a decision for its pending human confirmation; pausing does not resolve it. Read-only users can inspect the confirmation in Personal Chat but cannot answer it. In TypeScript, check the projected interaction's `canRespond` rather than inferring permission from the session role or Turn status.
+
+An accepted response hides the matching approval in both the live view and the snapshot. Withdrawing the response makes the approval available again if the interaction is still pending and has no other active response. If Personal Chat loses the acknowledgement, reopen the session in the same tab and retry the same decision: Chat reuses the request key unless the snapshot confirms that response was withdrawn. Answering after withdrawal uses a fresh key.
+
 ## When the control plane is unavailable
 
 Agent Service checks user access and execution grants separately. The control plane distributes permission and version updates through RocketMQ. Sessions retain execution settings while access and execution remain subject to valid grants.

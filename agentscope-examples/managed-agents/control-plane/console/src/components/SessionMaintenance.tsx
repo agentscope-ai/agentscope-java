@@ -43,12 +43,12 @@ export default function SessionMaintenance({ sessionId, capabilities, readOnly }
         const next = await listAgentCheckpoints(sessionId, records[records.length - 1].position); setRecords([...records, ...next]);
       })}>Load more</button>}
       <p>Restore requires an idle Session and a settled native checkpoint. Files inside the native workspace follow that checkpoint.</p>
-      {!readOnly && <>
-        <button disabled={busy || !selected} onClick={() => void run(() => restore(false))}>Restore checkpoint</button>
+      {!readOnly && capabilities.capabilities.checkpoint_restore && <button disabled={busy || !selected} onClick={() => void run(() => restore(false))}>Restore checkpoint</button>}
+      {!readOnly && capabilities.capabilities.fork && <>
         <input aria-label="Fork target Session ID" placeholder="Empty Session with the same frozen definition" value={target} onChange={e => setTarget(e.target.value)} />
         <button disabled={busy || !selected || !target.trim()} onClick={() => void run(() => restore(true))}>Fork</button>
-        <button disabled={busy || !sessionStorage.getItem(storageKey)} onClick={() => void run(() => restore(false))}>Retry unconfirmed request</button>
       </>}
+      {!readOnly && capabilities.capabilities.checkpoint_restore && capabilities.capabilities.fork && <button disabled={busy || !sessionStorage.getItem(storageKey)} onClick={() => void run(() => restore(false))}>Retry unconfirmed request</button>}
     </section>}
     {capabilities.capabilities.budget && <section>
       <p>Maximum model calls per Run. Changing the Session limit takes effect before the next model call; a Run's admitted limit also applies.</p>

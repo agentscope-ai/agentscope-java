@@ -1,3 +1,4 @@
+import { confirmationAnsweredBy } from '@agentscope-ai/managed-agents-sdk';
 import type { AgentResourcePage, AgentSessionEvent, AgentSessionSnapshot } from './agentSessions';
 import { toolProgress } from './toolProgress';
 
@@ -21,6 +22,7 @@ export class AgentViewLimitError extends Error {
 /** Applies complete records and committed deltas identically before and after a reconnect. */
 export class AgentSessionView {
   private view: AgentSessionSnapshot;
+  private answered: ReturnType<typeof confirmationAnsweredBy>;
   private seen = new Set<string>();
   private items = new Map<string, AgentSessionEvent>();
   private tools = new Map<string, AgentSessionEvent>();
@@ -55,6 +57,7 @@ export class AgentSessionView {
   constructor(snapshot: AgentSessionSnapshot) {
     this.reserve(snapshot);
     this.view = structuredClone(snapshot);
+    this.answered = confirmationAnsweredBy(this.view.approval_signals ?? {});
     if (snapshot.usage?.authoritative) this.authoritativeUsage = structuredClone(snapshot.usage);
     for (const event of snapshot.items) {
       this.items.set(String(event.data.item_id), structuredClone(visibleMessage(event)));
@@ -65,7 +68,7 @@ export class AgentSessionView {
       if (event.data.item_id && event.data.status === 'generating_arguments')
         this.currentTools.set(String(event.data.item_id), String(event.data.tool_call_id));
     }
-    for (const event of snapshot.required_actions) {
+    for (const event of snapshot.pending_actions ?? snapshot.required_actions) {
       this.actions.set(String(event.data.request_id), structuredClone(event));
       this.actionHistory.set(String(event.data.request_id), structuredClone(event));
     }
@@ -260,6 +263,12 @@ export class AgentSessionView {
         for (const [id, tool] of this.tools) if (tool.data.turn_id === data.turn_id && pending.has(String(tool.data.tool_call_id)) && !['completed', 'success', 'error', 'failed', 'cancelled'].includes(String(tool.data.status)))
           this.tools.set(id, { ...tool, data: { ...tool.data, status: 'waiting_tool' } });
       }
+    } else if (['signal.accepted', 'signal.applied', 'signal.withdrawn'].includes(event.type) && typeof data.id === 'string') {
+      // The withdrawal carries the signal record ID, not the wait key.
+      const signals = this.view.approval_signals;
+      this.view.approval_signals = { ...signals,
+        [data.id]: { ...signals?.[data.id], ...data, turnId: data.turn_id ?? data.turnId, status: event.type.slice(7) } };
+      this.answered = confirmationAnsweredBy(this.view.approval_signals);
     } else if (event.type === 'required_action.created') {
       this.actions.set(String(data.request_id), event); this.actionHistory.set(String(data.request_id), event);
       if (data.tool_call) this.tool(event, record(data.tool_call), 'suspended');
@@ -299,8 +308,11 @@ export class AgentSessionView {
     for (const call of this.modelUsage.values()) for (const [key, value] of Object.entries(record(call.usage)))
       if (typeof value === 'number') totals[key] = (totals[key] ?? 0) + value;
     const scope = this.view.usage?.scope === 'session_subtree' || [...this.modelUsage.values()].some(call => call.childSessionId != null) ? 'session_subtree' : 'session_only';
+    const pending = [...this.actions.values()];
+    const visible = pending.filter(({ data }) => data.kind !== 'confirmation' || !this.answered(data.turnId, data.key));
     return { ...this.view, usage: this.authoritativeUsage ?? { scope, model_calls: this.modelUsage.size, totals, models: [...this.modelUsage.values()] },
-      subagents: [...this.subagents.values()], artifacts: [...this.artifacts.values()], action_commands: [...this.commands.values()], items: [...this.items.values()].sort((a, b) => new Date(a.created_at ?? 0).getTime() - new Date(b.created_at ?? 0).getTime()), tools: [...this.tools.values()], required_actions: [...this.actions.values()],
+      required_actions: visible, pending_actions: pending.length === visible.length ? undefined : pending,
+      subagents: [...this.subagents.values()], artifacts: [...this.artifacts.values()], action_commands: [...this.commands.values()], items: [...this.items.values()].sort((a, b) => new Date(a.created_at ?? 0).getTime() - new Date(b.created_at ?? 0).getTime()), tools: [...this.tools.values()],
       turns: [...this.turns.values()], runs: [...this.runs.values()], steps: [...this.steps.values()], inputs: [...this.inputs.values()] };
   }
 }

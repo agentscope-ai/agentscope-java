@@ -111,6 +111,7 @@ test("personal namespace selection and tenant-qualified catalog", async (t) => {
 test("only pending human confirmations address the logical turn", async (t) => {
   t.mock.method(globalThis, "fetch", async (url, init) => {
     if (init.method === "GET") return Response.json(view());
+    if (JSON.parse(init.body).operation === "capabilities") return Response.json({ commands: ["respond"] });
     assert.equal(init.headers["Idempotency-Key"], "decision1");
     assert.deepEqual(JSON.parse(init.body), {
       operation: "respond",
@@ -124,10 +125,136 @@ test("only pending human confirmations address the logical turn", async (t) => {
   const a = snap.interactions[0];
   await session.approve(a.turnId, a.interactionId, false, "decision1");
 });
+test("a pending confirmation is answered only by a live response for its turn and key", async (t) => {
+  const wire = view();
+  const { interactions } = wire.snapshot.projection;
+  wire.snapshot.runs[0].status = "PAUSED";
+  const first = interactions.prompt;
+  first.key = "interaction:native";
+  interactions.second = { ...first, id: "second", key: "interaction:other" };
+  const signal = { turnId: "turn", key: first.key, signalId: "answer", status: "accepted" };
+  wire.snapshot.projection.signals = {
+    answer: signal,
+    unrelated: { ...signal, turnId: "another-turn", key: interactions.second.key },
+  };
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    if (url.endsWith("/requests")) return Response.json({ commands: ["respond"] });
+    assert.equal(url, base + "/v1/sessions/session1");
+    assert.equal(init.method, "GET");
+    return Response.json(wire);
+  });
+  const pending = async () => (await session.snapshot()).interactions.map(i => i.interactionId);
+  assert.deepEqual(await pending(), ["second"]);
+  signal.status = "withdrawn";
+  assert.deepEqual(await pending(), ["decision", "second"]);
+  wire.snapshot.projection.signals.retry = { ...signal, signalId: "retry", status: "applied" };
+  assert.deepEqual(await pending(), ["second"]);
+  wire.snapshot.projection.signals.other = {
+    ...signal, signalId: "other", key: interactions.second.key, status: "accepted",
+  };
+  assert.deepEqual(await pending(), []);
+});
+
+test("approval matching preserves the boundary between the turn ID and the signal key", async (t) => {
+  const wire = view();
+  const { interactions } = wire.snapshot.projection;
+  const first = interactions.prompt;
+  // Joining either pair with a colon would produce the same string.
+  first.key = "interaction:a:interaction:b";
+  const second = { ...first, id: "second", turnId: "turn:interaction:a", key: "interaction:b" };
+  interactions.second = second;
+  wire.snapshot.runs.push({ ...wire.snapshot.runs[0], runId: second.turnId, thread: { threadId: "other" } });
+  const signal = { turnId: first.turnId, key: first.key, status: "accepted" };
+  wire.snapshot.projection.signals = { answer: signal };
+  t.mock.method(globalThis, "fetch", async () => Response.json(wire));
+  const pending = async () => (await session.snapshot()).interactions.map(i => i.interactionId);
+  assert.deepEqual(await pending(), ["second"]);
+  signal.status = "withdrawn";
+  wire.snapshot.projection.signals.next = { turnId: second.turnId, key: second.key, status: "accepted" };
+  assert.deepEqual(await pending(), ["decision"]);
+});
+
+test("incomplete legacy signal data leaves a pending confirmation available", async (t) => {
+  const wire = view();
+  const { prompt } = wire.snapshot.projection.interactions;
+  const signal = { turnId: "turn", status: "accepted" };
+  wire.snapshot.projection.signals = { answer: signal };
+  t.mock.method(globalThis, "fetch", async () => Response.json(wire));
+  const pending = async () => (await session.snapshot()).interactions.map(i => i.interactionId);
+  assert.deepEqual(await pending(), ["decision"]);
+  prompt.key = "interaction:native";
+  Object.assign(signal, { key: prompt.key, turnId: undefined, runId: prompt.runId });
+  assert.deepEqual(await pending(), ["decision"]);
+  Object.assign(signal, { turnId: prompt.turnId, status: undefined });
+  assert.deepEqual(await pending(), ["decision"]);
+});
+
+test("only effective respond grants make a paused confirmation answerable", async (t) => {
+  const wire = view();
+  const run = wire.snapshot.runs[0];
+  run.status = "PAUSED";
+  let commands, queries = 0;
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    if (init.method === "GET") return Response.json(wire);
+    assert.equal(JSON.parse(init.body).operation, "capabilities");
+    queries++;
+    return Response.json({ commands });
+  });
+  for (const role of [undefined, "owner", "approver"]) {
+    Object.assign(wire, { collaborative: !!role, role });
+    for (commands of [undefined, [], ["respondTask"], ["respond"]]) {
+      queries = 0;
+      for (const snapshot of [await session.snapshot(), (await session.bootstrap()).snapshot]) {
+        assert.deepEqual(snapshot.interactions.map(i => [i.interactionId, i.canRespond]),
+          [["decision", commands?.includes("respond") === true]]);
+      }
+      assert.equal(queries, 2);
+    }
+  }
+  run.cancellationRequested = true;
+  assert.equal((await session.snapshot()).interactions[0].canRespond, false);
+  run.cancellationRequested = false;
+  run.status = "SUCCEEDED";
+  assert.equal((await session.snapshot()).interactions[0].canRespond, false);
+  wire.snapshot.projection.interactions.prompt.status = "resolved";
+  queries = 0;
+  assert.deepEqual((await session.snapshot()).interactions, []);
+  assert.equal(queries, 0);
+});
+
+async function snapshotNoteIds(t, positions) {
+  const wire = view("9007199254740993");
+  for (const [id, sequence] of positions) {
+    wire.snapshot.projection.messages[id] = {
+      messageId: id, threadId: "main", turnId: "turn", attempt: 1, revision: 1,
+      complete: true, text: id, requestId: "input-" + id, inputKind: "steer", sequence,
+      message: { schemaVersion: "1", messageId: id, role: "user", content: [{ type: "text", text: id }] },
+    };
+  }
+  t.mock.method(globalThis, "fetch", async () => Response.json(wire));
+  return (await session.snapshot()).notes.map((note) => note.id);
+}
+
+test("session snapshot orders notes by their full decimal sequences and optional positions", async (t) => {
+  const ids = await snapshotNoteIds(t, [
+    ["later", "9007199254740993"], ["missing"], ["earlier", "9007199254740992"],
+    ["also missing"], ["same position", "9007199254740992"], ["first", "9"],
+  ]);
+  assert.deepEqual(ids, ["missing", "also missing", "first", "earlier", "same position", "later"]);
+});
+
+test("session snapshot tolerates legacy note positions during sorting", async (t) => {
+  const ids = await snapshotNoteIds(t, [
+    ["missing"], ["null", null], ["unpositioned", "unknown"],
+    ["scientific", "1e2"], ["numeric", 12], ["decimal", "9"], ["fractional", "7.5"],
+  ]);
+  assert.deepEqual(ids, ["missing", "null", "unpositioned", "fractional", "decimal", "numeric", "scientific"]);
+});
 test("split SSE frames, duplicate suppression, preview and cursor continuity", async (t) => {
   let attempt = 0;
   t.mock.method(globalThis, "fetch", async (url, init) => {
     if (init.method === "GET") return Response.json(view());
+    if (url.endsWith("/requests")) return Response.json({ commands: [] });
     assert.equal(init.headers["Last-Event-ID"], attempt === 0 ? "at1" : "at2");
     if (attempt++ === 0)
       return stream(
@@ -158,6 +285,7 @@ test("an event gap requires a new snapshot before later events", async (t) => {
   let attempts = 0;
   t.mock.method(globalThis, "fetch", async (url, init) => {
     if (init.method === "GET") return Response.json(view("5"));
+    if (url.endsWith("/requests")) return Response.json({ commands: [] });
     if (!attempts++) return stream(event("4"));
     assert.equal(init.headers["Last-Event-ID"], "at5");
     return stream(event("6"));

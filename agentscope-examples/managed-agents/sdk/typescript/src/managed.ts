@@ -201,26 +201,58 @@ const messageText = (msg?: Data) =>
     ?.filter((b: Data) => b.type === "text")
     .map((b: Data) => b.text)
     .join("") as string | undefined;
+const decimalSequence = /^[1-9]\d*$/;
+
+function notePosition(sequence: unknown): bigint | number {
+  if (typeof sequence === "string" && decimalSequence.test(sequence)) return BigInt(sequence);
+  // Keep legacy numeric positions readable. Unpositioned notes share a stable zero sort key.
+  if (typeof sequence === "number" || typeof sequence === "string") return Number(sequence) || 0;
+  return 0;
+}
+
+export function confirmationAnsweredBy(signals: Record<string, Data>) {
+  const answeredKeysByTurn = new Map<string, Set<string>>();
+  for (const { turnId, key, status } of Object.values(signals)) {
+    if (!turnId || !key || (status !== "accepted" && status !== "applied")) continue;
+    const keys = answeredKeysByTurn.get(turnId);
+    if (keys) keys.add(key);
+    else answeredKeysByTurn.set(turnId, new Set([key]));
+  }
+  return (turnId: unknown, key: unknown) => typeof turnId === "string" && typeof key === "string" &&
+    answeredKeysByTurn.get(turnId)?.has(key) === true;
+}
+
+export function unansweredConfirmations(projection: ManagedView["snapshot"]["projection"]) {
+  const answered = confirmationAnsweredBy(projection.signals ?? {});
+  return Object.values(projection.interactions ?? {}).filter(
+    (i) =>
+      i.kind === "confirmation" &&
+      i.status === "pending" &&
+      !i.automatic &&
+      !answered(i.turnId, i.key),
+  );
+}
+
 export function projectSession(
   view: Omit<ManagedView, "tenant" | "namespace">,
+  capabilities: Pick<ManagedCapabilities, "commands">,
 ) {
   const { cursor, sequence } = view.snapshot;
   const p = view.snapshot.projection ?? {};
   const runs = view.snapshot.runs ?? [];
-  const interactions = Object.values(p.interactions ?? {})
-    .filter(
-      (i) =>
-        i.kind === "confirmation" && i.status === "pending" && !i.automatic,
-    )
-    .map((i) => ({
-      interactionId: String(i.id),
-      turnId: String(i.turnId ?? i.runId),
-      executionId: String(i.requestId),
-      name: String(i.call?.name ?? "tool"),
-      args: i.call?.arguments ?? {},
-      status: "approval",
-      canRespond: true,
-    }));
+  const accepting = new Set(runs.filter(r => !r.cancellationRequested &&
+    ["QUEUED", "RUNNING", "WAITING", "PAUSING", "PAUSED"].includes(r.status)).map(r => r.runId));
+  const canRespond = view.lifecycle === "active" && Array.isArray(capabilities?.commands) &&
+    capabilities.commands.includes("respond");
+  const interactions = unansweredConfirmations(p).map((i) => ({
+    interactionId: String(i.id),
+    turnId: String(i.turnId ?? i.runId),
+    executionId: String(i.requestId),
+    name: String(i.call?.name ?? "tool"),
+    args: i.call?.arguments ?? {},
+    status: "approval",
+    canRespond: canRespond && typeof i.id === "string" && !!i.id && accepting.has(i.turnId ?? i.runId),
+  }));
   const tools = Object.values(p.tools ?? {}).map((t) => ({
     turnId: String(t.turnId ?? t.runId),
     executionId: String(t.data.callId ?? t.data.executionId),
@@ -249,11 +281,12 @@ export function projectSession(
   });
   const notes = Object.values(p.messages ?? {})
     .filter((m) => m.inputKind === "steer" || m.inputKind === "inject")
-    .sort((a, b) => Number(a.sequence) - Number(b.sequence))
-    .map((m) => ({
-      id: m.messageId,
-      turnId: m.turnId,
-      text: m.text ?? messageText(m.message),
+    .map((message) => ({ message, position: notePosition(message.sequence) }))
+    .sort((a, b) => a.position < b.position ? -1 : a.position > b.position ? 1 : 0)
+    .map(({ message }) => ({
+      id: message.messageId,
+      turnId: message.turnId,
+      text: message.text ?? messageText(message.message),
     }));
   return {
     sessionId: view.id,
@@ -1022,7 +1055,7 @@ export class ManagedSession {
       signal,
     );
   }
-  async snapshot(signal?: AbortSignal) {
+  private async scopedView(signal?: AbortSignal) {
     const view = await this.view(signal);
     if (
       view.id !== this.sessionId ||
@@ -1032,7 +1065,13 @@ export class ManagedSession {
       view.snapshot.session.sessionId !== this.sessionId
     )
       throw new Fault("SCOPE", "Unexpected session scope", 403);
-    return projectSession(view);
+    return view;
+  }
+  async snapshot(signal?: AbortSignal) {
+    const view = await this.scopedView(signal);
+    const capabilities = unansweredConfirmations(view.snapshot.projection ?? {}).length
+      ? await this.capabilities(signal) : { commands: [] };
+    return projectSession(view, capabilities);
   }
   request<T = Data>(operation: string, payload: Data = {}, requestId?: string) {
     return this.client.call<T>(
@@ -1197,11 +1236,11 @@ export class ManagedSession {
     );
   }
   async bootstrap(signal?: AbortSignal) {
-    const [snapshot, capabilities] = await Promise.all([
-      this.snapshot(signal),
+    const [view, capabilities] = await Promise.all([
+      this.scopedView(signal),
       this.capabilities(signal),
     ]);
-    return { snapshot, capabilities };
+    return { snapshot: projectSession(view, capabilities), capabilities };
   }
   receipt(requestId: string) {
     return this.request<{
@@ -1501,7 +1540,7 @@ export async function* watchSession(
           !event.cursor ||
           /[\r\n]/.test(event.cursor) ||
           typeof event.sequence !== "string" ||
-          !/^[1-9]\d*$/.test(event.sequence)
+          !decimalSequence.test(event.sequence)
         )
           throw new Fault("PROTOCOL", "Invalid session event");
         const next = BigInt(event.sequence);

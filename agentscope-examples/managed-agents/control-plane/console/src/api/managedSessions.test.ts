@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { createManagedSession, listManagedSessions, normalizeManagedSession, updateManagedSession, type ManagedSessionWire } from './managedSessions';
-import { answerAgentActions, cancelAgentTurn, injectAgentContext, submitAgentTurn } from './agentSessions';
+import { answerAgentActions, cancelAgentTurn, canAnswerConfirmation, canControlTurn, injectAgentContext, submitAgentTurn } from './agentSessions';
 vi.mock('./auth', () => ({ getToken: () => null }));
 afterEach(() => vi.unstubAllGlobals());
 const resource: ManagedSessionWire = { id: 's', agentId: 'a', environmentId: 'e', lifecycle: 'active', definitionVersion: 'frozen', createdAt: 1, metadata: { metadata: { purpose: 'test' } }, resource: { agentVersion: 2 }, snapshot: { runs: [{ status: 'RUNNING' }] } };
@@ -33,4 +33,32 @@ it('submits Runs, sends typed controls, and authorizes only boolean confirmation
   expect(send.mock.calls.every(call => call[0] === '/v1/sessions/s/requests')).toBe(true);
   expect(JSON.parse(String(send.mock.calls[4][1]?.body))).toEqual({ operation: 'respond', payload: { runId: 'r', interactionId: 'tool', response: true } });
   await expect(answerAgentActions('s', 'r', [{ request_id: 'tool', output: 'invented' }], 'bad')).rejects.toThrow('Only confirmation');
+});
+
+it.each([
+  ['requires_action', true], ['running', true], ['pausing', true], ['paused', true],
+  ['completed', false], ['cancelled', false], ['cancelling', false], ['converted', false],
+] as const)('uses the unanswered interaction, not a wait key, for a %s turn', (status, actionable) => {
+  const turn = { id: 'r', sessionId: 's', createdAt: 0, status };
+  const action = { type: 'required_action.created', session_id: 's', data: { turn_id: 'r', kind: 'confirmation', request_id: 'decision' } };
+  expect(canAnswerConfirmation(['respond'], turn, action)).toBe(actionable);
+  expect(canAnswerConfirmation([], turn, action)).toBe(false);
+  expect(canAnswerConfirmation(['respond'], { ...turn, cancellationRequested: true }, action)).toBe(false);
+  expect(canAnswerConfirmation(['respond'], { ...turn, id: 'other' }, action)).toBe(false);
+  expect(canAnswerConfirmation(['respond'], turn, { ...action, data: { ...action.data, automatic: true } })).toBe(false);
+});
+
+it.each([
+  ['queued', true, false], ['running', true, true], ['requires_action', true, true],
+  ['pausing', true, true], ['paused', true, true], ['cancelling', false, false],
+  ['completed', false, false], ['converted', false, false], ['unknown', false, false],
+])('filters cancel and supplemental input by Turn status %s', (status, cancel, adjust) => {
+  const turn = { id: 'r', sessionId: 's', createdAt: 0, status: String(status) };
+  for (const command of ['cancel', 'steer', 'inject'] as const) {
+    const eligible = command === 'cancel' ? cancel : adjust;
+    expect(canControlTurn([command], turn, command)).toBe(eligible);
+    expect(canControlTurn(undefined, turn, command)).toBe(eligible ? undefined : false);
+    expect(canControlTurn([], turn, command)).toBe(false);
+    expect(canControlTurn([command], { ...turn, cancellationRequested: true }, command)).toBe(false);
+  }
 });

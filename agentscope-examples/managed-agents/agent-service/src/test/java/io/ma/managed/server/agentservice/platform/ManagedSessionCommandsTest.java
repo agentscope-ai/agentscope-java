@@ -40,6 +40,7 @@ import io.agentscope.durable.store.RecordObjectStore;
 import io.agentscope.extensions.durable.jdbc.JdbcRecordStore;
 import io.ma.managed.server.agentservice.execution.agentscope.AgentScopeExecution;
 import io.ma.managed.server.agentservice.execution.agentscope.ManagedAdmissions;
+import io.ma.managed.server.durable.ManagedAccess;
 import io.ma.managed.server.durable.ManagedProfile;
 import io.ma.managed.server.durable.ManagedProfileStore;
 import io.ma.managed.server.web.auth.JwtService;
@@ -50,10 +51,278 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.http.HttpHeaders;
 
 class ManagedSessionCommandsTest extends ManagedUserApiTestBase {
     @TempDir Path directory;
+
+    @ParameterizedTest
+    @CsvSource({
+        "read,'',false",
+        "invoke,submit steer convertQueuedToSteer inject resume signal withdraw,false",
+        "approve,respond respondTask,false",
+        "cancel,cancel,false",
+        "interact,'',true"
+    })
+    void privateCapabilitiesFollowHumanAndCredentialScopes(
+            String scope, String expectedCommands, boolean canInteract) {
+        try (var records = JdbcRecordStore.sqlite(directory.resolve("private.db"))) {
+            var profiles = new ManagedProfileStore(records, ManagedDurablePlatformTest.crypto());
+            var profile = ManagedDurablePlatformTest.profile("private");
+            var policy = (ObjectNode) ManagedDurablePlatformTest.policy();
+            var scopes = scope.equals("read") ? List.of("read") : List.of("read", scope);
+            ((ObjectNode) policy.required("humans")).set("member", DurableJson.value(scopes));
+            String digest = "f".repeat(64);
+            policy.set(
+                    "credentials",
+                    DurableJson.value(List.of(Map.of("hash", digest, "scopes", scopes))));
+            profiles.admit(profile, policy);
+            var sessions =
+                    new ManagedSessions(null, records, profiles, null, null, null, null, null);
+            var actors =
+                    List.of(
+                            Map.of("user", "member", "internal", false, "key_hash", ""),
+                            Map.of("user", "owner", "internal", false, "key_hash", digest));
+            for (var actor : actors) {
+                var capabilities =
+                        DurableJson.value(
+                                sessions.request(
+                                        profile.session().key(),
+                                        DurableJson.value(actor),
+                                        "capabilities",
+                                        DurableJson.value(Map.of()),
+                                        "caps"));
+                assertEquals(
+                        DurableJson.value(
+                                expectedCommands.isEmpty()
+                                        ? List.of()
+                                        : List.of(expectedCommands.split(" "))),
+                        capabilities.required("commands"));
+                for (String flag : List.of("files", "restore", "fork", "budget"))
+                    assertEquals(canInteract, capabilities.required(flag).booleanValue(), flag);
+                for (String flag : List.of("checkpoints", "artifacts"))
+                    assertEquals(true, capabilities.required(flag).booleanValue(), flag);
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "owner,read,false,''",
+        "contributor,read,false,''",
+        "owner,read invoke,false,submit steer steerTask retryTask",
+        "owner,read cancel,false,cancel cancelTask",
+        "owner,read approve,false,respond respondTask teamAudit reauthorizeTask reconcileTask",
+        "approver,read,true,''",
+        "approver,read approve,true,teamAudit",
+        "contributor,read invoke approve cancel,false,submit steer steerTask",
+        "approver,read invoke approve cancel,false,respond respondTask teamAudit reauthorizeTask"
+                + " reconcileTask",
+        "viewer,read invoke approve cancel,false,''"
+    })
+    void sharedTeamCommandsRespectOwnerScopesAndParticipantRole(
+            String role, String ownerScopes, boolean archived, String expectedCommands) {
+        try (var records = JdbcRecordStore.sqlite(directory.resolve("shared.db"))) {
+            var profiles = new ManagedProfileStore(records, ManagedDurablePlatformTest.crypto());
+            var profile = ManagedDurablePlatformTest.profile("shared", true, true);
+            var policy =
+                    ((ObjectNode) ManagedDurablePlatformTest.policy()).put("collaborative", true);
+            ((ObjectNode) policy.required("humans"))
+                    .set("owner", DurableJson.value(List.of(ownerScopes.split(" "))));
+            profiles.admit(profile, policy);
+            boolean owner = role.equals("owner");
+            records.transaction(
+                    SessionSharing.scope(profile),
+                    tx -> {
+                        if (archived) tx.put("platform:lifecycle", DurableJson.value("archived"));
+                        if (!owner)
+                            tx.put(
+                                    ManagedAccess.MEMBERS,
+                                    DurableJson.value(
+                                            Map.of(
+                                                    "member",
+                                                    Map.of(
+                                                            "user",
+                                                            "member",
+                                                            "role",
+                                                            role,
+                                                            "grant",
+                                                            "g",
+                                                            "expiresAt",
+                                                            tx.now() + 120000))));
+                        return null;
+                    });
+            var actor =
+                    owner
+                            ? ManagedDurablePlatformTest.ACTOR
+                            : DurableJson.value(
+                                    Map.of(
+                                            "user",
+                                            "member",
+                                            "internal",
+                                            false,
+                                            "key_hash",
+                                            "",
+                                            "grant",
+                                            "g"));
+            var sessions =
+                    new ManagedSessions(null, records, profiles, null, null, null, null, null);
+            var key = profile.session().key();
+            var empty = DurableJson.value(Map.of());
+            var caps =
+                    DurableJson.value(sessions.request(key, actor, "capabilities", empty, "caps"));
+            List<String> expected =
+                    expectedCommands.isEmpty() ? List.of() : List.of(expectedCommands.split(" "));
+            assertEquals(DurableJson.value(expected), caps.required("commands"));
+            if (expected.contains("teamAudit"))
+                assertEquals(List.of(), sessions.request(key, actor, "teamAudit", empty, "audit"));
+            else
+                assertThrows(
+                        SecurityException.class,
+                        () -> sessions.request(key, actor, "teamAudit", empty, "audit"));
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "private,owner,false,false,false",
+        "private,owner,true,false,true",
+        "private,owner,true,true,false",
+        "shared,approver,true,false,true",
+        "team,approver,false,false,false",
+        "team,approver,true,false,true",
+        "team,approver,true,true,false",
+        "team,viewer,true,false,false"
+    })
+    void inboxAndCapabilitiesUseCurrentApprovalAuthority(
+            String mode, String role, boolean ownerCanApprove, boolean archived, boolean expected) {
+        try (var records = JdbcRecordStore.sqlite(directory.resolve("inbox.db"))) {
+            var profiles = new ManagedProfileStore(records, ManagedDurablePlatformTest.crypto());
+            boolean shared = !mode.equals("private");
+            var profile = ManagedDurablePlatformTest.profile("inbox", shared, mode.equals("team"));
+            var key = profile.session().key();
+            var policy =
+                    ((ObjectNode) ManagedDurablePlatformTest.policy()).put("collaborative", shared);
+            if (!ownerCanApprove)
+                ((ObjectNode) policy.required("humans"))
+                        .set("owner", DurableJson.value(List.of("read")));
+            profiles.admit(profile, policy);
+            String user = shared ? "member" : "owner";
+            records.transaction(
+                    key.storageKey(),
+                    tx -> {
+                        if (archived)
+                            tx.scope(ManagedTasks.scope(key))
+                                    .put("platform:lifecycle", DurableJson.value("archived"));
+                        if (shared)
+                            tx.scope(ManagedTasks.scope(key))
+                                    .put(
+                                            ManagedAccess.MEMBERS,
+                                            DurableJson.value(
+                                                    Map.of(
+                                                            user,
+                                                            Map.of(
+                                                                    "user",
+                                                                    user,
+                                                                    "role",
+                                                                    role,
+                                                                    "grant",
+                                                                    "g",
+                                                                    "expiresAt",
+                                                                    tx.now() + 120000))));
+                        ManagedInbox.register(tx, profile);
+                        var inbox = tx.scope(ManagedInbox.scope(user));
+                        for (String task : List.of("root", "child")) {
+                            var event =
+                                    Map.of(
+                                            "id",
+                                            task,
+                                            "sessionId",
+                                            key.sessionId(),
+                                            "taskId",
+                                            task.equals("root") ? key.sessionId() : "child-inbox",
+                                            "interactionId",
+                                            "approval");
+                            inbox.put("event:0:" + task, DurableJson.value(event));
+                        }
+                        inbox.put(
+                                "event:1:done",
+                                DurableJson.value(
+                                        Map.of("id", "done", "sessionId", key.sessionId())));
+                        return null;
+                    });
+            var jwt = new JwtService("fixture-signing-secret-of-at-least-thirty-two-bytes");
+            var control = mock(ManagedControlPlane.class);
+            when(control.account(eq("userId"), eq(user), any()))
+                    .thenReturn(DurableJson.value(Map.of("username", user)));
+            var sessions =
+                    new ManagedSessions(null, records, profiles, null, null, control, jwt, null);
+            var headers = new HttpHeaders();
+            headers.setBearerAuth(jwt.generate(user, user, List.of()));
+            var caps =
+                    DurableJson.value(
+                            sessions.request(
+                                    key,
+                                    sessions.actor(key, headers),
+                                    "capabilities",
+                                    DurableJson.value(Map.of()),
+                                    "caps"));
+            var commands = DurableJson.convert(caps.required("commands"), List.class);
+            assertEquals(expected, commands.contains("respond"));
+            boolean childExpected = expected && !mode.equals("shared");
+            assertEquals(childExpected, commands.contains("respondTask"));
+            var rows =
+                    DurableJson.value(
+                                    sessions.inbox(
+                                            headers, DurableJson.value(Map.of("view", "tasks"))))
+                            .required("items");
+            if (archived) {
+                assertEquals(0, rows.size());
+                return;
+            }
+            assertEquals(3, rows.size());
+            assertEquals("child", rows.required(0).required("id").asText());
+            assertEquals(childExpected, rows.required(0).required("canRespond").booleanValue());
+            assertEquals(expected, rows.required(1).required("canRespond").booleanValue());
+            assertEquals(false, rows.required(2).required("canRespond").booleanValue());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void budgetCapabilityMatchesSessionAccess(boolean collaborative) {
+        try (var records = JdbcRecordStore.sqlite(directory.resolve("budget.db"))) {
+            var profiles = new ManagedProfileStore(records, ManagedDurablePlatformTest.crypto());
+            var profile = ManagedDurablePlatformTest.profile("budget", collaborative);
+            var policy = (ObjectNode) ManagedDurablePlatformTest.policy();
+            profiles.admit(profile, policy.put("collaborative", collaborative));
+            var sessions =
+                    new ManagedSessions(null, records, profiles, null, null, null, null, null);
+            var key = profile.session().key();
+            var actor = ManagedDurablePlatformTest.ACTOR;
+            var empty = DurableJson.value(Map.of());
+            var capabilities =
+                    DurableJson.value(sessions.request(key, actor, "capabilities", empty, "caps"));
+            assertEquals(DurableJson.value(!collaborative), capabilities.required("budget"));
+            var update = DurableJson.value(Map.of("expectedRevision", 0, "maxModelCalls", 12));
+            if (collaborative) {
+                assertThrows(
+                        SecurityException.class,
+                        () -> sessions.request(key, actor, "budget", empty, "read"));
+                assertThrows(
+                        SecurityException.class,
+                        () -> sessions.request(key, actor, "budget.set", update, "set"));
+            } else {
+                sessions.request(key, actor, "budget.set", update, "set");
+                var budget =
+                        DurableJson.value(sessions.request(key, actor, "budget", empty, "read"));
+                assertEquals(12, budget.required("maxModelCalls").asInt());
+            }
+        }
+    }
 
     @Test
     void publishedResourceWithoutASessionSurvivesRetriesAndRevocation() {
@@ -394,6 +663,8 @@ class ManagedSessionCommandsTest extends ManagedUserApiTestBase {
                                     DurableJson.hash(List.of(receipt.runId(), "call")),
                                     "response",
                                     true));
+            var tasks = new ManagedTasks(new AgentScopeExecution(userRuntime), records);
+            assertEquals(1, tasks.tree(key, receipt.runId()).pending());
             assertThrows(
                     DurableException.class,
                     () ->
@@ -403,6 +674,7 @@ class ManagedSessionCommandsTest extends ManagedUserApiTestBase {
                                     "respond",
                                     answer,
                                     "approval"));
+            assertEquals(0, tasks.tree(key, receipt.runId()).pending());
             var next =
                     backend.claim(new ThreadKey(key, "main"), "recovered", Duration.ofSeconds(30))
                             .orElseThrow();

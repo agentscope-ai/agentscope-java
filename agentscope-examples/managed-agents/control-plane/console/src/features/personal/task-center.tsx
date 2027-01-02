@@ -520,6 +520,7 @@ function Tree({
 }) {
   const { scopedPath } = useControlPlaneScope();
   const [decisions, setDecisions] = useState<TeamDecision[]>([]);
+  const [commands, setCommands] = useState<string[]>([]);
   const [data, show] = useState<TaskTree>(),
     [error, fail] = useState("");
   useEffect(() => {
@@ -527,12 +528,14 @@ function Tree({
       timer: number;
     const poll = async () => {
       try {
-        const t = await session.taskTree(focus || undefined);
-        if (teamwork && (role === "owner" || role === "approver")) {
-          const entries = await session.teamAudit();
-          if (!disposed) setDecisions(entries);
-        }
+        const [t, capabilities] = await Promise.all([
+          session.taskTree(focus || undefined), session.capabilities(),
+        ]);
+        const granted = Array.isArray(capabilities.commands) ? capabilities.commands : [];
+        const entries = teamwork && granted.includes("teamAudit") ? await session.teamAudit() : [];
         if (!disposed) {
+          setDecisions(entries);
+          setCommands(granted);
           show(t);
           fail("");
         }
@@ -598,7 +601,7 @@ function Tree({
                 )}
               </pre>
               {i.kind === "confirmation" &&
-                (!role || role === "owner" || role === "approver") && (
+                commands.includes("respondTask") && (
                   <div className="row">
                     <button
                       className="primary"
@@ -627,18 +630,18 @@ function Tree({
             </div>
           ))}
         {t.parentId &&
-          (!role || role === "owner" || role === "contributor") &&
+          (commands.includes("steerTask") || commands.includes("cancelTask")) &&
           !finished(t.status) && (
             <div className="row">
-              <button
+              {commands.includes("steerTask") && <button
                 onClick={() => {
                   const text = prompt("给 " + t.worker + " 补充指令")?.trim();
                   if (text) act(() => session.steerTask(t, text), "已提交");
                 }}
               >
                 补充指令
-              </button>
-              {(!role || role === "owner") && (
+              </button>}
+              {commands.includes("cancelTask") && (
                 <button
                   className="danger"
                   onClick={() => {
@@ -652,7 +655,7 @@ function Tree({
             </div>
           )}
         {teamwork &&
-          role === "owner" &&
+          commands.includes("retryTask") &&
           t.parentId &&
           roots.some(
             (root) => root.runId === t.rootRunId && root.status === "SUCCEEDED",
@@ -708,14 +711,14 @@ function Tree({
                 {new Date(d.budget.deadline).toLocaleString()}
               </small>
             )}
-            {["UNKNOWN", "NOT_FOUND"].includes(d.state) && (
+            {commands.includes("reconcileTask") && ["UNKNOWN", "NOT_FOUND"].includes(d.state) && (
               <button
                 onClick={() => act(() => session.reconcileTask(d), "已查证")}
               >
                 查询原工单
               </button>
             )}
-            {["REAUTH_REQUIRED", "NOT_FOUND"].includes(d.state) && (
+            {commands.includes("reauthorizeTask") && ["REAUTH_REQUIRED", "NOT_FOUND"].includes(d.state) && (
               <button
                 onClick={() => {
                   if (confirm("重新授权创建此工单？"))

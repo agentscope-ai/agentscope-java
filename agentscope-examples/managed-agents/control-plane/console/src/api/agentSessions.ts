@@ -1,3 +1,4 @@
+import { confirmationAnsweredBy } from '@agentscope-ai/managed-agents-sdk';
 import { authHeaders, readApiError } from './http';
 import { managedRequest, managedSessionCreateBody, normalizeManagedSession, type ManagedSession, type ManagedSessionWire, type CreateManagedSessionRequest } from './managedSessions';
 
@@ -16,6 +17,7 @@ export interface AgentTurn {
   id: string;
   sessionId: string;
   status: string;
+  cancellationRequested?: boolean;
   createdAt: number;
   updatedAt?: number;
   admissionSequence?: number;
@@ -33,6 +35,9 @@ export interface AgentSessionSnapshot {
   runs: AgentSessionEvent[];
   steps?: AgentSessionEvent[];
   required_actions: AgentSessionEvent[];
+  // Pending confirmations hidden by a live answer must survive snapshot/stream handoff.
+  pending_actions?: AgentSessionEvent[];
+  approval_signals?: Record<string, Record<string, unknown>>;
   tools?: AgentSessionEvent[];
   inputs?: AgentSessionEvent[];
   action_commands?: AgentSessionEvent[];
@@ -105,6 +110,7 @@ export function decodeSessionEvent(session: string, event: DurableEvent): AgentS
     data.status = type.slice(5);
   } else if (type.startsWith('interaction.') && data.kind === 'confirmation' && !data.automatic) {
     type = type === 'interaction.requested' ? 'required_action.created' : 'required_action.resolved';
+    data.turnId = event.turnId ?? data.turnId;
     data.request_id = data.id; data.tool_call = data.call;
   } else if (type.startsWith('tool.')) {
     const call = obj(data.call), result = obj(data.result);
@@ -116,7 +122,7 @@ export function decodeSessionEvent(session: string, event: DurableEvent): AgentS
   }
   return { schema_version: 1, id: event.eventId, session_id: session, cursor: event.cursor, type, data };
 }
-export const getAgentSessionSnapshot = async (session: string, signal?: AbortSignal): Promise<AgentSessionSnapshot> => {
+export const getAgentSessionSnapshot = async (session: string, signal?: AbortSignal, artifactsSupported?: boolean): Promise<AgentSessionSnapshot> => {
   const wire = await request<ManagedSessionWire & { snapshot: DurableSnapshot }>(path(session), { signal });
   const snapshot: AgentSessionSnapshot = { session: normalizeManagedSession(wire), as_of: wire.snapshot.cursor, sequence: wire.snapshot.sequence,
     items: [], turns: [], runs: [], tools: [], inputs: [], required_actions: [], usage: {} };
@@ -129,12 +135,24 @@ export const getAgentSessionSnapshot = async (session: string, signal?: AbortSig
       content: [{ type: 'text', text: message.text }], status: message.complete ? 'completed' : 'in_progress' },
   }));
   for (const run of wire.snapshot.runs) snapshot.turns.push(event('turn.' + status(run.status), { turn_id: run.runId, status: status(run.status) }));
-  for (const interaction of Object.values(projection.interactions ?? {})) if (interaction.status === 'pending' && interaction.kind === 'confirmation' && !interaction.automatic)
-    snapshot.required_actions.push(event('required_action.created', { ...interaction, turn_id: interaction.turnId ?? interaction.runId, request_id: interaction.id, tool_call: interaction.call }));
+  snapshot.approval_signals = projection.signals ?? {};
+  const answered = confirmationAnsweredBy(snapshot.approval_signals);
+  const pending: AgentSessionEvent[] = [];
+  for (const interaction of Object.values(projection.interactions ?? {})) {
+    if (interaction.kind !== 'confirmation' || interaction.status !== 'pending' || interaction.automatic) continue;
+    const action = event('required_action.created', { ...interaction, turn_id: interaction.turnId ?? interaction.runId, request_id: interaction.id, tool_call: interaction.call });
+    pending.push(action);
+    if (!answered(interaction.turnId, interaction.key)) snapshot.required_actions.push(action);
+  }
+  if (pending.length !== snapshot.required_actions.length) snapshot.pending_actions = pending;
   for (const value of Object.values(projection.tools ?? {})) {
     const data = obj(value.data);
     snapshot.tools!.push(decodeSessionEvent(session, { schemaVersion: '1', eventId: String(value.eventId), session: { namespace: '', sessionId: session },
       runId: String(value.turnId ?? value.runId ?? data.runId ?? ''), sequence: String(value.sequence ?? '1'), cursor: wire.snapshot.cursor, type: String(value.type), data }));
+  }
+  if (!(artifactsSupported ?? (await getAgentSessionCapabilities(session, signal)).capabilities.artifacts)) {
+    snapshot.artifacts = [];
+    return snapshot;
   }
   const artifacts: DurableFile[] = [];
   let after: string | null = null;
@@ -158,6 +176,7 @@ export const listAgentSessionEvents = async (session: string, after?: string, li
 };
 function normalizeTurn(session: string, run: DurableRun): AgentTurn {
   return { id: run.runId, sessionId: session, status: status(run.status), createdAt: 0, updatedAt: run.revision,
+    cancellationRequested: run.cancellationRequested,
     ...(run.error ? { error: { code: 'RUN_FAILED', message: run.error } } : {}) };
 }
 export const listAgentTurns = async (session: string) => (await listAgentTurnPage(session)).data;
@@ -169,35 +188,30 @@ export const listAgentTurnPage = async (session: string, after?: string, filter?
 };
 export const getAgentTurn = async (session: string, turn: string, signal?: AbortSignal) =>
   normalizeTurn(session, await managedRequest<DurableRun>(session, 'run', { runId: turn }, 'read', signal));
-export interface AgentTurnCapabilities {
-  runtime_kind: string;
-  configuration_revision: string;
-  available_commands: string[];
-  supported_commands: Record<string, boolean>;
-  checkpoint_restore: boolean;
-  action_scope: string;
-  files: boolean;
-  file_input: boolean;
-  artifacts: boolean;
-}
 export interface AgentSessionCapabilities {
   session_id: string; runtime_kind: string; configuration_revision: string;
+  commands: string[];
   capabilities: { files: boolean; file_input: boolean; artifacts: boolean; budget?: boolean;
     checkpoints?: boolean; checkpoint_restore?: boolean; fork?: boolean };
 }
 export const getAgentSessionCapabilities = async (session: string, signal?: AbortSignal): Promise<AgentSessionCapabilities> => {
-  const value = await managedRequest<{ files: boolean; artifacts: boolean; checkpoints: boolean; restore: boolean; fork: boolean }>(session, 'capabilities', {}, 'read', signal);
-  return { session_id: session, runtime_kind: 'managed', configuration_revision: '', capabilities: {
-    files: value.files, file_input: false, artifacts: value.artifacts, checkpoints: value.checkpoints, checkpoint_restore: value.restore, fork: value.fork, budget: true } };
+  const value = await managedRequest<{ commands: string[]; budget?: boolean; files: boolean; artifacts: boolean; checkpoints: boolean; restore: boolean; fork: boolean }>(session, 'capabilities', {}, 'read', signal);
+  return { session_id: session, runtime_kind: 'managed', configuration_revision: '', commands: Array.isArray(value.commands) ? value.commands : [], capabilities: {
+    files: value.files, file_input: false, artifacts: value.artifacts, checkpoints: value.checkpoints, checkpoint_restore: value.restore, fork: value.fork, budget: value.budget === true } };
 };
-export const getAgentTurnCapabilities = async (session: string, turn: string, signal?: AbortSignal): Promise<AgentTurnCapabilities> => {
-  const run = await managedRequest<DurableRun>(session, 'run', { runId: turn }, 'read', signal);
-  const active = !['SUCCEEDED', 'FAILED', 'CANCELLED'].includes(run.status);
-  const commands = active ? ['cancel', 'steer', 'inject', ...(run.waiting?.key.startsWith('interaction:') ? ['actions'] : [])] : [];
-  return { runtime_kind: 'managed', configuration_revision: '', available_commands: commands,
-    supported_commands: Object.fromEntries(commands.map(name => [name, true])), checkpoint_restore: false,
-    action_scope: turn, files: false, file_input: false, artifacts: false };
-};
+export function canControlTurn(commands: string[] | undefined, turn: AgentTurn | undefined, command: 'cancel' | 'steer' | 'inject') {
+  if (!turn || turn.cancellationRequested) return false;
+  const started = ['running', 'requires_action', 'pausing', 'paused'].includes(turn.status);
+  if (!started && !(command === 'cancel' && turn.status === 'queued')) return false;
+  return commands?.includes(command);
+}
+/** The required-actions projection has already reconciled accepted and withdrawn responses. */
+export function canAnswerConfirmation(commands: string[], turn: AgentTurn | undefined, action: AgentSessionEvent) {
+  return commands.includes('respond') && !!turn && !turn.cancellationRequested &&
+    ['queued', 'running', 'requires_action', 'pausing', 'paused'].includes(turn.status) &&
+    action.data.turn_id === turn.id && action.data.kind === 'confirmation' && !action.data.automatic &&
+    action.type === 'required_action.created' && typeof action.data.request_id === 'string' && !!action.data.request_id;
+}
 /** An older registry page must not replace a status already refreshed from a live event. */
 export function mergeAgentTurns(previous: AgentTurn[], incoming: AgentTurn[], fresh = false): AgentTurn[] {
   const merged = new Map(previous.map(turn => [turn.id, turn]));
@@ -223,12 +237,14 @@ export const submitAgentTurn = async (session: string, message: string | AgentIn
 };
 export const cancelAgentTurn = (session: string, turn: string, key: string = crypto.randomUUID()) =>
   managedRequest(session, 'cancel', { runId: turn }, key);
+export const answerAgentConfirmation = (session: string, turn: string, interactionId: string, response: boolean, key: string) =>
+  managedRequest(session, 'respond', { runId: turn, interactionId, response }, key);
 export const answerAgentActions = async (session: string, turn: string, answers: ActionAnswer[], key: string) => {
   for (const answer of answers) {
     if (typeof answer.allow !== 'boolean') throw new Error('Only confirmation decisions are accepted');
     const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify([key, answer.request_id])));
     const inputKey = [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, '0')).join('');
-    await managedRequest(session, 'respond', { runId: turn, interactionId: answer.request_id, response: answer.allow }, inputKey);
+    await answerAgentConfirmation(session, turn, answer.request_id, answer.allow, inputKey);
   }
 };
 export const answerAgentSignal = (session: string, turn: string, requestId: string, valueJson: string, key: string) =>
@@ -288,6 +304,9 @@ export const setAgentBudget = (session: string, maxModelCalls: number, expectedR
 export class AgentStreamError extends Error {
   constructor(message: string, readonly status: number) { super(message); }
 }
+class ExpiredStreamCursor extends AgentStreamError {
+  constructor(message: string) { super(message, 410); }
+}
 function pause(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise(resolve => {
     const finish = () => { clearTimeout(timer); signal.removeEventListener('abort', finish); resolve(); };
@@ -328,10 +347,13 @@ export async function streamAgentSession(session: string, options: {
   let cursor = options.after ?? '';
   let sequence: bigint | undefined;
   let delay = 500;
+  let resyncError: ExpiredStreamCursor | undefined;
   while (!options.signal.aborted) {
     let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
     try {
       const restored = await options.onReady?.();
+      if (options.signal.aborted) return;
+      if (!restored && resyncError) throw resyncError;
       if (restored) {
         if (!/^(0|[1-9][0-9]*)$/.test(restored.sequence) || /[\r\n]/.test(restored.cursor)) throw new AgentStreamError('Invalid snapshot cursor', 400);
         cursor = restored.cursor; sequence = BigInt(restored.sequence);
@@ -339,7 +361,11 @@ export async function streamAgentSession(session: string, options: {
       const res = await fetch(`${path(session)}/events/stream${options.preview === false ? '' : '?deltas=MESSAGE,THINKING'}`, {
         headers: { ...authHeaders(), Accept: 'text/event-stream', ...(cursor ? { 'Last-Event-ID': cursor } : {}) }, signal: options.signal,
       });
-      if (!res.ok) throw new AgentStreamError((await readApiError(res, 'Event stream failed')).message, res.status);
+      if (!res.ok) {
+        const { message } = await readApiError(res, 'Event stream failed');
+        if (res.status === 410) throw new ExpiredStreamCursor(message);
+        throw new AgentStreamError(message, res.status);
+      }
       if (!res.body) throw new Error('Event stream has no body');
       options.onConnection?.('connected');
       reader = res.body.getReader();
@@ -347,7 +373,7 @@ export async function streamAgentSession(session: string, options: {
       let buffer = '', data: string[] = [], eventType = '';
       const emit = async () => {
         if (data.length) {
-          if (eventType === 'resync') throw new AgentStreamError('Event cursor expired; reload the snapshot', 410);
+          if (eventType === 'resync') throw new ExpiredStreamCursor('Event cursor expired; reload the snapshot');
           const wire = JSON.parse(data.join('\n')) as DurableEvent;
           const preview = !wire.cursor && !wire.sequence ? decodePreview(session, eventType, wire) : undefined;
           if (preview) {
@@ -360,7 +386,7 @@ export async function streamAgentSession(session: string, options: {
             throw new AgentStreamError('Unsupported event schema or session scope', 400);
           const next = BigInt(wire.sequence);
           if (sequence !== undefined && next > sequence + 1n) throw new AgentStreamError('Event gap requires a fresh snapshot', 409);
-          if (sequence === undefined || next > sequence) { await options.onEvent(event); sequence = next; cursor = wire.cursor; }
+          if (sequence === undefined || next > sequence) { await options.onEvent(event); sequence = next; cursor = wire.cursor; resyncError = undefined; }
         }
         data = []; eventType = '';
       };
@@ -370,7 +396,7 @@ export async function streamAgentSession(session: string, options: {
         buffer += decoder.decode(chunk.value, { stream: true });
         if (buffer.length > 16 * 1024 * 1024) throw new AgentStreamError('SSE frame exceeds client limit', 413);
         let newline: number;
-        while ((newline = buffer.indexOf('\n')) >= 0) {
+        while (!options.signal.aborted && (newline = buffer.indexOf('\n')) >= 0) {
           const line = buffer.slice(0, newline).replace(/\r$/, ''); buffer = buffer.slice(newline + 1);
           if (!line) { await emit(); delay = 500; }
           else if (line.startsWith('event:')) eventType = line.slice(6).trim();
@@ -380,10 +406,13 @@ export async function streamAgentSession(session: string, options: {
       }
     } catch (error) {
       if (options.signal.aborted) return;
-      // Auth, bad/expired cursors and incompatible schemas need caller intervention (usually a fresh snapshot).
-      if (error instanceof AgentStreamError && error.status >= 400 && error.status < 500 && error.status !== 429) throw error;
-      if (!(error instanceof TypeError) && !(error instanceof AgentStreamError)) throw error;
-      await options.onUnavailable?.();
+      // Refresh once per loss of continuity, not once per successful HTTP connection or preview.
+      if (error instanceof ExpiredStreamCursor && options.onReady && !resyncError) resyncError = error;
+      else {
+        if (error instanceof AgentStreamError && error.status >= 400 && error.status < 500 && error.status !== 429) throw error;
+        if (!(error instanceof TypeError) && !(error instanceof AgentStreamError)) throw error;
+        await options.onUnavailable?.();
+      }
     } finally { await reader?.cancel().catch(() => {}); reader?.releaseLock(); }
     if (!options.signal.aborted) {
       options.onConnection?.('reconnecting'); await pause(delay, options.signal); delay = Math.min(delay * 2, 10000);
