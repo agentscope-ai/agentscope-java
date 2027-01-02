@@ -27,25 +27,34 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 class QuartzAgentSchedulerRegistry {
 
-    private static final Map<String, QuartzAgentScheduler> REGISTRY = new ConcurrentHashMap<>();
+    private static final Map<String, Registration> REGISTRY = new ConcurrentHashMap<>();
 
     /**
-     * Register a QuartzAgentScheduler instance with the given ID.
-     *
-     * @param id       The ID to associate with the scheduler
-     * @param scheduler The QuartzAgentScheduler instance to register
+     * Claim an ID before creating Quartz resources. Publish the wrapper before starting Quartz.
      */
-    static void register(String id, QuartzAgentScheduler scheduler) {
-        REGISTRY.put(id, scheduler);
+    static Registration reserve(String id) {
+        Registration registration = new Registration(id);
+        if (REGISTRY.putIfAbsent(id, registration) != null) {
+            throw new IllegalStateException("Quartz scheduler ID already in use: " + id);
+        }
+        return registration;
     }
 
-    /**
-     * Unregister the QuartzAgentScheduler instance associated with the given ID.
-     *
-     * @param id The ID of the scheduler to unregister
-     */
-    static void unregister(String id) {
-        REGISTRY.remove(id);
+    static final class Registration {
+        final String id;
+        private volatile QuartzAgentScheduler scheduler;
+
+        private Registration(String id) {
+            this.id = id;
+        }
+
+        void publish(QuartzAgentScheduler scheduler) {
+            this.scheduler = scheduler;
+        }
+
+        void release() {
+            REGISTRY.remove(id, this);
+        }
     }
 
     /**
@@ -55,6 +64,7 @@ class QuartzAgentSchedulerRegistry {
      * @return The QuartzAgentScheduler instance, or null if no such scheduler exists
      */
     static QuartzAgentScheduler get(String id) {
-        return REGISTRY.get(id);
+        Registration registration = REGISTRY.get(id);
+        return registration == null ? null : registration.scheduler;
     }
 }

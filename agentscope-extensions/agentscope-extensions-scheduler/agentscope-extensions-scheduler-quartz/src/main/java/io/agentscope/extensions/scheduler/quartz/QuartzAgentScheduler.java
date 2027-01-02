@@ -27,10 +27,13 @@ import io.agentscope.extensions.scheduler.config.ScheduleConfig;
 import io.agentscope.extensions.scheduler.config.ScheduleMode;
 import java.util.ArrayList;
 import java.util.Date;
+import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TimeZone;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import org.quartz.CronScheduleBuilder;
 import org.quartz.CronTrigger;
@@ -117,23 +120,35 @@ public class QuartzAgentScheduler implements AgentScheduler {
 
     private static final Logger logger = LoggerFactory.getLogger(QuartzAgentScheduler.class);
 
+    // Shared only while operations are in flight. Distinct Scheduler facades may share a store,
+    // but Quartz exposes no conditional delete for that case. Never call Quartz under this lock.
+    private static final Map<Scheduler, Set<String>> RESERVATIONS = new IdentityHashMap<>();
+
     private final Scheduler scheduler;
     private final Map<String, QuartzScheduleAgentTask> tasks = new ConcurrentHashMap<>();
-    private final String schedulerId;
+    private final QuartzAgentSchedulerRegistry.Registration registration;
 
-    private QuartzAgentScheduler(Scheduler scheduler, String schedulerId) {
+    private QuartzAgentScheduler(
+            Scheduler scheduler, QuartzAgentSchedulerRegistry.Registration registration) {
         if (scheduler == null) {
             throw new IllegalArgumentException("Scheduler must not be null");
         }
         this.scheduler = scheduler;
-        this.schedulerId = schedulerId;
+        this.registration = registration;
     }
 
-    /**
-     * Register this scheduler instance in the registry.
-     */
-    private void register() {
-        QuartzAgentSchedulerRegistry.register(schedulerId, this);
+    boolean reserve(String name) {
+        synchronized (RESERVATIONS) {
+            return RESERVATIONS.computeIfAbsent(scheduler, ignored -> new HashSet<>()).add(name);
+        }
+    }
+
+    void release(String name) {
+        synchronized (RESERVATIONS) {
+            Set<String> names = RESERVATIONS.get(scheduler);
+            names.remove(name);
+            if (names.isEmpty()) RESERVATIONS.remove(scheduler);
+        }
     }
 
     /**
@@ -215,18 +230,43 @@ public class QuartzAgentScheduler implements AgentScheduler {
             throw new IllegalArgumentException("Agent name must not be null or empty");
         }
 
-        // Check if already scheduled
-        if (tasks.containsKey(jobName)) {
-            logger.warn("Task '{}' is already scheduled, returning existing task", jobName);
-            return tasks.get(jobName);
+        if (!reserve(jobName)) throw new IllegalStateException("Task name is busy: " + jobName);
+        try {
+            QuartzScheduleAgentTask existing = tasks.get(jobName);
+            if (existing != null) {
+                try {
+                    if (isManualTask(existing)
+                            || existing.matchesJob(scheduler.getJobDetail(existing.getJobKey()))) {
+                        // A previous write may have failed with an unreadable store outcome.
+                        existing.markRegistered();
+                        logger.warn(
+                                "Task '{}' is already scheduled, returning existing task", jobName);
+                        return existing;
+                    }
+                } catch (SchedulerException e) {
+                    throw new RuntimeException("Failed to check registration: " + jobName, e);
+                }
+                tasks.remove(jobName, existing);
+                existing.retire();
+            }
+            return registerTask(jobName, runtimeConfig, scheduleConfig, input);
+        } finally {
+            release(jobName);
         }
+    }
 
+    private QuartzScheduleAgentTask registerTask(
+            String jobName,
+            RuntimeAgentConfig runtimeConfig,
+            ScheduleConfig scheduleConfig,
+            Msg input) {
         JobKey jobKey = new JobKey(jobName, "agentscope-quartz");
+        ScheduleMode mode = scheduleConfig.getScheduleMode();
         JobDetail jobDetail =
                 JobBuilder.newJob(AgentQuartzJob.class)
                         .withIdentity(jobKey)
                         .storeDurably(true)
-                        .usingJobData("schedulerId", schedulerId)
+                        .usingJobData("schedulerId", registration.id)
                         .usingJobData("taskName", jobName)
                         .build();
 
@@ -240,10 +280,13 @@ public class QuartzAgentScheduler implements AgentScheduler {
             }
         }
 
+        String fixedDelayTriggerGroup =
+                mode == ScheduleMode.FIXED_DELAY
+                        ? "agentscope-fixed-delay-" + UUID.randomUUID()
+                        : null;
         QuartzScheduleAgentTask task =
-                new QuartzScheduleAgentTask(runtimeConfig, scheduleConfig, this, jobKey, scheduler);
-
-        ScheduleMode mode = scheduleConfig.getScheduleMode();
+                new QuartzScheduleAgentTask(
+                        runtimeConfig, scheduleConfig, this, jobKey, fixedDelayTriggerGroup);
         if (mode == ScheduleMode.FIXED_RATE) {
             if (scheduleConfig.getFixedRate() == null || scheduleConfig.getFixedRate() <= 0) {
                 throw new IllegalArgumentException(
@@ -268,6 +311,7 @@ public class QuartzAgentScheduler implements AgentScheduler {
                         ? new Date(System.currentTimeMillis() + initialDelay)
                         : new Date();
 
+        Trigger trigger = null;
         try {
             if (mode == ScheduleMode.CRON) {
                 CronScheduleBuilder csb =
@@ -275,36 +319,58 @@ public class QuartzAgentScheduler implements AgentScheduler {
                 if (scheduleConfig.getZoneId() != null) {
                     csb = csb.inTimeZone(TimeZone.getTimeZone(scheduleConfig.getZoneId()));
                 }
-                Trigger trigger =
+                trigger =
                         TriggerBuilder.newTrigger()
-                                .withIdentity(jobKey.getName(), jobKey.getGroup())
+                                .withIdentity(recurringTriggerKey(jobKey))
                                 .startAt(startAt)
                                 .withSchedule(csb)
                                 .build();
-                scheduler.scheduleJob(jobDetail, trigger);
             } else if (mode == ScheduleMode.FIXED_RATE) {
                 SimpleScheduleBuilder ssb =
                         SimpleScheduleBuilder.simpleSchedule()
                                 .withIntervalInMilliseconds(scheduleConfig.getFixedRate())
                                 .repeatForever();
-                Trigger trigger =
+                trigger =
                         TriggerBuilder.newTrigger()
-                                .withIdentity(jobKey.getName(), jobKey.getGroup())
+                                .withIdentity(recurringTriggerKey(jobKey))
                                 .startAt(startAt)
                                 .withSchedule(ssb)
                                 .build();
-                scheduler.scheduleJob(jobDetail, trigger);
             } else if (mode == ScheduleMode.FIXED_DELAY) {
-                Trigger trigger =
+                trigger =
                         TriggerBuilder.newTrigger()
-                                .withIdentity(jobKey.getName(), jobKey.getGroup())
+                                .withIdentity(jobKey.getName(), fixedDelayTriggerGroup)
                                 .startAt(startAt)
                                 .build();
                 jobDetail.getJobDataMap().put("fixedDelay", scheduleConfig.getFixedDelay());
-                scheduler.scheduleJob(jobDetail, trigger);
+                jobDetail.getJobDataMap().put("fixedDelayTriggerGroup", fixedDelayTriggerGroup);
             }
 
+            // A start-now trigger may execute before scheduleJob returns.
+            jobDetail.getJobDataMap().put("registrationId", task.getId());
             tasks.put(jobName, task);
+            if (trigger != null) {
+                // The single-trigger overload can leave a durable job on a RAMJobStore trigger
+                // collision. The non-replacing bulk API checks both keys before storing either.
+                try {
+                    scheduler.scheduleJob(jobDetail, Set.of(trigger), false);
+                } catch (SchedulerException | RuntimeException | Error failure) {
+                    // A listener may throw after the store commits. Never delete by key here:
+                    // another facade can replace the job between a read and a delete.
+                    try {
+                        if (task.matchesJob(scheduler.getJobDetail(jobKey))) {
+                            task.markRegistered();
+                        } else {
+                            tasks.remove(jobName, task);
+                        }
+                    } catch (SchedulerException | RuntimeException readFailure) {
+                        // Keep the runtime pending: a same-name retry will check again.
+                        failure.addSuppressed(readFailure);
+                    }
+                    throw failure;
+                }
+            }
+            task.markRegistered();
             logger.info("Successfully scheduled task '{}' with mode {}", jobName, mode);
 
         } catch (SchedulerException e) {
@@ -328,19 +394,93 @@ public class QuartzAgentScheduler implements AgentScheduler {
         if (name == null || name.trim().isEmpty()) {
             return false;
         }
-        QuartzScheduleAgentTask task = getScheduledAgent(name);
-        if (task == null) {
-            logger.warn("Attempt to cancel non-existent task '{}'", name);
-            return false;
+        if (!reserve(name)) return false;
+        try {
+            return cancelRegistration(name, null);
+        } finally {
+            release(name);
+        }
+    }
+
+    boolean cancelRegistration(String name, QuartzScheduleAgentTask expected) {
+        JobKey jobKey = new JobKey(name, "agentscope-quartz");
+        if (expected != null && expected.isManualRegistration()) {
+            tasks.remove(name, expected);
+            expected.retire();
+            return true;
         }
         try {
-            scheduler.deleteJob(task.getJobKey());
-            tasks.remove(name);
+            JobDetail current = scheduler.getJobDetail(jobKey);
+            if (expected != null && !expected.matchesJob(current)) {
+                tasks.remove(name, expected);
+                expected.retire();
+                return true;
+            }
+            if (current == null) {
+                QuartzScheduleAgentTask local = tasks.get(name);
+                if (local == null || !tasks.remove(name, local)) return false;
+                local.retire();
+                return isManualTask(local);
+            }
+            if (isPending(current)) return false;
+            boolean deleted;
+            try {
+                deleted = scheduler.deleteJob(jobKey);
+            } catch (SchedulerException | RuntimeException | Error failure) {
+                try {
+                    reconcileDelete(name, current, expected);
+                } catch (SchedulerException | RuntimeException | Error readFailure) {
+                    if (readFailure != failure) failure.addSuppressed(readFailure);
+                }
+                throw failure;
+            }
+            if (!deleted) {
+                boolean gone = reconcileDelete(name, current, expected);
+                return expected != null && gone;
+            }
+            finishCancellation(name, current, expected, null);
             logger.info("Successfully cancelled task '{}'", name);
             return true;
         } catch (SchedulerException e) {
             logger.error("Failed to cancel task '{}'", name, e);
             return false;
+        }
+    }
+
+    private boolean reconcileDelete(
+            String name, JobDetail current, QuartzScheduleAgentTask expected)
+            throws SchedulerException {
+        JobDetail remaining = scheduler.getJobDetail(current.getKey());
+        String id = current.getJobDataMap().getString("registrationId");
+        if (remaining != null
+                && (id == null
+                        || id.equals(remaining.getJobDataMap().getString("registrationId")))) {
+            return false;
+        }
+        finishCancellation(name, current, expected, remaining);
+        return true;
+    }
+
+    private void finishCancellation(
+            String name, JobDetail current, QuartzScheduleAgentTask expected, JobDetail remaining) {
+        if (expected != null) expected.retire();
+        // Also clear the executable runtime on its owning wrapper (if it is in this JVM).
+        String ownerId = current.getJobDataMap().getString("schedulerId");
+        QuartzAgentScheduler owner =
+                ownerId == null ? null : QuartzAgentSchedulerRegistry.get(ownerId);
+        removeMatchingTask(name, current);
+        if (owner != null && owner != this) owner.removeMatchingTask(name, current);
+        String group = current.getJobDataMap().getString("fixedDelayTriggerGroup");
+        String remainingGroup =
+                remaining == null
+                        ? null
+                        : remaining.getJobDataMap().getString("fixedDelayTriggerGroup");
+        if (group != null && !group.equals(remainingGroup)) {
+            try {
+                scheduler.resumeTriggers(GroupMatcher.triggerGroupEquals(group));
+            } catch (SchedulerException e) {
+                logger.warn("Failed to clear trigger group pause for cancelled task '{}'", name, e);
+            }
         }
     }
 
@@ -356,13 +496,40 @@ public class QuartzAgentScheduler implements AgentScheduler {
             return null;
         }
         QuartzScheduleAgentTask task = tasks.get(name);
-        if (task != null) {
-            return task;
+        if (isManualTask(task)) {
+            return task.isRegistered() ? task : null;
         }
-        // If it is not in the local cache,
-        // try to load the task information from the Quartz scheduler (this may happen in cluster
-        // mode)
+        // A different controller may have deleted or replaced even a locally cached job.
         return loadTaskFromQuartz(name);
+    }
+
+    // Reconstructed handles are for named control operations and have no executable model.
+    QuartzScheduleAgentTask getLocalTask(String name) {
+        return name == null ? null : tasks.get(name);
+    }
+
+    private boolean isPending(JobDetail detail) {
+        QuartzScheduleAgentTask local = findRuntimeTask(detail);
+        return local != null && !local.isRegistered();
+    }
+
+    private void removeMatchingTask(String name, JobDetail detail) {
+        QuartzScheduleAgentTask local = tasks.get(name);
+        if (local != null && local.matchesJob(detail)) {
+            local.retire();
+            tasks.remove(name, local);
+        }
+    }
+
+    private QuartzScheduleAgentTask findRuntimeTask(JobDetail detail) {
+        String name = detail.getKey().getName();
+        QuartzScheduleAgentTask local = tasks.get(name);
+        if (local != null && local.matchesJob(detail)) return local;
+        String ownerId = detail.getJobDataMap().getString("schedulerId");
+        QuartzAgentScheduler owner =
+                ownerId == null ? null : QuartzAgentSchedulerRegistry.get(ownerId);
+        local = owner == null ? null : owner.getLocalTask(name);
+        return local != null && local.matchesJob(detail) ? local : null;
     }
 
     /**
@@ -384,12 +551,7 @@ public class QuartzAgentScheduler implements AgentScheduler {
 
             for (JobKey jobKey : jobKeys) {
                 String name = jobKey.getName();
-                // Try to get from local cache first to preserve full config
-                QuartzScheduleAgentTask task = tasks.get(name);
-                if (task == null) {
-                    // Fallback to loading from Quartz
-                    task = loadTaskFromQuartz(name);
-                }
+                QuartzScheduleAgentTask task = getScheduledAgent(name);
                 if (task != null) {
                     allTasks.add(task);
                 }
@@ -420,7 +582,7 @@ public class QuartzAgentScheduler implements AgentScheduler {
         } catch (SchedulerException e) {
             logger.error("Error occurred while shutting down QuartzAgentScheduler", e);
         } finally {
-            QuartzAgentSchedulerRegistry.unregister(schedulerId);
+            registration.release();
         }
     }
 
@@ -436,22 +598,7 @@ public class QuartzAgentScheduler implements AgentScheduler {
      * @return {@code true} if successfully paused, {@code false} otherwise
      */
     public boolean pause(String name) {
-        if (name == null || name.trim().isEmpty()) {
-            return false;
-        }
-        QuartzScheduleAgentTask task = getScheduledAgent(name);
-        if (task == null) {
-            logger.warn("Attempt to pause non-existent task '{}'", name);
-            return false;
-        }
-        try {
-            scheduler.pauseJob(task.getJobKey());
-            logger.info("Successfully paused task '{}'", name);
-            return true;
-        } catch (SchedulerException e) {
-            logger.error("Failed to pause task '{}'", name, e);
-            return false;
-        }
+        return setPaused(name, true);
     }
 
     /**
@@ -461,21 +608,62 @@ public class QuartzAgentScheduler implements AgentScheduler {
      * @return {@code true} if successfully resumed, {@code false} otherwise
      */
     public boolean resume(String name) {
+        return setPaused(name, false);
+    }
+
+    private boolean setPaused(String name, boolean paused) {
         if (name == null || name.trim().isEmpty()) {
             return false;
         }
-        QuartzScheduleAgentTask task = getScheduledAgent(name);
-        if (task == null) {
-            logger.warn("Attempt to resume non-existent task '{}'", name);
-            return false;
-        }
+        String action = paused ? "pause" : "resume";
+        if (!reserve(name)) return false;
         try {
-            scheduler.resumeJob(task.getJobKey());
-            logger.info("Successfully resumed task '{}'", name);
+            JobDetail current = scheduler.getJobDetail(new JobKey(name, "agentscope-quartz"));
+            if (current == null) {
+                if (isManualTask(tasks.get(name))) return true;
+                logger.warn("Attempt to {} non-existent task '{}'", action, name);
+                return false;
+            }
+            JobKey jobKey = current.getKey();
+            if (isPending(current)) return false;
+            String group = current.getJobDataMap().getString("fixedDelayTriggerGroup");
+            if (group == null && current.getJobDataMap().containsKey("fixedDelay")) {
+                // Legacy fixed-delay jobs have no dedicated group and may have rotated keys.
+                if (paused) {
+                    scheduler.pauseJob(jobKey);
+                } else {
+                    scheduler.resumeJob(jobKey);
+                }
+            } else if (group == null) {
+                TriggerKey key = recurringTriggerKey(jobKey);
+                if (paused) {
+                    scheduler.pauseTrigger(key);
+                } else {
+                    scheduler.resumeTrigger(key);
+                }
+            } else {
+                var matcher = GroupMatcher.triggerGroupEquals(group);
+                if (paused) {
+                    // Quartz applies a paused group's state to each successor trigger.
+                    scheduler.pauseTriggers(matcher);
+                    // Trigger enumeration can be empty during JDBC key rotation.
+                    JobDetail registered = scheduler.getJobDetail(jobKey);
+                    if (registered == null
+                            || !group.equals(
+                                    registered.getJobDataMap().get("fixedDelayTriggerGroup"))) {
+                        scheduler.resumeTriggers(matcher);
+                    }
+                } else {
+                    scheduler.resumeTriggers(matcher);
+                }
+            }
+            logger.info("Task '{}' {}", name, paused ? "paused" : "resumed");
             return true;
         } catch (SchedulerException e) {
-            logger.error("Failed to resume task '{}'", name, e);
+            logger.error("Failed to {} task '{}'", action, name, e);
             return false;
+        } finally {
+            release(name);
         }
     }
 
@@ -489,43 +677,57 @@ public class QuartzAgentScheduler implements AgentScheduler {
         if (name == null || name.trim().isEmpty()) {
             return false;
         }
-        QuartzScheduleAgentTask task = getScheduledAgent(name);
-        if (task == null) {
-            logger.warn("Attempt to interrupt non-existent task '{}'", name);
-            return false;
-        }
+        if (!reserve(name)) return false;
         try {
-            scheduler.interrupt(task.getJobKey());
+            JobDetail current = scheduler.getJobDetail(new JobKey(name, "agentscope-quartz"));
+            if (current == null) {
+                if (isManualTask(tasks.get(name))) return true;
+                logger.warn("Attempt to interrupt non-existent task '{}'", name);
+                return false;
+            }
+            if (isPending(current)) return false;
+            scheduler.interrupt(current.getKey());
             logger.info("Interrupt signal sent for task '{}'", name);
             return true;
         } catch (SchedulerException e) {
             logger.error("Failed to interrupt task '{}'", name, e);
             return false;
+        } finally {
+            release(name);
         }
     }
 
     /**
      * Reschedules the task for the next execution based on the fixed delay.
      *
-     * @param jobKey The JobKey of the task
+     * @param task The task that just finished executing
+     * @param previousTrigger the trigger for the completed firing
      * @param delay  The delay in milliseconds
      */
-    void rescheduleNextFixedDelay(JobKey jobKey, long delay) {
+    void rescheduleNextFixedDelay(
+            QuartzScheduleAgentTask task, TriggerKey previousTrigger, long delay) {
+        // Scheduler.triggerJob fires a separate one-shot trigger, even while the schedule is
+        // paused.
+        if (!task.fixedDelayGroup().equals(previousTrigger.getGroup())
+                || task.isCancelled()
+                || tasks.get(task.getName()) != task) {
+            return;
+        }
         Date next = new Date(System.currentTimeMillis() + delay);
-        TriggerKey triggerKey = new TriggerKey(jobKey.getName(), jobKey.getGroup());
         Trigger trigger =
                 TriggerBuilder.newTrigger()
-                        .withIdentity(triggerKey)
-                        .forJob(jobKey)
+                        // Keep the registration's pause group, but give each firing a new key
+                        // so completion cleanup for this firing cannot delete its successor.
+                        .withIdentity(UUID.randomUUID().toString(), previousTrigger.getGroup())
+                        .forJob(task.getJobKey())
                         .startAt(next)
                         .build();
         try {
-            if (scheduler.rescheduleJob(triggerKey, trigger) == null) {
-                scheduler.scheduleJob(trigger);
-            }
-            logger.debug("Rescheduled fixed delay task '{}' at {}", jobKey.getName(), next);
+            // Replace only this registration's trigger. A deleted trigger must not be recreated
+            // against a job that may have been registered again with the same name.
+            scheduler.rescheduleJob(previousTrigger, trigger);
         } catch (SchedulerException e) {
-            logger.error("Failed to reschedule fixed delay task '{}'", jobKey.getName(), e);
+            logger.error("Failed to reschedule fixed delay task '{}'", task.getName(), e);
             throw new RuntimeException(e);
         }
     }
@@ -540,17 +742,62 @@ public class QuartzAgentScheduler implements AgentScheduler {
         if (name == null || name.trim().isEmpty()) {
             return null;
         }
-        QuartzScheduleAgentTask task = getScheduledAgent(name);
-        if (task == null) {
-            return null;
-        }
-        TriggerKey triggerKey =
-                new TriggerKey(task.getJobKey().getName(), task.getJobKey().getGroup());
         try {
-            return scheduler.getTriggerState(triggerKey);
+            JobDetail current = scheduler.getJobDetail(new JobKey(name, "agentscope-quartz"));
+            if (current == null) {
+                QuartzScheduleAgentTask local = tasks.get(name);
+                return isManualTask(local) && local.isRegistered() ? TriggerState.NONE : null;
+            }
+            JobKey jobKey = current.getKey();
+            if (isPending(current)) return null;
+            String group = current.getJobDataMap().getString("fixedDelayTriggerGroup");
+            if (group == null && current.getJobDataMap().containsKey("fixedDelay")) {
+                group = jobKey.getGroup();
+            }
+            if (group == null) {
+                return scheduler.getTriggerState(recurringTriggerKey(jobKey));
+            }
+            // A firing can replace its key between the two store reads. Look up its successor once.
+            for (int attempt = 0; attempt < 2; attempt++) {
+                TriggerKey key = findFixedDelayTrigger(jobKey, group);
+                if (key == null) {
+                    continue;
+                }
+                TriggerState state = scheduler.getTriggerState(key);
+                if (state != TriggerState.NONE) {
+                    return state;
+                }
+            }
+            return TriggerState.NONE;
         } catch (SchedulerException e) {
             logger.error("Failed to get status for task '{}'", name, e);
             throw new RuntimeException(e);
+        }
+    }
+
+    private static boolean isManualTask(QuartzScheduleAgentTask task) {
+        return task != null && task.getScheduleConfig().getScheduleMode() == ScheduleMode.NONE;
+    }
+
+    private static TriggerKey recurringTriggerKey(JobKey jobKey) {
+        return TriggerKey.triggerKey(jobKey.getName(), jobKey.getGroup());
+    }
+
+    private TriggerKey findFixedDelayTrigger(JobKey jobKey, String group)
+            throws SchedulerException {
+        return scheduler.getTriggersOfJob(jobKey).stream()
+                .map(Trigger::getKey)
+                .filter(key -> group.equals(key.getGroup()))
+                .findFirst()
+                .orElse(null);
+    }
+
+    private JobDetail loadJobDetail(JobKey jobKey) {
+        try {
+            return scheduler.getJobDetail(jobKey);
+        } catch (SchedulerException e) {
+            logger.error("Failed to load job detail for task '{}'", jobKey.getName(), e);
+            return null;
         }
     }
 
@@ -559,24 +806,28 @@ public class QuartzAgentScheduler implements AgentScheduler {
      * This is very useful in a distributed environment or after an application restart.
      * Even if there is no task information in the local memory,
      * tasks can still be managed.
+     * Do not cache it: executions need the original runtime configuration and registration guard.
      */
     private QuartzScheduleAgentTask loadTaskFromQuartz(String name) {
         JobKey jobKey = new JobKey(name, "agentscope-quartz");
+        JobDetail jobDetail = loadJobDetail(jobKey);
+        if (jobDetail == null) {
+            return null;
+        }
+        // Another wrapper may see the stored job while its local owner is still registering it.
+        QuartzScheduleAgentTask local = findRuntimeTask(jobDetail);
+        if (local != null) {
+            return local.isRegistered() ? local : null;
+        }
         try {
-            if (!scheduler.checkExists(jobKey)) {
-                return null;
-            }
-
-            JobDetail jobDetail = scheduler.getJobDetail(jobKey);
-            if (jobDetail == null) {
-                return null;
-            }
-
-            // Reconstruct ScheduleConfig from Trigger
-            List<? extends Trigger> triggers = scheduler.getTriggersOfJob(jobKey);
             ScheduleConfig scheduleConfig = null;
-            if (triggers != null && !triggers.isEmpty()) {
-                Trigger trigger = triggers.get(0);
+            if (jobDetail.getJobDataMap().containsKey("fixedDelay")) {
+                scheduleConfig =
+                        ScheduleConfig.builder()
+                                .fixedDelay(jobDetail.getJobDataMap().getLongValue("fixedDelay"))
+                                .build();
+            } else {
+                Trigger trigger = scheduler.getTrigger(recurringTriggerKey(jobKey));
                 if (trigger instanceof CronTrigger ct) {
                     scheduleConfig =
                             ScheduleConfig.builder()
@@ -586,7 +837,7 @@ public class QuartzAgentScheduler implements AgentScheduler {
                                                     ? ct.getTimeZone().getID()
                                                     : null)
                                     .build();
-                } else if (trigger instanceof SimpleTrigger st) {
+                } else if (trigger instanceof SimpleTrigger st && st.getRepeatInterval() > 0) {
                     scheduleConfig =
                             ScheduleConfig.builder().fixedRate(st.getRepeatInterval()).build();
                 }
@@ -616,7 +867,12 @@ public class QuartzAgentScheduler implements AgentScheduler {
                             .build();
 
             return new QuartzScheduleAgentTask(
-                    agentConfig, scheduleConfig, this, jobKey, scheduler);
+                    agentConfig,
+                    scheduleConfig,
+                    this,
+                    jobKey,
+                    jobDetail.getJobDataMap().getString("fixedDelayTriggerGroup"),
+                    jobDetail.getJobDataMap());
 
         } catch (SchedulerException e) {
             logger.error("Failed to load task '{}' from Quartz", name, e);
@@ -673,8 +929,13 @@ public class QuartzAgentScheduler implements AgentScheduler {
          * @throws RuntimeException if initialization fails
          */
         public QuartzAgentScheduler build() {
+            if (schedulerId == null || schedulerId.isBlank()) {
+                throw new IllegalArgumentException("Quartz scheduler ID must not be blank");
+            }
             Scheduler scheduler = this.scheduler;
             boolean internal = false;
+            var registration = QuartzAgentSchedulerRegistry.reserve(schedulerId);
+            boolean built = false;
             try {
                 if (scheduler == null) {
                     scheduler = new StdSchedulerFactory().getScheduler();
@@ -685,13 +946,14 @@ public class QuartzAgentScheduler implements AgentScheduler {
                     throw new IllegalArgumentException("Scheduler must not be null");
                 }
 
+                QuartzAgentScheduler agentScheduler =
+                        new QuartzAgentScheduler(scheduler, registration);
+                registration.publish(agentScheduler);
                 if (autoStart) {
                     scheduler.start();
                     logger.info("Quartz scheduler started successfully");
                 }
-                QuartzAgentScheduler agentScheduler =
-                        new QuartzAgentScheduler(scheduler, schedulerId);
-                agentScheduler.register();
+                built = true;
                 return agentScheduler;
             } catch (SchedulerException e) {
                 if (internal && scheduler != null) {
@@ -703,6 +965,8 @@ public class QuartzAgentScheduler implements AgentScheduler {
                 }
                 logger.error("Failed to build QuartzAgentScheduler", e);
                 throw new RuntimeException(e);
+            } finally {
+                if (!built) registration.release();
             }
         }
     }

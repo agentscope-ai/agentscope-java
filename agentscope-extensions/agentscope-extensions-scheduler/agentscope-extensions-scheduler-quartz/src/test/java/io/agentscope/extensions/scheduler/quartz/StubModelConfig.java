@@ -38,6 +38,16 @@ import reactor.core.publisher.Flux;
  */
 final class StubModelConfig implements ModelConfig {
 
+    private final Runnable beforeResponse;
+
+    StubModelConfig() {
+        this(() -> {});
+    }
+
+    StubModelConfig(Runnable beforeResponse) {
+        this.beforeResponse = beforeResponse;
+    }
+
     @Override
     public String getModelName() {
         return "stub-model";
@@ -49,10 +59,16 @@ final class StubModelConfig implements ModelConfig {
             @Override
             public Flux<ChatResponse> stream(
                     List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
-                ContentBlock block = TextBlock.builder().text("ok").build();
-                ChatResponse resp =
-                        ChatResponse.builder().id("stub-1").content(List.of(block)).build();
-                return Flux.just(resp);
+                return Flux.defer(
+                        () -> {
+                            beforeResponse.run();
+                            ContentBlock block = TextBlock.builder().text("ok").build();
+                            return Flux.just(
+                                    ChatResponse.builder()
+                                            .id("stub-1")
+                                            .content(List.of(block))
+                                            .build());
+                        });
             }
 
             @Override

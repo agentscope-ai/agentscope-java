@@ -65,6 +65,16 @@ ScheduleConfig schedule = ScheduleConfig.builder()
 scheduler.schedule(agent, schedule);
 ```
 
+使用 `fixedDelay(...)` 时，Quartz 会记录 Agent 执行过程中的失败，并在指定延迟后安排下一次执行。暂停只会挂起周期执行，直到任务恢复；显式调用 Quartz 的 `Scheduler.triggerJob` 会执行一次任务，不会启动第二个周期。若在 Agent 开始执行前就失败（例如配置无效），则不会安排下一次执行。
+
+立即触发的任务可能在 `schedule(...)` 返回前执行。此时 Quartz 可以执行该任务，但只有注册成功后才能查询或管理它。共享同一 Quartz `Scheduler` 对象的封装只预留正在修改的任务名：冲突的 `schedule(...)` 会抛出 `IllegalStateException`，按名控制会返回 `false`，不会在监听器中等待。操作完成后可重试。Job 或 Trigger 键碰撞不会覆盖原记录，也不会留下新建的持久 Job。
+
+同一 JVM 内的活跃封装必须各自使用不同的 `schedulerId`。默认 ID 仍为 `default-scheduler`；尝试占用已有 ID 会在启动 Quartz 前抛出 `IllegalStateException`。关闭后可复用该 ID。
+
+`schedule(...)` 报错不代表 Quartz 拒绝了写入：监听器可能在 Job 和 Trigger 已存储后才失败。请在原封装上以相同名称和配置重试 `schedule(...)`。若存储的注册 ID 匹配，重试会返回原来的可执行任务，不会添加 Trigger。若暂时无法读取存储，注册保持待确认状态，直到重试能核实结果。对账不会按名称删除 Job。
+
+通过句柄取消已存储的任务时会检查注册 ID，而 `cancel(name)` 针对当前任务。若 `task.cancel()` 失败，请用原句柄重试：在确认该注册已不存在之前，原任务仍可执行。恢复出的句柄不能删除未记录注册 ID 的旧版 Job；若确认要删除当前使用该名称的任务，请用 `cancel(name)`。Quartz 的 `deleteJob(JobKey)` 不支持原子地比较注册 ID 并删除。不同 `Scheduler` 对象、集群节点或直接调用 Quartz 的代码若共享同一存储，可能在检查 ID 与删除之间替换 Job。请在这些写入方之间串行协调同名取消与重建，或为每一代使用新名称。
+
 支持运行时管控：
 
 ```java

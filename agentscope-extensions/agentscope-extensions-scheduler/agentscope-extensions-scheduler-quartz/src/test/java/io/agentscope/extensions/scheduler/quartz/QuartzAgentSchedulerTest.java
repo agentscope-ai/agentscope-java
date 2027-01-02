@@ -19,12 +19,17 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anySet;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -42,6 +47,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.quartz.CronScheduleBuilder;
 import org.quartz.JobBuilder;
 import org.quartz.JobDetail;
@@ -51,6 +58,7 @@ import org.quartz.SchedulerException;
 import org.quartz.Trigger;
 import org.quartz.Trigger.TriggerState;
 import org.quartz.TriggerBuilder;
+import org.quartz.TriggerKey;
 import org.quartz.UnableToInterruptJobException;
 
 /**
@@ -75,7 +83,7 @@ class QuartzAgentSchedulerTest {
 
     @BeforeEach
     void setUp() {
-        scheduler = QuartzAgentScheduler.builder().autoStart(true).build();
+        scheduler = QuartzAgentScheduler.builder().schedulerId("scheduler-under-test").build();
     }
 
     @Test
@@ -87,7 +95,6 @@ class QuartzAgentSchedulerTest {
         // Mock Quartz returning one job key
         JobKey jobKey = new JobKey("QuartzOnlyTask", "agentscope-quartz");
         when(mockScheduler.getJobKeys(any())).thenReturn(Collections.singleton(jobKey));
-        when(mockScheduler.checkExists(jobKey)).thenReturn(true);
 
         // Mock JobDetail
         JobDetail jobDetail =
@@ -100,14 +107,13 @@ class QuartzAgentSchedulerTest {
         when(mockScheduler.getJobDetail(jobKey)).thenReturn(jobDetail);
 
         // Mock Trigger (Cron)
+        TriggerKey triggerKey = new TriggerKey(jobKey.getName(), jobKey.getGroup());
         Trigger trigger =
                 TriggerBuilder.newTrigger()
-                        .withIdentity("trigger", "agentscope-quartz")
+                        .withIdentity(triggerKey)
                         .withSchedule(CronScheduleBuilder.cronSchedule("0 0 8 * * ?"))
                         .build();
-        // Since getTriggersOfJob returns List<? extends Trigger>, we need to be careful with
-        // generics
-        doReturn(Collections.singletonList(trigger)).when(mockScheduler).getTriggersOfJob(jobKey);
+        when(mockScheduler.getTrigger(triggerKey)).thenReturn(trigger);
 
         // Act
         List<ScheduleAgentTask> tasks = mockAgentScheduler.getAllScheduleAgentTasks();
@@ -420,6 +426,14 @@ class QuartzAgentSchedulerTest {
         ScheduleAgentTask task = scheduler.schedule(agentConfig, scheduleConfig);
         assertNotNull(task);
         assertNotNull(scheduler.getScheduledAgent("TestAgent"));
+        assertEquals(TriggerState.NONE, scheduler.getStatus("TestAgent"));
+        assertTrue(scheduler.pause("TestAgent"));
+        assertTrue(scheduler.resume("TestAgent"));
+        assertTrue(scheduler.interrupt("TestAgent"));
+        assertTrue(scheduler.cancel("TestAgent"));
+        assertNull(scheduler.getStatus("TestAgent"));
+        assertNull(scheduler.getScheduledAgent("TestAgent"));
+        assertFalse(scheduler.cancel("TestAgent"));
     }
 
     @Test
@@ -699,10 +713,22 @@ class QuartzAgentSchedulerTest {
         QuartzAgentScheduler mockAgentScheduler =
                 QuartzAgentScheduler.builder().scheduler(mockScheduler).build();
 
-        // Setup exception
-        doThrow(new SchedulerException("Schedule failed"))
+        doAnswer(
+                        call -> {
+                            JobDetail detail = call.getArgument(0);
+                            String name = detail.getKey().getName();
+                            // Quartz may already expose the job before scheduleJob returns.
+                            when(mockScheduler.getJobKeys(any()))
+                                    .thenReturn(Collections.singleton(detail.getKey()));
+                            when(mockScheduler.getJobDetail(detail.getKey())).thenReturn(detail);
+                            assertNotNull(mockAgentScheduler.getLocalTask(name));
+                            assertNull(mockAgentScheduler.getScheduledAgent(name));
+                            assertTrue(mockAgentScheduler.getAllScheduleAgentTasks().isEmpty());
+                            when(mockScheduler.getJobDetail(detail.getKey())).thenReturn(null);
+                            throw new SchedulerException("Schedule failed");
+                        })
                 .when(mockScheduler)
-                .scheduleJob(any(JobDetail.class), any(Trigger.class));
+                .scheduleJob(any(JobDetail.class), anySet(), eq(false));
 
         ModelConfig modelConfig = STUB_MODEL_CONFIG;
         RuntimeAgentConfig agentConfig =
@@ -713,11 +739,55 @@ class QuartzAgentSchedulerTest {
                         .build();
         ScheduleConfig scheduleConfig = ScheduleConfig.builder().cron("0 0 8 * * ?").build();
 
-        assertThrows(
-                RuntimeException.class,
-                () -> mockAgentScheduler.schedule(agentConfig, scheduleConfig));
+        var failure =
+                assertThrows(
+                        RuntimeException.class,
+                        () -> mockAgentScheduler.schedule(agentConfig, scheduleConfig));
+        assertEquals("Schedule failed", failure.getCause().getMessage());
+        assertNull(mockAgentScheduler.getLocalTask(agentConfig.getName()));
+        assertNull(mockAgentScheduler.getScheduledAgent(agentConfig.getName()));
 
         mockAgentScheduler.shutdown();
+    }
+
+    @Test
+    void cancelRejectsNestedRegistrationDuringJobLookup() throws SchedulerException {
+        Scheduler quartz = mock(Scheduler.class);
+        var controller =
+                QuartzAgentScheduler.builder()
+                        .scheduler(quartz)
+                        .schedulerId("cancel-during-publication")
+                        .autoStart(false)
+                        .build();
+        var config =
+                RuntimeAgentConfig.builder()
+                        .name("concurrent")
+                        .modelConfig(STUB_MODEL_CONFIG)
+                        .build();
+        var key = JobKey.jobKey(config.getName(), "agentscope-quartz");
+        when(quartz.getJobDetail(key))
+                .thenAnswer(
+                        ignored -> {
+                            assertThrows(
+                                    IllegalStateException.class,
+                                    () ->
+                                            controller.schedule(
+                                                    config,
+                                                    ScheduleConfig.builder()
+                                                            .fixedDelay(1000L)
+                                                            .build()));
+                            return JobBuilder.newJob(AgentQuartzJob.class)
+                                    .withIdentity(key)
+                                    .build();
+                        })
+                .thenReturn(null);
+        when(quartz.deleteJob(key)).thenReturn(true);
+        try {
+            assertTrue(controller.cancel(config.getName()));
+            assertNull(controller.getScheduledAgent(config.getName()));
+        } finally {
+            controller.shutdown(false);
+        }
     }
 
     @Test
@@ -742,10 +812,13 @@ class QuartzAgentSchedulerTest {
 
         mockAgentScheduler.schedule(agentConfig, scheduleConfig);
 
+        when(mockScheduler.getJobDetail(any(JobKey.class)))
+                .thenReturn(JobBuilder.newJob(AgentQuartzJob.class).build());
         doThrow(new SchedulerException("Cancel failed")).when(mockScheduler).deleteJob(any());
 
         boolean result = mockAgentScheduler.cancel("CancelFailAgent");
         assertFalse(result);
+        verify(mockScheduler).deleteJob(any(JobKey.class));
 
         mockAgentScheduler.shutdown();
     }
@@ -768,10 +841,17 @@ class QuartzAgentSchedulerTest {
 
         mockAgentScheduler.schedule(agentConfig, scheduleConfig);
 
-        doThrow(new SchedulerException("Pause failed")).when(mockScheduler).pauseJob(any());
+        var key = new JobKey("PauseFailAgent", "agentscope-quartz");
+        var triggerKey = new TriggerKey(key.getName(), key.getGroup());
+        when(mockScheduler.getJobDetail(key))
+                .thenReturn(JobBuilder.newJob(AgentQuartzJob.class).withIdentity(key).build());
+        doThrow(new SchedulerException("Pause failed"))
+                .when(mockScheduler)
+                .pauseTrigger(triggerKey);
 
         boolean result = mockAgentScheduler.pause("PauseFailAgent");
         assertFalse(result);
+        verify(mockScheduler).pauseTrigger(triggerKey);
 
         mockAgentScheduler.shutdown();
     }
@@ -794,10 +874,17 @@ class QuartzAgentSchedulerTest {
 
         mockAgentScheduler.schedule(agentConfig, scheduleConfig);
 
-        doThrow(new SchedulerException("Resume failed")).when(mockScheduler).resumeJob(any());
+        var key = new JobKey("ResumeFailAgent", "agentscope-quartz");
+        var triggerKey = new TriggerKey(key.getName(), key.getGroup());
+        when(mockScheduler.getJobDetail(key))
+                .thenReturn(JobBuilder.newJob(AgentQuartzJob.class).withIdentity(key).build());
+        doThrow(new SchedulerException("Resume failed"))
+                .when(mockScheduler)
+                .resumeTrigger(triggerKey);
 
         boolean result = mockAgentScheduler.resume("ResumeFailAgent");
         assertFalse(result);
+        verify(mockScheduler).resumeTrigger(triggerKey);
 
         mockAgentScheduler.shutdown();
     }
@@ -820,11 +907,53 @@ class QuartzAgentSchedulerTest {
 
         mockAgentScheduler.schedule(agentConfig, scheduleConfig);
 
+        var key = new JobKey("StatusFailAgent", "agentscope-quartz");
+        when(mockScheduler.getJobDetail(key))
+                .thenReturn(JobBuilder.newJob(AgentQuartzJob.class).withIdentity(key).build());
         doThrow(new SchedulerException("Status failed")).when(mockScheduler).getTriggerState(any());
 
         assertThrows(RuntimeException.class, () -> mockAgentScheduler.getStatus("StatusFailAgent"));
+        verify(mockScheduler)
+                .getTriggerState(new TriggerKey("StatusFailAgent", "agentscope-quartz"));
+
+        SchedulerException lookupFailure = new SchedulerException("Job lookup failed");
+        when(mockScheduler.getJobDetail(key)).thenThrow(lookupFailure);
+        assertEquals(
+                lookupFailure,
+                assertThrows(
+                                RuntimeException.class,
+                                () -> mockAgentScheduler.getStatus("StatusFailAgent"))
+                        .getCause());
 
         mockAgentScheduler.shutdown();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void statusLooksUpSuccessorWhenTriggerIsReplacedDuringQuery(boolean emptyEnumeration)
+            throws SchedulerException {
+        Scheduler quartz = mock(Scheduler.class);
+        var controller = QuartzAgentScheduler.builder().scheduler(quartz).autoStart(false).build();
+        var jobKey = new JobKey("test", "agentscope-quartz");
+        when(quartz.getJobDetail(jobKey))
+                .thenReturn(
+                        JobBuilder.newJob(AgentQuartzJob.class)
+                                .withIdentity(jobKey)
+                                .usingJobData("fixedDelayTriggerGroup", "registration")
+                                .build());
+        var first = TriggerBuilder.newTrigger().withIdentity("first", "registration").build();
+        var next = TriggerBuilder.newTrigger().withIdentity("next", "registration").build();
+        doReturn(emptyEnumeration ? List.of() : List.of(first), List.of(next))
+                .when(quartz)
+                .getTriggersOfJob(jobKey);
+        when(quartz.getTriggerState(first.getKey())).thenReturn(TriggerState.NONE);
+        when(quartz.getTriggerState(next.getKey())).thenReturn(TriggerState.PAUSED);
+
+        try {
+            assertEquals(TriggerState.PAUSED, controller.getStatus(jobKey.getName()));
+        } finally {
+            controller.shutdown(false);
+        }
     }
 
     @Test
@@ -877,8 +1006,11 @@ class QuartzAgentSchedulerTest {
 
         mockAgentScheduler.schedule(agentConfig, scheduleConfig);
 
+        var key = new JobKey("InterruptAgent", "agentscope-quartz");
+        when(mockScheduler.getJobDetail(key))
+                .thenReturn(JobBuilder.newJob(AgentQuartzJob.class).withIdentity(key).build());
         assertTrue(mockAgentScheduler.interrupt("InterruptAgent"));
-        verify(mockScheduler).interrupt(any(JobKey.class));
+        verify(mockScheduler).interrupt(key);
 
         mockAgentScheduler.shutdown();
     }
@@ -901,9 +1033,12 @@ class QuartzAgentSchedulerTest {
 
         mockAgentScheduler.schedule(agentConfig, scheduleConfig);
 
+        var key = new JobKey("InterruptFailAgent", "agentscope-quartz");
+        when(mockScheduler.getJobDetail(key))
+                .thenReturn(JobBuilder.newJob(AgentQuartzJob.class).withIdentity(key).build());
         doThrow(new UnableToInterruptJobException("Interrupt failed"))
                 .when(mockScheduler)
-                .interrupt(any(JobKey.class));
+                .interrupt(key);
 
         assertFalse(mockAgentScheduler.interrupt("InterruptFailAgent"));
 
@@ -917,12 +1052,14 @@ class QuartzAgentSchedulerTest {
         QuartzAgentScheduler mockAgentScheduler =
                 QuartzAgentScheduler.builder().scheduler(mockScheduler).build();
 
-        JobKey jobKey = new JobKey("testJob", "testGroup");
+        QuartzScheduleAgentTask task = scheduleFixedDelayTestTask(mockAgentScheduler);
+        TriggerKey previous = TriggerKey.triggerKey("previous", task.fixedDelayGroup());
         long delay = 1000L;
 
-        mockAgentScheduler.rescheduleNextFixedDelay(jobKey, delay);
+        mockAgentScheduler.rescheduleNextFixedDelay(task, previous, delay);
 
-        verify(mockScheduler).scheduleJob(any(Trigger.class));
+        verify(mockScheduler).rescheduleJob(eq(previous), any(Trigger.class));
+        verify(mockScheduler, never()).scheduleJob(any(Trigger.class));
 
         mockAgentScheduler.shutdown();
     }
@@ -934,17 +1071,82 @@ class QuartzAgentSchedulerTest {
         QuartzAgentScheduler mockAgentScheduler =
                 QuartzAgentScheduler.builder().scheduler(mockScheduler).build();
 
-        JobKey jobKey = new JobKey("testJob", "testGroup");
+        QuartzScheduleAgentTask task = scheduleFixedDelayTestTask(mockAgentScheduler);
+        TriggerKey previous = TriggerKey.triggerKey("previous", task.fixedDelayGroup());
 
         doThrow(new SchedulerException("Reschedule failed"))
                 .when(mockScheduler)
-                .scheduleJob(any(Trigger.class));
+                .rescheduleJob(eq(previous), any(Trigger.class));
 
         assertThrows(
                 RuntimeException.class,
-                () -> mockAgentScheduler.rescheduleNextFixedDelay(jobKey, 1000L));
+                () -> mockAgentScheduler.rescheduleNextFixedDelay(task, previous, 1000L));
 
         mockAgentScheduler.shutdown();
+    }
+
+    private QuartzScheduleAgentTask scheduleFixedDelayTestTask(QuartzAgentScheduler scheduler) {
+        var config =
+                RuntimeAgentConfig.builder()
+                        .name("testJob")
+                        .modelConfig(STUB_MODEL_CONFIG)
+                        .sysPrompt("test")
+                        .build();
+        return (QuartzScheduleAgentTask)
+                scheduler.schedule(config, ScheduleConfig.builder().fixedDelay(1000L).build());
+    }
+
+    @Test
+    void staleShutdownCannotUnregisterNewOwnerOfSameId() {
+        var previous = QuartzAgentScheduler.builder().scheduler(mock(Scheduler.class)).build();
+        previous.shutdown();
+        var replacement = QuartzAgentScheduler.builder().scheduler(mock(Scheduler.class)).build();
+        try {
+            previous.shutdown();
+            assertSame(replacement, QuartzAgentSchedulerRegistry.get("default-scheduler"));
+        } finally {
+            replacement.shutdown();
+        }
+    }
+
+    @Test
+    void retryConfirmsRegistrationAfterStoreReadFailure() throws SchedulerException {
+        var quartz = mock(Scheduler.class);
+        var controller = QuartzAgentScheduler.builder().scheduler(quartz).build();
+        var config =
+                RuntimeAgentConfig.builder()
+                        .name("uncertain")
+                        .modelConfig(STUB_MODEL_CONFIG)
+                        .build();
+        var schedule = ScheduleConfig.builder().fixedRate(1000L).build();
+        var failure = new AssertionError("listener failed");
+        var readFailure = new SchedulerException("store temporarily unavailable");
+        doAnswer(
+                        call -> {
+                            JobDetail detail = call.getArgument(0);
+                            when(quartz.getJobDetail(detail.getKey()))
+                                    .thenThrow(readFailure)
+                                    .thenReturn(detail);
+                            throw failure;
+                        })
+                .when(quartz)
+                .scheduleJob(any(JobDetail.class), anySet(), eq(false));
+        try {
+            assertSame(
+                    failure,
+                    assertThrows(
+                            AssertionError.class, () -> controller.schedule(config, schedule)));
+            assertSame(readFailure, failure.getSuppressed()[0]);
+            assertNull(controller.getScheduledAgent(config.getName()));
+            var pending = controller.getLocalTask(config.getName());
+            assertNotNull(pending);
+            assertSame(pending, controller.schedule(config, schedule));
+            assertSame(pending, controller.getScheduledAgent(config.getName()));
+            verify(quartz).scheduleJob(any(JobDetail.class), anySet(), eq(false));
+            verify(quartz, never()).deleteJob(any());
+        } finally {
+            controller.shutdown();
+        }
     }
 
     @Test

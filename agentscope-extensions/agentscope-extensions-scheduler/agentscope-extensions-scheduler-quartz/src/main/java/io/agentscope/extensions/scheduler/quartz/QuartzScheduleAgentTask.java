@@ -15,23 +15,29 @@
  */
 package io.agentscope.extensions.scheduler.quartz;
 
+import io.agentscope.core.message.Msg;
 import io.agentscope.extensions.scheduler.BaseScheduleAgentTask;
 import io.agentscope.extensions.scheduler.config.RuntimeAgentConfig;
 import io.agentscope.extensions.scheduler.config.ScheduleConfig;
+import io.agentscope.extensions.scheduler.config.ScheduleMode;
+import java.util.Objects;
+import org.quartz.JobDataMap;
+import org.quartz.JobDetail;
 import org.quartz.JobKey;
-import org.quartz.Scheduler;
-import org.quartz.SchedulerException;
+import reactor.core.publisher.Mono;
 
 /**
  * Implementation of {@link io.agentscope.extensions.scheduler.ScheduleAgentTask} for Quartz.
  *
- * <p>This class wraps the Quartz {@link JobKey} and provides access to the underlying
- * Quartz scheduler for operations like pausing and resuming.
+ * <p>This task holds the runtime configuration and the identity of its Quartz registration.
  */
 class QuartzScheduleAgentTask extends BaseScheduleAgentTask {
 
     private final JobKey jobKey;
-    private final Scheduler quartzScheduler;
+    private final QuartzAgentScheduler scheduler;
+    private final String registrationId;
+    private final String fixedDelayTriggerGroup;
+    private volatile boolean registered;
 
     /**
      * Constructs a new QuartzScheduleAgentTask.
@@ -40,17 +46,30 @@ class QuartzScheduleAgentTask extends BaseScheduleAgentTask {
      * @param scheduleConfig The schedule configuration
      * @param scheduler      The parent QuartzAgentScheduler
      * @param jobKey         The Quartz JobKey
-     * @param quartzScheduler The Quartz Scheduler instance
+     * @param fixedDelayTriggerGroup the dedicated trigger group, or null for a legacy or other job
      */
     QuartzScheduleAgentTask(
             RuntimeAgentConfig agentConfig,
             ScheduleConfig scheduleConfig,
             QuartzAgentScheduler scheduler,
             JobKey jobKey,
-            Scheduler quartzScheduler) {
+            String fixedDelayTriggerGroup) {
+        this(agentConfig, scheduleConfig, scheduler, jobKey, fixedDelayTriggerGroup, null);
+    }
+
+    QuartzScheduleAgentTask(
+            RuntimeAgentConfig agentConfig,
+            ScheduleConfig scheduleConfig,
+            QuartzAgentScheduler scheduler,
+            JobKey jobKey,
+            String fixedDelayTriggerGroup,
+            JobDataMap storedData) {
         super(agentConfig, scheduleConfig, scheduler);
+        this.scheduler = scheduler;
+        this.registrationId =
+                storedData == null ? super.getId() : storedData.getString("registrationId");
         this.jobKey = jobKey;
-        this.quartzScheduler = quartzScheduler;
+        this.fixedDelayTriggerGroup = fixedDelayTriggerGroup;
     }
 
     /**
@@ -62,25 +81,57 @@ class QuartzScheduleAgentTask extends BaseScheduleAgentTask {
         return jobKey;
     }
 
-    /**
-     * Pause the Quartz job associated with this task.
-     */
-    void pause() {
+    boolean matchesRegistration(String triggerGroup) {
+        return Objects.equals(fixedDelayTriggerGroup, triggerGroup);
+    }
+
+    @Override
+    public String getId() {
+        return registrationId != null ? registrationId : super.getId();
+    }
+
+    boolean matchesJob(JobDetail detail) {
+        return detail != null
+                && registrationId != null
+                && registrationId.equals(detail.getJobDataMap().getString("registrationId"));
+    }
+
+    @Override
+    public void cancel() {
+        if (isCancelled()) return;
+        if (!scheduler.reserve(getName()))
+            throw new IllegalStateException("Task name is busy: " + getName());
         try {
-            quartzScheduler.pauseJob(jobKey);
-        } catch (SchedulerException e) {
-            throw new RuntimeException(e);
+            if (!scheduler.cancelRegistration(getName(), this)) {
+                throw new IllegalStateException("Could not confirm cancellation: " + getName());
+            }
+        } finally {
+            scheduler.release(getName());
         }
     }
 
-    /**
-     * Resume the Quartz job associated with this task.
-     */
-    void resume() {
-        try {
-            quartzScheduler.resumeJob(jobKey);
-        } catch (SchedulerException e) {
-            throw new RuntimeException(e);
-        }
+    void retire() {
+        markCancelled();
+    }
+
+    void markRegistered() {
+        registered = true;
+    }
+
+    boolean isRegistered() {
+        return registered;
+    }
+
+    boolean isManualRegistration() {
+        // A management-only handle can also have NONE mode when a stored job has no trigger.
+        return registered && getScheduleConfig().getScheduleMode() == ScheduleMode.NONE;
+    }
+
+    Mono<Msg> runForQuartz(Runnable agentCreated, Msg... msgs) {
+        return runWithAgentCreated(agentCreated, msgs);
+    }
+
+    String fixedDelayGroup() {
+        return fixedDelayTriggerGroup == null ? jobKey.getGroup() : fixedDelayTriggerGroup;
     }
 }
